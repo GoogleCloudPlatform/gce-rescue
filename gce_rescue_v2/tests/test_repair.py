@@ -2964,4 +2964,123 @@ class TestWindowsBootVerificationWait:
         assert result['verified'] is True
         assert result['errors'] == []
 
+    def test_windows_steady_state_guest_agent_boot_ends_wait_early(self):
+        from gce_rescue_v2.orchestration.repair import WINDOWS_BOOT_WAIT_SECONDS
+
+        compute = _make_compute()
+        earlier_boot = (
+            'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+            'UEFI: Attempting to start image.\n'
+            '2026/11/10 12:00:00 GCEInstanceSetup: Instance setup finished. '
+            'win-vm is ready to use.\n'
+        )
+        port1_booting = (
+            earlier_boot
+            + 'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+            'UEFI: Attempting to start image.\n'
+            '2026-12-08T15:25:47.8674Z [INFO]: Initialized Metadata Script '
+            'Runner Compat (version 20261021.00)\n'
+            '2026-12-08T15:27:39.0069Z  GCEGuestAgentManager: [INFO]: '
+            'Initializing Google Guest Agent...\n'
+        )
+        # Steady-state reboot never re-emits "Instance setup finished"; only
+        # the startup script runner and guest agent print ready markers.
+        port1_ready = (
+            port1_booting
+            + '2026-12-08T15:26:02.3543Z [INFO]: Running metadata script '
+            'runner (version 20261021.00) for "startup" event\n'
+        )
+
+        calls = {'p1': 0}
+        # Real Windows VMs also receive the UEFI firmware banner at the start
+        # of port 2 (SAC/EMS). Merging port 2 after port 1 must not fool
+        # latest_boot_completed() into treating port 2's BdsDxe header as a
+        # subsequent unbooted cycle.
+        port2_sac = (
+            'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+            'BdsDxe: starting Boot0003 "Windows Boot Manager"\n'
+            'UEFI: Attempting to start image.\n'
+            'SAC>\n'
+        )
+
+        def _get_serial(**kwargs):
+            req = Mock()
+            if kwargs.get('port') == 2:
+                req.execute.return_value = {'contents': port2_sac}
+            else:
+                calls['p1'] += 1
+                # Poll 1 (45s) and Poll 2 (60s) still booting; Poll 3 (75s)
+                # has the startup metadata script runner marker.
+                req.execute.return_value = {
+                    'contents': (
+                        port1_booting if calls['p1'] < 3 else port1_ready
+                    )
+                }
+            return req
+
+        compute.instances.return_value.getSerialPortOutput.side_effect = (
+            _get_serial
+        )
+        orch = RepairOrchestrator(
+            compute, 'proj', 'zone-a', 'win-vm', logger=_make_logger()
+        )
+        orch._os_type = 'windows'
+        orch._create_tracked_client = lambda label: compute
+
+        sleeps = []
+        with patch('gce_rescue_v2.orchestration.repair.time.sleep',
+                   side_effect=lambda s: sleeps.append(s)), \
+                patch('gce_rescue_v2.orchestration.repair.sys.stdout'):
+            result = orch._verify_boot_after_repair(['windows_boot_manager'])
+
+        assert sum(sleeps) == 75
+        assert sum(sleeps) < WINDOWS_BOOT_WAIT_SECONDS
+        assert result['verified'] is True
+        assert result['errors'] == []
+
+    def test_windows_earlier_boot_marker_does_not_end_wait_early(self):
+        from gce_rescue_v2.orchestration.repair import WINDOWS_BOOT_WAIT_SECONDS
+
+        compute = _make_compute()
+        port1_buffer = (
+            'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+            'UEFI: Attempting to start image.\n'
+            '2026/11/10 12:00:00 GCEInstanceSetup: Instance setup finished. '
+            'win-vm is ready to use.\n'
+            '2026-12-08T15:21:43.8845Z [INFO]: Running metadata script '
+            'runner (version 20261021.00) for "startup" event\n'
+            '2026-12-08T15:25:24.7705Z  CorePlugin: [INFO]: Initialized '
+            '(version: "20261021.00")\n'
+            # Subsequent boot after repair has not completed yet.
+            'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+            'UEFI: Attempting to start image.\n'
+            '2026-12-08T15:27:39.0069Z  GCEGuestAgentManager: [INFO]: '
+            'Initializing Google Guest Agent...\n'
+        )
+
+        def _get_serial(**kwargs):
+            req = Mock()
+            req.execute.return_value = {
+                'contents': '' if kwargs.get('port') == 2 else port1_buffer
+            }
+            return req
+
+        compute.instances.return_value.getSerialPortOutput.side_effect = (
+            _get_serial
+        )
+        orch = RepairOrchestrator(
+            compute, 'proj', 'zone-a', 'win-vm', logger=_make_logger()
+        )
+        orch._os_type = 'windows'
+        orch._create_tracked_client = lambda label: compute
+
+        sleeps = []
+        with patch('gce_rescue_v2.orchestration.repair.time.sleep',
+                   side_effect=lambda s: sleeps.append(s)), \
+                patch('gce_rescue_v2.orchestration.repair.sys.stdout'):
+            result = orch._verify_boot_after_repair(['windows_boot_manager'])
+
+        assert sum(sleeps) == WINDOWS_BOOT_WAIT_SECONDS
+        assert result['verified'] is True
+        assert result['errors'] == []
 
