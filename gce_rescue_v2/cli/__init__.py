@@ -332,15 +332,17 @@ SUPPORTED FIXES
       (--machine-type with --quiet); stop and start only, no rescue mode.
       Not applied to memory cgroup kills or managed instance group VMs (Linux)
     - Custom fix scripts via --fix-script (Linux and Windows), e.g.
-      --fix-script=windows_bcd_fix.ps1 (bare names resolve to bundled
+      --fix-script=windows_bcd_fix.ps1 or
+      --fix-script=windows_safe_mode_fix.ps1 (bare names resolve to bundled
       scripts; explicit file paths also work)
       Bundled fix scripts: {bundled_scripts}
 
 NOTES
     Diagnosis-driven repair supports Linux and Windows Boot Manager (BCD)
     failures. Other Windows failure modes can use --fix-script (e.g.
-    --fix-script=windows_bcd_fix.ps1), which skips diagnosis and runs the
-    supplied PowerShell script, or use 'rescue' to fix manually.
+    --fix-script=windows_bcd_fix.ps1 or
+    --fix-script=windows_safe_mode_fix.ps1), which skips diagnosis and runs
+    the supplied PowerShell script, or use 'rescue' to fix manually.
     The VM will be stopped during repair and restarted when complete.
         """
     )
