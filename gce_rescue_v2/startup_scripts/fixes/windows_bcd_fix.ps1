@@ -163,10 +163,21 @@ if (-not $osVolume) {
             } else {
                 $bcdRelPath = if ($firmwareType -eq 'UEFI') { 'EFI\Microsoft\Boot\BCD' } else { 'Boot\BCD' }
                 $bcdPath = Join-Path -Path "${bootDrive}\" -ChildPath $bcdRelPath
+                $backupPath = "${bcdPath}.gce-repair-backup"
                 $isBcdStore = Test-Path $bcdPath
                 if ($isBcdStore) {
-                    Copy-Item -Path $bcdPath -Destination "${bcdPath}.gce-repair-backup" -Force -ErrorAction SilentlyContinue
-                    Write-Log "GCE-REPAIR-LINE:[INFO] bcd: Existing BCD at ${bcdPath} backed up to ${bcdPath}.gce-repair-backup"
+                    if (Test-Path $backupPath) {
+                        Write-Log "GCE-REPAIR-LINE:[INFO] bcd: Keeping existing BCD backup at ${backupPath}"
+                    } else {
+                        try {
+                            # Copy via .NET without overwrite so Hidden/System BCD
+                            # files copy cleanly and existing backups are never clobbered.
+                            [System.IO.File]::Copy($bcdPath, $backupPath, $false)
+                            Write-Log "GCE-REPAIR-LINE:[INFO] bcd: Existing BCD at ${bcdPath} backed up to ${backupPath}"
+                        } catch {
+                            $FixReason = "Could not back up existing BCD store to ${backupPath}: $_"
+                        }
+                    }
                 } else {
                     Write-Log "GCE-REPAIR-LINE:[INFO] bcd: BCD missing at ${bcdPath}; creating a new store"
                 }
