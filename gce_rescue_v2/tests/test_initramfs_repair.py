@@ -840,6 +840,78 @@ class TestLatestBootCompleted:
         assert not latest_boot_completed('')
         assert not latest_boot_completed(None)
 
+    def test_windows_steady_state_and_legacy_markers(self):
+        uefi_banner = (
+            'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+            'UEFI: Attempting to start image.\n'
+        )
+        markers = [
+            '2026-12-08T15:26:02.3543Z [INFO]: Running metadata script '
+            'runner (version 20261021.00) for "startup" event\n',
+            '2026-12-08T15:25:24.7705Z  CorePlugin: [INFO]: Initialized '
+            '(version: "20261021.00")\n',
+            '2026-12-08T15:27:45.4974Z  GCEGuestAgentManager: [INFO]: '
+            'Google Guest Agent (version: "20261021.00") Initialized...\n',
+            '2026-12-08T15:27:49.0116Z  GCEGuestCompatManager: [INFO]: '
+            'Google Guest Compat Manager (version: "20261021.00") '
+            'Initialized...\n',
+            '2023-06-01T10:00:00Z GCEGuestAgent: GCE Agent Started '
+            '(version 20230601.00)\n',
+            '2020-01-01T10:00:00Z GCEWindowsAgent: GCE Agent Started '
+            '(version 4.13.0)\n',
+            '2023/06/01 10:00:00 GCEMetadataScripts: Starting startup '
+            'scripts (version 20230601.00).\n',
+            '2026/12/08 15:21:41 GCEInstanceSetup: Instance setup '
+            'finished. win-vm is ready to use.\n',
+        ]
+        for marker in markers:
+            assert latest_boot_completed(uefi_banner + marker), (
+                f'Expected completion for marker: {marker!r}'
+            )
+
+    def test_windows_pre_ready_and_shutdown_lines_do_not_match(self):
+        uefi_banner = (
+            'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+            'UEFI: Attempting to start image.\n'
+        )
+        incomplete = (
+            uefi_banner
+            + '2026-12-08T15:27:39.0069Z  GCEGuestAgentManager: [INFO]: '
+            'Initializing Google Guest Agent...\n'
+            '2026-12-08T15:27:42.5329Z  CorePlugin: [INFO]: '
+            'Initializing core plugin server...\n'
+            '2026-12-08T15:21:40.0000Z [INFO]: Running metadata script '
+            'runner (version 20261021.00) for "shutdown" event\n'
+        )
+        assert not latest_boot_completed(incomplete)
+
+    def test_windows_earlier_boot_marker_ignored_after_later_banner(self):
+        completed_boot = (
+            'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+            'UEFI: Attempting to start image.\n'
+            '2026/12/08 15:21:41 GCEInstanceSetup: Instance setup '
+            'finished. win-vm is ready to use.\n'
+            '2026-12-08T15:21:43.8845Z [INFO]: Running metadata script '
+            'runner (version 20261021.00) for "startup" event\n'
+            '2026-12-08T15:25:24.7705Z  CorePlugin: [INFO]: Initialized '
+            '(version: "20261021.00")\n'
+        )
+        uefi_hung = (
+            completed_boot
+            + 'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+            'UEFI: Attempting to start image.\n'
+            '2026-12-08T15:27:39.0069Z  GCEGuestAgentManager: [INFO]: '
+            'Initializing Google Guest Agent...\n'
+        )
+        assert not latest_boot_completed(uefi_hung)
+
+        bios_hung = (
+            completed_boot
+            + 'SeaBIOS (version 1.8.2-20231011_165638-google)\n'
+            'Booting from Hard Disk 0...\n'
+        )
+        assert not latest_boot_completed(bios_hung)
+
 
 class TestBootVerificationWait:
     """_verify_boot_after_repair polls the serial console."""

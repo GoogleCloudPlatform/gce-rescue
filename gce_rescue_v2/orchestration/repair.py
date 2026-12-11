@@ -1800,8 +1800,8 @@ class RepairOrchestrator:
         (about three minutes), which a fixed 45 s wait would call healthy.
         After an SELinux repair it is longer still: the scheduled relabel
         runs, then reboots (see REPAIR_BOOT_WAIT_SECONDS). After a Windows
-        Boot Manager repair it waits longer for Windows startup and
-        GCEInstanceSetup to emit completion markers on serial port 1.
+        Boot Manager repair it waits longer for Windows startup and guest
+        agent / metadata script completion markers on serial port 1.
 
         Args:
             categories: Fix categories that were applied (None for custom
@@ -1831,11 +1831,15 @@ class RepairOrchestrator:
                 project=self.project, zone=self.zone,
                 instance=self.vm_name
             ).execute()
-            serial_output = serial_response.get('contents', '')
+            port1_output = serial_response.get('contents', '')
+            serial_output = port1_output
 
             # Windows boot-manager / EMS errors surface on serial port 2, not
             # the default port 1. Merge port 2 for Windows so post-repair
-            # verification sees the same buffer diagnose analyzed.
+            # diagnosis sees the same buffer diagnose analyzed, while keeping
+            # port 1 separate for latest_boot_completed() because port 2 also
+            # begins with OVMF BdsDxe/UEFI banners that would otherwise look
+            # like a later boot after port 1.
             if self._os_type == 'windows':
                 try:
                     port2_response = compute.instances().getSerialPortOutput(
@@ -1849,7 +1853,7 @@ class RepairOrchestrator:
                     self._log_debug(
                         f"Could not fetch serial port 2 for boot verify: {e}"
                     )
-            return serial_output
+            return port1_output, serial_output
 
         try:
             serial_output = ''
@@ -1866,13 +1870,13 @@ class RepairOrchestrator:
                 waited += step
                 # The first look happens at the classic 45 s mark so short
                 # waits behave as before; later looks only end the wait early
-                # when the boot has visibly completed.
+                # when the boot has visibly completed on serial port 1.
                 if waited >= deadline:
-                    serial_output = _fetch_serial()
+                    _, serial_output = _fetch_serial()
                     break
                 if waited >= BOOT_WAIT_SECONDS:
-                    serial_output = _fetch_serial()
-                    if latest_boot_completed(serial_output):
+                    port1_output, serial_output = _fetch_serial()
+                    if latest_boot_completed(port1_output):
                         self._log_debug(
                             f"Boot completed after {waited}s; verifying now"
                         )
