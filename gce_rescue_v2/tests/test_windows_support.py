@@ -385,7 +385,21 @@ class TestWindowsBcdFixScript:
     def test_backs_up_existing_bcd_and_handles_missing_store(self):
         text = self._script()
         assert 'Test-Path $bcdPath' in text
+        assert 'Test-Path $backupPath' in text
         assert '.gce-repair-backup' in text
+
+    def test_preserves_existing_backup_and_aborts_on_backup_failure(self):
+        text = self._script()
+        assert 'Keeping existing BCD backup' in text
+        assert '[System.IO.File]::Copy($bcdPath, $backupPath, $false)' in text
+        assert 'Could not back up existing BCD store' in text
+        assert '-Force -ErrorAction SilentlyContinue' not in text
+        backup_section = text[text.index('$isBcdStore'):text.index('# 3. Run bcdboot.exe')]
+        assert '-Force' not in backup_section
+        assert 'SilentlyContinue' not in backup_section
+        assert backup_section.index('Could not back up existing BCD store') > backup_section.index(
+            'backed up to ${backupPath}'
+        )
 
     def test_releases_temp_esp_letter(self):
         assert 'Remove-PartitionAccessPath' in self._script()
