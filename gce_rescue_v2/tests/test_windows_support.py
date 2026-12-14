@@ -390,6 +390,14 @@ class TestWindowsBcdFixScript:
     def test_releases_temp_esp_letter(self):
         assert 'Remove-PartitionAccessPath' in self._script()
 
+    def test_flushes_boot_partition_before_releasing_temp_letter(self):
+        text = self._script()
+        assert 'Write-VolumeCache -DriveLetter $bootLetter' in text
+        bcdboot_pos = text.index('bcdboot.exe')
+        flush_pos = text.index('Write-VolumeCache -DriveLetter $bootLetter')
+        release_pos = text.rindex('Remove-PartitionAccessPath')
+        assert bcdboot_pos < flush_pos < release_pos
+
     def test_refuses_bitlocker_locked_volumes(self):
         text = self._script()
         assert 'BitLocker-locked' in text

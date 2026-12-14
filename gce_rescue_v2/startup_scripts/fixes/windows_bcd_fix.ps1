@@ -201,7 +201,10 @@ if (-not $osVolume) {
         }
     }
 
-    # 4. Release any temporary boot-partition drive letter so restore is clean
+    # 4. Flush the boot partition cache before releasing any temporary drive letter
+    if ($Fixes -gt 0 -and $bootLetter) {
+        Write-VolumeCache -DriveLetter $bootLetter -ErrorAction SilentlyContinue
+    }
     if ($assignedBootLetter -and $bootLetter) {
         try {
             Remove-PartitionAccessPath -DiskNumber $diskNumber `
