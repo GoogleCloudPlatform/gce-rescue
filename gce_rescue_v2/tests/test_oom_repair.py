@@ -36,6 +36,34 @@ class TestLatestBootOutput:
         assert 'Out of memory' not in latest
         assert 'Startup finished' in latest
 
+    def test_firmware_boundary_isolates_linux_boot_before_kernel(self):
+        serial = (
+            f'Linux version {KERNEL} (x) #1\n{GLOBAL_KILL}'
+            'SeaBIOS (version 1.8.2-google)\n'
+            'Booting from Hard Disk 0...\n'
+            'GRUB loading.\n'
+        )
+
+        latest = latest_boot_output(serial)
+
+        assert latest.startswith('Booting from Hard Disk')
+        assert 'Out of memory' not in latest
+        assert 'GRUB loading.' in latest
+
+    def test_uefi_boundary_isolates_linux_boot_before_kernel(self):
+        serial = (
+            f'Linux version {KERNEL} (x) #1\n{GLOBAL_KILL}'
+            'BdsDxe: starting Boot0001 "debian"\n'
+            'UEFI: Attempting to start image.\n'
+            'error: premature end of file.\n'
+        )
+
+        latest = latest_boot_output(serial)
+
+        assert latest.startswith('UEFI: Attempting to start image.')
+        assert 'Out of memory' not in latest
+        assert 'error: premature end of file.' in latest
+
     def test_no_banner_returns_everything(self):
         assert latest_boot_output(GLOBAL_KILL) == GLOBAL_KILL
 

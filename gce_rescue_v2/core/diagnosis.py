@@ -232,13 +232,26 @@ BOOT_SUCCESS_MARKERS = [
     r'Reached target .*multi-user\.target',
     r'Started .*OpenBSD Secure Shell server',
     r'Started .*Google Compute Engine Startup Scripts',
-    # Windows: GCEInstanceSetup emits this line only after a Windows boot
-    # completes and the instance is ready. Without a Windows-side marker,
-    # the ordering-based suppression in analyze_serial_output could never
-    # clear stale or transient Windows findings (e.g. a bugcheck or
-    # update-loop screen from an earlier boot) that linger in the
-    # accumulating serial buffer after the VM has since booted cleanly.
+    # Windows: GCEInstanceSetup emits this line once after first-boot
+    # sysprep/specialize completes; subsequent normal reboots omit it and only
+    # log guest-agent / metadata-script-runner markers instead. Without a
+    # Windows-side marker, ordering-based suppression in analyze_serial_output
+    # could never clear stale Windows findings from an earlier boot, and post-
+    # repair boot verification would burn its full wait budget on every reboot.
     r'Instance setup finished',
+    # New Go guest agent (2025/2026+ images, verified on Windows Server
+    # 2016/2019/2022/2025): GCEMetadataScriptRunner logs the startup event on
+    # every boot once Windows userspace & Task Scheduler are up (~70-115s),
+    # while CorePlugin / GCEGuestAgentManager / GCEGuestCompatManager log their
+    # "... Initialized" lines once ready (avoiding the pre-ready
+    # "Initializing Google Guest Agent..." line).
+    r'Running metadata script runner .* for "startup" event',
+    r'CorePlugin: \[INFO\]: Initialized\b',
+    r'GCEGuestAgentManager: \[INFO\]: Google Guest Agent .* Initialized',
+    r'GCEGuestCompatManager: \[INFO\]: Google Guest Compat Manager .* Initialized',
+    # Legacy Go guest agent & metadata script runner (older Windows images):
+    r'GCE(?:Guest|Windows)Agent: GCE Agent Started',
+    r'GCEMetadataScripts(?:\.exe)?: Starting startup scripts',
 ]
 
 
@@ -246,13 +259,14 @@ def latest_boot_output(serial_output: str) -> str:
     """Return the part of serial_output that belongs to the most recent boot.
 
     The serial buffer can hold several boots (a reboot or reset keeps the
-    earlier ones); the latest boot starts at the last 'Linux version'
-    banner. Without a banner the whole buffer is returned.
+    earlier ones); the latest boot starts at the last boot boundary
+    ('Linux version', UEFI BdsDxe/image start, or SeaBIOS / 'Booting from'
+    banner). Without a boundary the whole buffer is returned.
     """
     if not serial_output:
         return ''
     start = 0
-    for match in _LINUX_VERSION_RE.finditer(serial_output):
+    for match in _BOOT_BOUNDARY_RE.finditer(serial_output):
         start = match.start()
     return serial_output[start:]
 
@@ -260,10 +274,10 @@ def latest_boot_output(serial_output: str) -> str:
 def latest_boot_completed(serial_output: str) -> bool:
     """Whether the most recent boot in serial_output reached userspace.
 
-    Only markers printed after the last 'Linux version' banner count, so a
-    successful boot earlier in the buffer cannot vouch for a boot that is
-    still hanging (for example in the dracut device-wait loop). Without a
-    banner the whole buffer is searched.
+    Only markers printed after `latest_boot_output()` count, so a successful
+    boot earlier in the buffer cannot vouch for a boot that is still hanging
+    (for example in the dracut device-wait loop or a stalled Windows boot).
+    Without a banner the whole buffer is searched.
     """
     tail = latest_boot_output(serial_output)
     return any(re.search(marker, tail, re.IGNORECASE)
@@ -302,6 +316,17 @@ _KVER = r'([0-9][A-Za-z0-9_.+~-]{0,127})'
 
 # Start of a boot: '[    0.000000] Linux version 6.1.0-18-cloud-amd64 (...'
 _LINUX_VERSION_RE = re.compile(r'\bLinux version ' + _KVER + r'(?=\s)')
+# Boundaries marking a fresh Linux or Windows boot attempt in the serial
+# ring buffer so an earlier boot's success marker cannot vouch for a later boot.
+_BOOT_BOUNDARY_RE = re.compile(
+    '|'.join([
+        _LINUX_VERSION_RE.pattern,
+        r'BdsDxe: (?:loading|starting|failed to load) Boot[0-9A-Fa-f]{4}\b',
+        r'UEFI: Attempting to start image\.',
+        r'SeaBIOS \(version ',
+        r'Booting from (?:Hard Disk|Floppy|DVD/CD)',
+    ])
+)
 # Kernel command line: 'BOOT_IMAGE=(hd0,gpt2)/vmlinuz-5.14.0-427.el9.x86_64'
 _BOOT_IMAGE_RE = re.compile(r'\bBOOT_IMAGE=\S*?vmlinuz-' + _KVER + r'(?=\s|$)')
 # Panic trace header printed after the panic line:
