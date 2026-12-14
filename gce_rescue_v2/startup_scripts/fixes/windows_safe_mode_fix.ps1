@@ -155,11 +155,20 @@ if (-not $osVolume) {
             } else {
                 $bcdRelPath = if ($firmwareType -eq 'UEFI') { 'EFI\Microsoft\Boot\BCD' } else { 'Boot\BCD' }
                 $bcdPath = Join-Path -Path "${bootDrive}\" -ChildPath $bcdRelPath
+                $backupPath = "${bcdPath}.gce-safe-mode-backup"
                 if (-not (Test-Path $bcdPath)) {
                     $FixReason = "BCD store not found at ${bcdPath} (run windows_bcd_fix.ps1 first)"
+                } elseif (Test-Path $backupPath) {
+                    Write-Log "GCE-REPAIR-LINE:[INFO] safe_mode: Keeping existing BCD backup at ${backupPath}"
                 } else {
-                    Copy-Item -Path $bcdPath -Destination "${bcdPath}.gce-safe-mode-backup" -Force -ErrorAction SilentlyContinue
-                    Write-Log "GCE-REPAIR-LINE:[INFO] safe_mode: Existing BCD at ${bcdPath} backed up to ${bcdPath}.gce-safe-mode-backup"
+                    try {
+                        # Copy via .NET without overwrite so Hidden/System BCD
+                        # files copy cleanly and existing backups are never clobbered.
+                        [System.IO.File]::Copy($bcdPath, $backupPath, $false)
+                        Write-Log "GCE-REPAIR-LINE:[INFO] safe_mode: Existing BCD at ${bcdPath} backed up to ${backupPath}"
+                    } catch {
+                        $FixReason = "Could not back up existing BCD store to ${backupPath}: $_"
+                    }
                 }
             }
         } catch {

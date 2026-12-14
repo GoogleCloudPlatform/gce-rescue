@@ -487,6 +487,20 @@ class TestWindowsSafeModeFixScript:
             'Remove-PartitionAccessPath'
         )
 
+    def test_preserves_existing_backup_and_aborts_on_backup_failure(self):
+        text = self._script()
+        assert 'Test-Path $backupPath' in text
+        assert 'Keeping existing BCD backup' in text
+        assert '[System.IO.File]::Copy($bcdPath, $backupPath, $false)' in text
+        assert 'Could not back up existing BCD store' in text
+        assert '-Force -ErrorAction SilentlyContinue' not in text
+        backup_section = text[text.index('$backupPath ='):text.index('# 3. Configure Safe Mode')]
+        assert '-Force' not in backup_section
+        assert 'SilentlyContinue' not in backup_section
+        assert backup_section.index('Could not back up existing BCD store') > backup_section.index(
+            'backed up to ${backupPath}'
+        )
+
     def test_refuses_bitlocker_and_uses_lf_line_endings(self):
         text = self._script()
         assert 'BitLocker-locked' in text
