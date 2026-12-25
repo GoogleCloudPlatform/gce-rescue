@@ -329,19 +329,30 @@ class RepairOrchestrator:
             cache_discovery=False, requestBuilder=_request_builder
         )
 
-    def validate(self) -> bool:
-        """Run pre-flight validation (credentials, IAM, VM state) and OS detection."""
-        from ..validators import (
-            ValidationRunner, CredentialsValidator,
-            IAMPermissionsValidator, VMStateValidator,
-        )
+    def validate_rescue_permissions(self) -> bool:
+        """Check disk and instance permissions only for rescue-based repairs."""
+        from ..validators import IAMPermissionsValidator, ValidationRunner
 
         runner = ValidationRunner()
-        runner.add(CredentialsValidator(self.compute, self.project, self.zone))
         runner.add(IAMPermissionsValidator(
             self.compute, self.project, self.zone, self.vm_name,
             tracking_label=self._ua('val-iam')
         ))
+        results = runner.run_all(self.logger)
+        if not results.all_passed():
+            results.print_failures()
+            return False
+        return True
+
+    def validate(self, *, defer_rescue_permissions: bool = False) -> bool:
+        """Check credentials, VM state and OS before selecting a repair."""
+        from ..validators import (
+            ValidationRunner, CredentialsValidator,
+            VMStateValidator,
+        )
+
+        runner = ValidationRunner()
+        runner.add(CredentialsValidator(self.compute, self.project, self.zone))
         runner.add(VMStateValidator(
             self.compute, self.project, self.zone, self.vm_name,
             tracking_label=self._ua('val-vm-state')
@@ -350,6 +361,9 @@ class RepairOrchestrator:
         results = runner.run_all(self.logger)
         if not results.all_passed():
             results.print_failures()
+            return False
+
+        if not defer_rescue_permissions and not self.validate_rescue_permissions():
             return False
 
         # Detect the target VM's OS for repair composition and post-repair
@@ -718,13 +732,16 @@ class RepairOrchestrator:
         Checked before the VM is stopped: without it the change fails
         with a 403 only once the VM is down.
         """
-        permission = 'compute.instances.setMachineType'
+        permissions = [
+            'compute.instances.get', 'compute.instances.stop',
+            'compute.instances.start', 'compute.instances.setMachineType',
+        ]
         compute = self._create_tracked_client(self._ua('val-set-machine-type'))
         granted = compute.instances().testIamPermissions(
             project=self.project, zone=self.zone, resource=self.vm_name,
-            body={'permissions': [permission]}
+            body={'permissions': permissions}
         ).execute().get('permissions', [])
-        return None if permission in granted else permission
+        return next((p for p in permissions if p not in granted), None)
 
     def propose_machine_type(self) -> Dict[str, Any]:
         """Return the current machine type and the proposed larger one.
