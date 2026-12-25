@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Windows: preserve the original `.gce-repair-backup` copy of `BCD` on repeat runs of `windows_bcd_fix.ps1`, copy without `-Force` / `-ErrorAction SilentlyContinue`, and abort before running `bcdboot.exe` if creating the backup fails (Refs #268)
 - Windows: preserve the original `.gce-safe-mode-backup` copy of `BCD` on repeat runs of `windows_safe_mode_fix.ps1`, copy without `-Force` / `-ErrorAction SilentlyContinue`, and abort before running `bcdedit.exe` if creating the backup fails (#268)
 - Windows: flush the boot partition cache (`Write-VolumeCache`) in `windows_bcd_fix.ps1` before `Remove-PartitionAccessPath` releases its temporary drive letter so repaired BCD writes reach disk before restore (#248)
+- `repair`: `BOOT_SUCCESS_MARKERS` and `latest_boot_output()` / `latest_boot_completed()` now recognize Windows guest-agent and metadata-script-runner markers printed on every steady-state reboot (both the `google-guest-agent` CorePlugin/GCEGuestAgentManager/GCEMetadataScriptRunner messages and legacy `GCEGuestAgent`/`GCEWindowsAgent`/`GCEMetadataScripts` lines) while bounding searches to the last Linux or firmware boot banner, and `_verify_boot_after_repair()` evaluates `latest_boot_completed()` against serial port 1 rather than the port-1+port-2 buffer so port 2's firmware banner cannot mask port 1 completion and force the full 180s wait (#236)
 
 ## [2.7.1] - 2026-11-23
 
