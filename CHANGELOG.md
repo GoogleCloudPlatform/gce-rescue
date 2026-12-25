@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `diagnose`: the routine `snap auto-import --mount=/dev/sdX` exit message that `systemd-udevd` logs on Ubuntu no longer counts as a failed mount (`fstab_mount_failed`), so `repair` does not go after a healthy fstab when the boot stalls for another reason (#276)
 - `repair`: an out-of-memory repair that only changes the machine type no longer requires the disk and snapshot permissions of a full rescue; it checks `compute.instances.get`, `stop`, `start` and `setMachineType` before the VM is stopped (#267)
 - Windows: preserve the original `.gce-repair-backup` copy of `BCD` on repeat runs of `windows_bcd_fix.ps1`, copy without `-Force` / `-ErrorAction SilentlyContinue`, and abort before running `bcdboot.exe` if creating the backup fails (Refs #268)
+- Windows: preserve the original `.gce-safe-mode-backup` copy of `BCD` on repeat runs of `windows_safe_mode_fix.ps1`, copy without `-Force` / `-ErrorAction SilentlyContinue`, and abort before running `bcdedit.exe` if creating the backup fails (#268)
 
 ## [2.7.1] - 2026-11-23
 
