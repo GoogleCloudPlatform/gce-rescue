@@ -2,6 +2,7 @@
 
 import pytest
 from unittest.mock import patch
+from gce_rescue_v2.core.fix_catalog import SUPPORTED_FIX_CATEGORIES
 from gce_rescue_v2.utils.report_formatter import DiagnosisReportFormatter
 
 
@@ -570,6 +571,26 @@ class TestAutoRepairSuggestion:
         assert 'Auto-repair (recommended):' in report
         assert 'Repair GRUB' in report
         assert 'Rebuild initramfs' not in report
+
+    @pytest.mark.parametrize(
+        'category', sorted(SUPPORTED_FIX_CATEGORIES - {'fstab', 'initramfs'}))
+    def test_auto_repair_shown_for_whole_category_repairs(
+        self, formatter, category
+    ):
+        """Only fstab needs a target entry and only initramfs needs a
+        rebuildable finding; every other fixable category is offered."""
+        diagnosis = self._grub_diagnosis('any_finding', 'no identifier here')
+        diagnosis['boot_errors'][0]['category'] = category
+        report = formatter.format_report(diagnosis)
+        assert 'Auto-repair (recommended):' in report
+        assert 'gce-rescue repair test-vm --zone=us-central1-a' in report
+
+    def test_no_auto_repair_for_fstab_without_identifier(self, formatter):
+        """The fstab fix has nothing to act on without a named entry."""
+        diagnosis = self._grub_diagnosis('fstab_any', 'no identifier here')
+        diagnosis['boot_errors'][0]['category'] = 'fstab'
+        report = formatter.format_report(diagnosis)
+        assert 'Auto-repair' not in report
 
     def test_auto_repair_line_has_vm_name(
         self, formatter, single_error_diagnosis
