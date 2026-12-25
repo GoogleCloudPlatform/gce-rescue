@@ -62,7 +62,10 @@ patterns:
       # systemd[1]: prefix. /sysroot stays carved out (initrd stage, owned
       # by initramfs_sysroot_mount_failed).
       - 'Failed to mount /(?!sysroot\b)\S+'
-      - 'mount.*failed'
+      # (?!=): a '--mount=/dev/sdX' flag is not a mount failure. On Ubuntu,
+      # systemd-udevd routinely logs "snap auto-import --mount=/dev/sda1'
+      # failed with exit code 1", on healthy boots too.
+      - 'mount(?!=).*failed'
       - 'systemd.*Failed to mount (?!/sysroot)'
     fixes:
       - "Comment out or fix the problematic entry"

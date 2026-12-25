@@ -37,8 +37,8 @@ import httplib2
 from ..core.auth import RetryingHttpRequest
 from ..core.config import RescueConfig, RestoreConfig, VERSION, build_user_agent
 from ..core.diagnosis import (
-    initramfs_kernel_versions, is_safe_root_device, latest_boot_output,
-    oom_kills_only_memcg,
+    has_oom_kill, initramfs_kernel_versions, is_safe_root_device,
+    latest_boot_output, oom_kills_only_memcg,
 )
 from ..core.fix_catalog import (
     INITRAMFS_REBUILD_PATTERNS, SUPPORTED_FIX_CATEGORIES,
@@ -329,19 +329,30 @@ class RepairOrchestrator:
             cache_discovery=False, requestBuilder=_request_builder
         )
 
-    def validate(self) -> bool:
-        """Run pre-flight validation (credentials, IAM, VM state) and OS detection."""
-        from ..validators import (
-            ValidationRunner, CredentialsValidator,
-            IAMPermissionsValidator, VMStateValidator,
-        )
+    def validate_rescue_permissions(self) -> bool:
+        """Check disk and instance permissions only for rescue-based repairs."""
+        from ..validators import IAMPermissionsValidator, ValidationRunner
 
         runner = ValidationRunner()
-        runner.add(CredentialsValidator(self.compute, self.project, self.zone))
         runner.add(IAMPermissionsValidator(
             self.compute, self.project, self.zone, self.vm_name,
             tracking_label=self._ua('val-iam')
         ))
+        results = runner.run_all(self.logger)
+        if not results.all_passed():
+            results.print_failures()
+            return False
+        return True
+
+    def validate(self, *, defer_rescue_permissions: bool = False) -> bool:
+        """Check credentials, VM state and OS before selecting a repair."""
+        from ..validators import (
+            ValidationRunner, CredentialsValidator,
+            VMStateValidator,
+        )
+
+        runner = ValidationRunner()
+        runner.add(CredentialsValidator(self.compute, self.project, self.zone))
         runner.add(VMStateValidator(
             self.compute, self.project, self.zone, self.vm_name,
             tracking_label=self._ua('val-vm-state')
@@ -350,6 +361,9 @@ class RepairOrchestrator:
         results = runner.run_all(self.logger)
         if not results.all_passed():
             results.print_failures()
+            return False
+
+        if not defer_rescue_permissions and not self.validate_rescue_permissions():
             return False
 
         # Detect the target VM's OS for repair composition and post-repair
@@ -677,9 +691,14 @@ class RepairOrchestrator:
         """Return why a larger machine type cannot fix the oom findings.
 
         Returns None when the machine type repair applies: the diagnosis
-        has an oom finding, at least one kill was VM-wide (not a memory
-        cgroup hitting its own limit), and no managed instance group would
-        revert the change from its template.
+        has an oom finding, the latest boot has a kill, at least one kill
+        in that boot was VM-wide (not a memory cgroup hitting its own
+        limit), and no managed instance group would revert the change
+        from its template.
+
+        Kills stay in the serial buffer across reboots, so only the latest
+        boot is looked at, the same as the check after the change
+        (_verify_boot_after_repair with latest_boot_only=True).
         """
         if not any(e.get('category') == 'oom'
                    for e in diagnosis.get('boot_errors', [])):
@@ -694,7 +713,13 @@ class RepairOrchestrator:
         serial_output = compute.instances().getSerialPortOutput(
             project=self.project, zone=self.zone, instance=self.vm_name
         ).execute().get('contents', '')
-        if oom_kills_only_memcg(serial_output):
+        latest_boot = latest_boot_output(serial_output)
+        if not has_oom_kill(latest_boot):
+            return (
+                "the out-of-memory kill is from an earlier boot; the VM has "
+                "not run out of memory since it last started"
+            )
+        if oom_kills_only_memcg(latest_boot):
             return (
                 "every kill hit a memory cgroup limit (container or service), "
                 "not the VM's memory; raise that limit instead"
@@ -707,13 +732,16 @@ class RepairOrchestrator:
         Checked before the VM is stopped: without it the change fails
         with a 403 only once the VM is down.
         """
-        permission = 'compute.instances.setMachineType'
+        permissions = [
+            'compute.instances.get', 'compute.instances.stop',
+            'compute.instances.start', 'compute.instances.setMachineType',
+        ]
         compute = self._create_tracked_client(self._ua('val-set-machine-type'))
         granted = compute.instances().testIamPermissions(
             project=self.project, zone=self.zone, resource=self.vm_name,
-            body={'permissions': [permission]}
+            body={'permissions': permissions}
         ).execute().get('permissions', [])
-        return None if permission in granted else permission
+        return next((p for p in permissions if p not in granted), None)
 
     def propose_machine_type(self) -> Dict[str, Any]:
         """Return the current machine type and the proposed larger one.
