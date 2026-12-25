@@ -1,12 +1,19 @@
-# Windows Boot Manager / BCD failure patterns (UEFI boot stage).
+# Windows Boot Manager / BCD failure patterns (UEFI and Legacy BIOS boot stage).
 #
-# LIVE-CONFIRMED (real broken Windows Server 2022 boot): the
-# "Windows failed to start" + 0xc000000f Boot Manager error family surfaces
-# on serial PORT 2 (SAC/EMS) — the port diagnose now reads for Windows VMs.
-# It does NOT appear on port 1 (firmware BdsDxe title lines + GCEGuestAgent
-# logs only); an engine run against port 1 alone reports the VM healthy.
-# The still-unproven status codes below (0xc0000225, the BCD-corrupt set)
-# keep their "# NOT corpus-verified - validate live" tags until reproduced.
+# LIVE-CONFIRMED across UEFI (Windows Server 2022) and BIOS/MBR (Server 2016):
+# - UEFI (bootmgfw.efi via ConOut): Boot Manager screens (0xc000000e,
+#   0xc000000f, 0xc0000225, 0xc0000034, 0x8000002a, "Windows failed to start",
+#   "\Windows\system32\winload.efi", "Boot Configuration Data for your PC")
+#   appear on BOTH serial port 1 and serial port 2. Note: if \EFI\Microsoft\
+#   Boot\BCD is missing/corrupt while \EFI\Microsoft\Recovery\BCD exists, UEFI
+#   bootmgfw.efi falls back to WinRE ("Please wait / Loading files...") instead
+#   of halting on a status screen; when Recovery\BCD is absent, these screens
+#   halt immediately on serial ports 1 and 2.
+# - Legacy BIOS/MBR (BOOTMGR): 0xc0000098 + "Boot Configuration Data file"
+#   surfaces on serial PORT 2 (EMS), while port 1 stops after "Booting from
+#   Hard Disk 0...". "BOOTMGR is missing" (missing C:\bootmgr) emits 0 serial
+#   bytes on GCE SeaBIOS COM1/COM2 and retains its NOT corpus-verified tag,
+#   along with the remaining unproven BCD codes (0xc000014c / 0xc0000102).
 #
 # OS SCOPING: os: windows means these patterns ONLY run when diagnose has
 # detected a Windows VM (os_type == 'windows'), and are skipped on Linux
@@ -17,11 +24,12 @@
 # failed / not found (benign GCEGuestAgent + CorePlugin warnings), and
 # our own rescue script logs "Status: Offline" and "windows-startup-
 # script-ps1". Every regex below is therefore anchored on a Windows-
-# DISTINCTIVE failure literal (an 0xc0###### boot status code, the exact
-# "Windows failed to start" sentence, or "BOOTMGR is missing"), NEVER the
-# bare "Windows Boot Manager" title or a loose "Status:" prefix, so they
-# can match neither a healthy Windows boot, a Linux serial line, nor our
-# rescue-script output.
+# DISTINCTIVE failure literal (a Boot Manager hex status code such as
+# 0xc0###### or 0x8000002a, the exact "Windows failed to start" sentence,
+# "Boot Configuration Data (?:file|for your PC)", "\Windows\system32\winload.efi",
+# or "BOOTMGR is missing"), NEVER the bare "Windows Boot Manager" title or a
+# loose "Status:" prefix, so they can match neither a healthy Windows boot, a
+# Linux serial line, nor our rescue-script output.
 #
 # ANCHORING NOTE: the whole Windows Boot Manager error screen arrives as a
 # single physical serial line riddled with ANSI cursor/color escapes, so
@@ -74,9 +82,11 @@ patterns:
       - "The Windows Boot Manager loaded but could not hand off to Windows - check the accompanying 'Status: 0xc0######' code on the same screen for the specific cause"
       - "Rescue the disk and rebuild the boot configuration: bootrec /rebuildbcd and bootrec /fixboot, or run Startup Repair via the rescue flow"
 
-  # NOT corpus-verified - validate live. Same Boot Manager screen family;
-  # 0xc0000225 / 0xc000000f are the classic 'boot selection failed because a
-  # required device is inaccessible' codes (winload or BCD entry invalid).
+  # CORPUS-BACKED (Windows Server 2022 UEFI live captures):
+  # - 0xc0000225 + \Windows\system32\winload.efi: bogus OS partition GUID in
+  #   {default} BCD entry (serial ports 1 & 2).
+  # - 0xc000000f + \Windows\system32\winload.efi (or winload.nope / missing
+  #   or bad-checksum \EFI\Microsoft\Boot\BCD when Recovery\BCD is absent).
   - name: windows_boot_manager_needs_repair
     severity: critical
     description: "Windows Boot Manager reports the boot selection failed - a required device is inaccessible (0xc0000225 / 0xc000000f, winload or BCD entry invalid)"
@@ -93,30 +103,45 @@ patterns:
       - "The boot loader (winload.efi) or its BCD entry is missing/invalid - rescue the disk and repair it: bootrec /rebuildbcd, then verify \\Windows\\system32\\winload.efi exists on the recovered volume"
       - "Run Startup Repair via the rescue flow to recreate the boot loader and BCD entries"
 
-  # NOT corpus-verified - validate live. BCD store itself is corrupt or
-  # missing required information: 0xc000014c (BCD file contains errors),
-  # 0xc0000034 (BCD entry missing), 0xc0000098 / 0xc0000102 (hive/store
-  # corrupt variants).
+  # PARTIALLY CORPUS-BACKED:
+  # - 0xc0000034: live-captured on Server 2022 UEFI when {bootmgr} references
+  #   a missing OS entry ("Status: 0xc0000034", "Info: An unexpected error has
+  #   occurred." - no File: line and no "Boot Configuration Data" phrasing).
+  # - 0xc0000098 + "Boot Configuration Data file": live-captured on Legacy
+  #   BIOS/MBR Server 2016 port 2 ("File: \Boot\BCD", "Status: 0xc0000098").
+  # - 0x8000002a (STATUS_REGISTRY_HIVE_RECOVERED) + "Boot Configuration Data
+  #   for your PC": live-captured on Server 2022 UEFI when Boot\BCD hive bins
+  #   are damaged while BCD.LOG is present and Recovery\BCD is absent.
+  # - 0xc000014c / 0xc0000102 remain unverified against GCE live captures
+  #   (Server 2022 UEFI Boot\BCD failures surfaced as 0x8000002a or 0xc000000f;
+  #   0xc000014c typically comes from an OS SYSTEM hive failure in winload).
   - name: windows_boot_manager_bcd_corrupt
     severity: critical
-    description: "Boot Configuration Data store is missing or corrupt (0xc000014c / 0xc0000034 / 0xc0000098 / 0xc0000102)"
+    description: "Boot Configuration Data store is missing or corrupt (0xc000014c / 0xc0000034 / 0xc0000098 / 0xc0000102 / 0x8000002a)"
     regex:
       # Trailing lookahead forbids a following hex digit (see the note on
       # windows_boot_manager_device_inaccessible) so these codes cannot
       # substring-match a longer Linux hex value on the unknown-OS path.
+      # NOT corpus-verified - validate live (0xc000014c, 0xc0000102).
       - '0xc000014c(?![0-9a-fA-F])'
       - '0xc0000034(?![0-9a-fA-F])'
       - '0xc0000098(?![0-9a-fA-F])'
       - '0xc0000102(?![0-9a-fA-F])'
-      # Distinctive BCD sentence from this screen family.
-      - 'Boot Configuration Data file'
+      - '0x8000002a(?![0-9a-fA-F])'
+      # Distinctive BCD sentence from both BIOS ("...Data file...") and UEFI
+      # ("...Data for your PC...") Boot Manager screens.
+      - 'Boot Configuration Data (?:file|for your PC)'
     fixes:
       - "The BCD store is unreadable or incomplete - rescue the disk and rebuild it from scratch: bootrec /rebuildbcd against the recovered Windows volume"
       - "If bootrec cannot locate the store, recreate it with bcdedit /createstore and re-add the Windows boot entries, or run Startup Repair via the rescue flow"
 
-  # NOT corpus-verified - validate live. Legacy BIOS/MBR message. GCE
-  # Windows Server 2022 images are UEFI, so this is expected only on older
-  # BIOS-mode images; anchored on the exact literal so it cannot match prose.
+  # NOT corpus-verified - validate live. Legacy BIOS/MBR NTFS VBR message.
+  # Tested live on GCE BIOS/MBR (Windows Server 2016 with C:\bootmgr removed):
+  # GCE SeaBIOS emits 0 bytes on both serial port 1 and port 2 after
+  # "Booting from Hard Disk 0..." (and a blank black VGA display frame), so
+  # stock GCE VMs do not forward this VBR string to serial logs. Kept as a
+  # defensive fallback for non-stock serial-redirection captures; anchored on
+  # the exact literal so it cannot match prose.
   - name: windows_bootmgr_missing
     severity: critical
     description: "BOOTMGR is missing - the Windows boot manager binary is absent from the active/boot partition (legacy BIOS boot path)"
