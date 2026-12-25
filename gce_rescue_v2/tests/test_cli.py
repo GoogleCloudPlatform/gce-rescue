@@ -881,7 +881,7 @@ class TestHandleRepair:
             def __init__(self, **kwargs):
                 pass
 
-            def validate(self):
+            def validate(self, *, defer_rescue_permissions=False):
                 return True
 
             def diagnose(self):
@@ -890,6 +890,9 @@ class TestHandleRepair:
                     "boot_errors": errors,
                     "boot_status": "error" if errors else "healthy",
                 }
+
+            def validate_rescue_permissions(self):
+                return True
 
             def get_fixable_categories(self, diag):
                 return fix_cats
@@ -1108,7 +1111,7 @@ class TestHandleRepair:
                 # Save instance so we can inspect config mutation
                 self.config = kwargs.get('config')
                 captured['orch'] = self
-            def validate(self): return True
+            def validate(self, *, defer_rescue_permissions=False): return True
             def diagnose(self):
                 return {"instance_name": "vm-1", "zone": "us-central1-a",
                         "boot_errors": [], "boot_status": "healthy"}
@@ -1782,7 +1785,7 @@ class TestFixScriptRepairPath:
             def __init__(self, **kwargs):
                 self.config = kwargs.get("config")
 
-            def validate(self):
+            def validate(self, *, defer_rescue_permissions=False):
                 return True
 
             def diagnose(self):
