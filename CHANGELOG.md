@@ -7,27 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.0] - 2026-12-25
+
 ### Added
-- `repair`: shared chroot helper for fix scripts (`startup_scripts/fixes/lib/chroot.sh`). A fix script that declares `# gce-rescue-requires: chroot` gets the helper inlined once in the composed startup script: `chroot_enter` (bind mounts plus the DNS configuration of the running rescue OS, so package managers can reach their repositories; if the startup script is stopped mid-fix, an `EXIT` trap restores the target's `resolv.conf`), `chroot_exec`, `chroot_run` (time limit, output to the log), `chroot_has_cmd`, `chroot_pkg_mgr` (apt-get, dnf, yum or zypper, picked from `OS_FLAVOR` and confirmed by looking on the target disk, so it works even when the target's libc is broken) and `chroot_leave` (puts the target's own `resolv.conf` back exactly as it was, file or symlink, and unmounts only what `chroot_enter` mounted). Custom `--fix-script` scripts can declare it too; an unknown library or a malformed declaration line is rejected before any change to the VM, and declared libraries count against the script size limit. The initramfs repair now uses the helper: same commands and mounts, except that it now unmounts the `/dev/pts` and `/run` binds it added when it finishes (#210)
-- `repair`: out-of-memory kills (`oom`) are repaired by moving the VM to a larger machine type, through the Compute API only (stop, set machine type, start, boot verification on the new boot). The next size of the same series and shape is proposed (shared-core types move to the series' standard types) and only applied after confirmation; `--machine-type` picks another type. With `--quiet`, the change needs `--machine-type`, otherwise `repair` prints the suggestion and exits with code 1. If the VM does not start with the new type, its original type is set back. Needs `compute.instances.setMachineType`, checked before the VM is stopped. The plan warns that the VM is stopped, that restart capacity is not guaranteed and that an ephemeral external IP changes; findings the change does not repair are listed before the prompt. Not applied when every kill is a memory cgroup kill or when the VM belongs to a managed instance group. With another repair, that repair runs first (#204)
-- `repair`: packaged Windows Safe Mode & SAC/Boot-EMS fix script (`--fix-script=windows_safe_mode_fix.ps1`); backs up the BCD store to `BCD.gce-safe-mode-backup`, sets `safeboot network`, `bootems Yes`, and `ems Yes` offline, flushes the boot partition cache before releasing any temporary drive letter, refuses BitLocker-locked volumes, and prints the `bcdedit /deletevalue {default} safeboot` exit hint (#231)
+- `repair`: out-of-memory kills are repaired by moving the VM to a larger machine type. `repair` proposes the next size of the same series and applies it after confirmation; `--machine-type` picks another type and is required with `--quiet`. It only stops the VM, changes the type and starts it again (no rescue mode, no snapshot), and sets the original type back if the VM does not start. Proposed only when the VM ran out of memory in its latest boot; not applied to memory cgroup kills or VMs in a managed instance group. Needs `compute.instances.get`, `stop`, `start` and `setMachineType` (#204, #254, contributed by @nbrette; #266, #275, contributed by @AloysJehwin; #267, #279, contributed by @AnuragTummapudi)
+- Windows: packaged Safe Mode script for `repair --fix-script=windows_safe_mode_fix.ps1`. It turns on Safe Mode with Networking and the serial console (SAC, port 2) for a VM that a driver keeps from booting, refuses BitLocker-locked volumes and prints the command that returns the VM to normal boot (#231, #226, #274, contributed by @rubensalmeida)
+- `repair` / `rescue`: custom Linux fix scripts can use a packaged chroot helper by declaring `# gce-rescue-requires: chroot`. It mounts the target system, gives package managers working DNS and undoes both when it finishes. The initramfs repair now uses it (#210, #228, contributed by @kirtxn)
 
 ### Fixed
-- `repair`: the larger machine type for out-of-memory kills is only proposed when the VM ran out of memory in its latest boot. Kills stay in the serial buffer across reboots, so a kill from an earlier boot used to trigger the proposal even though the check after the change only reads the latest boot; `repair` now says the kill is from an earlier boot and leaves the machine type alone. The memory cgroup check also reads only the latest boot (#266)
-- Tests: construct `YAML_PATH` in `test_windows_bugcheck.py` using `Path(__file__).parent.parent` without `.resolve()`, matching all other rule and test files (#240)
-- `rescue` / `repair`: increased default `disk_create_timeout` from 300s to 600s so creating large rescue disks (such as 50 GB Windows Server images) does not time out under load (#241)
-- `rescue` / `restore` / `repair`: retry transient Compute Engine API HTTP 5xx, 429 rate-limit, socket timeout, and SSL EOF errors with exponential backoff (`RetryingHttpRequest`, default 3 retries), and catch transient exceptions during `BaseOperation._wait_for_status` polling instead of aborting immediately (#242)
-- `rescue` / `restore` / `repair`: `StartVMOperation` now re-issues `instances().start()` (up to 2 retries) when a VM transitions through a lingering `STOPPING` state to `TERMINATED` or remains `TERMINATED` across consecutive polls after a start request, and `StopVMOperation` now waits for `TERMINATED` when the VM is already in `STOPPING` state instead of failing (#243)
-- Windows: flush volume caches (`Write-VolumeCache`) on all mounted non-`C:` volumes after running `--fix-script` commands and before emitting `GCE-RESCUE-COMPLETE`, preventing cached NTFS writes on the target disk from being lost or leaving the volume dirty when the rescue VM is stopped (#244)
-- `diagnose`: live-validated Windows kernel bugcheck patterns (`windows_bugcheck.yaml`) on an EMS-enabled Windows Server 2022 VM (`0x7B INACCESSIBLE_BOOT_DEVICE` and `0xDEADDEAD`), added EMS `<BP>` XML `STOPCODE` / `<INSTANCE CLASSNAME="BLUESCREEN">`, modern `!SAC>` crash banner (`Your (?:PC|device) ran into a problem...`), and port-1 `pvpanic.sys` stacktrace regexes so `windows_bugcheck_generic` catches modern GCE Windows Server BSODs that omit legacy `*** STOP: 0x000000XX` text (#270)
-- `diagnose`: the routine `snap auto-import --mount=/dev/sdX` exit message that `systemd-udevd` logs on Ubuntu no longer counts as a failed mount (`fstab_mount_failed`), so `repair` does not go after a healthy fstab when the boot stalls for another reason (#276)
-- `repair`: an out-of-memory repair that only changes the machine type no longer requires the disk and snapshot permissions of a full rescue; it checks `compute.instances.get`, `stop`, `start` and `setMachineType` before the VM is stopped (#267)
-- Windows: preserve the original `.gce-repair-backup` copy of `BCD` on repeat runs of `windows_bcd_fix.ps1`, copy without `-Force` / `-ErrorAction SilentlyContinue`, and abort before running `bcdboot.exe` if creating the backup fails (Refs #268)
-- Windows: preserve the original `.gce-safe-mode-backup` copy of `BCD` on repeat runs of `windows_safe_mode_fix.ps1`, copy without `-Force` / `-ErrorAction SilentlyContinue`, and abort before running `bcdedit.exe` if creating the backup fails (#268)
-- Windows: flush the boot partition cache (`Write-VolumeCache`) in `windows_bcd_fix.ps1` before `Remove-PartitionAccessPath` releases its temporary drive letter so repaired BCD writes reach disk before restore (#248)
-- `repair`: `BOOT_SUCCESS_MARKERS` and `latest_boot_output()` / `latest_boot_completed()` now recognize Windows guest-agent and metadata-script-runner markers printed on every steady-state reboot (both the `google-guest-agent` CorePlugin/GCEGuestAgentManager/GCEMetadataScriptRunner messages and legacy `GCEGuestAgent`/`GCEWindowsAgent`/`GCEMetadataScripts` lines) while bounding searches to the last Linux or firmware boot banner, and `_verify_boot_after_repair()` evaluates `latest_boot_completed()` against serial port 1 rather than the port-1+port-2 buffer so port 2's firmware banner cannot mask port 1 completion and force the full 180s wait (#236)
-- `diagnose`: corpus-verified Windows Boot Manager patterns (`windows_boot_manager.yaml`) against live UEFI Windows Server 2022 and Legacy BIOS/MBR Windows Server 2016 serial captures (`0xc0000225`, `0xc000000f`, `0xc0000034`, `0xc0000098`, `\\Windows\\system32\\winload.efi`), added `0x8000002a` (`STATUS_REGISTRY_HIVE_RECOVERED` on corrupt UEFI `Boot\\BCD` with `BCD.LOG`), broadened `'Boot Configuration Data file'` to `'Boot Configuration Data (?:file|for your PC)'` so UEFI BCD errors also match `windows_boot_manager_bcd_corrupt`, and documented GCE SeaBIOS silent COM1/COM2 behavior for `"BOOTMGR is missing"`
-- `diagnose`: Windows Boot Manager failures now show the `gce-rescue repair` command first, as the other repairable categories do; before, only the manual steps were listed (#282)
+- `rescue` / `restore` / `repair`: temporary Compute Engine API failures (HTTP 5xx, 429, socket timeouts, SSL errors) are retried with backoff instead of ending the run (#242, #245, contributed by @toddfrederick)
+- `rescue` / `restore` / `repair`: a retried API call that had already succeeded no longer fails or runs twice; each change now carries a request ID (#246, #253, contributed by @powerman2026)
+- `rescue` / `restore` / `repair`: permanent errors, such as a missing permission or a deleted VM, are reported at once with their cause instead of as a timeout (#249, #251, contributed by @powerman2026)
+- `rescue` / `restore` / `repair`: when a VM cannot start, for example because the zone has no capacity, the reason is reported instead of a timeout (#247, #252, contributed by @powerman2026)
+- `rescue` / `restore` / `repair`: a VM that is still stopping when a stop or start is requested no longer fails the run (#243, #245, contributed by @toddfrederick)
+- `rescue` / `repair`: the default time limit for creating the rescue disk is now 600 seconds (was 300), enough for large Windows images under load (#241, #245, contributed by @toddfrederick)
+- Windows `repair`: changes made to the disk are flushed before the rescue VM stops and before the boot partition is released, so a repaired boot configuration is not lost (#244, #245, contributed by @toddfrederick; #248, #271, contributed by @rubensalmeida)
+- Windows `repair`: running the BCD repair again keeps the first backup of the boot configuration instead of overwriting it, and stops before any change if the backup cannot be written (#268, #272, contributed by @rubensalmeida)
+- Windows `repair`: boot verification now recognizes a normal reboot, so it finishes as soon as Windows is up instead of waiting up to three minutes (#236, #262, contributed by @rubensalmeida)
+- `diagnose`: Windows crash (bugcheck) screens on Windows Server 2022 are now detected (#270, #264, contributed by @rubensalmeida)
+- `diagnose`: Windows Boot Manager patterns were checked against captures from Windows Server 2016 and 2022 and now also detect a damaged BCD store on UEFI VMs (`0x8000002a`) (#269, #263, contributed by @rubensalmeida)
+- `diagnose`: Windows Boot Manager failures now show the `gce-rescue repair` command first; before, only the manual steps were listed (#282, #284)
+- `diagnose`: the routine `snap auto-import --mount=/dev/sdX` message on Ubuntu no longer counts as a failed mount, so `repair` does not change a healthy fstab (#276, #280, contributed by @pcbeingused33)
+
+### Contributors
+Thanks to @AloysJehwin, @AnuragTummapudi, @kirtxn, @nbrette, @pcbeingused33, @powerman2026, @rubensalmeida and @toddfrederick for the changes in this release.
 
 ## [2.7.1] - 2026-11-23
 
@@ -48,7 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A resumed `restore` that was interrupted after detaching the rescue disk asks you to type the boot disk name, and keeps the rescue disk; the command to check it is printed
 - If you used Windows rescue with 2.7.0 or older, restore the VM with 2.7.1 and delete local `gce-rescue` log files from that rescue
 
-## [2.7.0] - 2026-11-14
+## [2.7.0] - 2026-11-13
 
 ### Added
 - `repair`: automatic Windows Boot Manager (BCD) repair. `windows_boot_manager` findings (`0xc000000e`, `0xc000000f`, `0xc0000225`, `0xc000014c`, `BOOTMGR is missing`) are now auto-repaired via `windows_bcd_fix.ps1` without `--fix-script` (#232, #227, contributed by @rubensalmeida)
@@ -89,7 +92,7 @@ Thanks to @kirtxn and @rubensalmeida for the changes in this release.
 ### Contributors
 Thanks to @kirtxn, @srijan116 and @rubensalmeida for the changes in this release. Welcome @rubensalmeida, who made their first contribution in #185.
 
-## [2.5.0] - 2026-08-23
+## [2.5.0] - 2026-08-25
 
 ### Added
 - `repair`: automatic GRUB bootloader repair on Linux. The `grub` category (missing or empty `grub.cfg`, broken kernel paths, invalid filesystem UUIDs, corrupt EFI modules) is now auto-repaired by chrooting into the affected disk, regenerating the GRUB configuration and reinstalling the bootloader. Detects separate `/boot` and `/boot/efi` partitions and handles Debian/Ubuntu and RHEL-family distributions. Validated end to end against five real failure modes (#157, #158)
@@ -99,7 +102,7 @@ Thanks to @kirtxn, @srijan116 and @rubensalmeida for the changes in this release
 - Windows: post-repair boot verification reported a VM as healthy while it was stuck at a boot-manager error, because verification only read serial port 1 with Linux patterns. Verification now applies Windows patterns against port 2 (#124, #152)
 - Tests: running `pytest` no longer leaves CLI log files in the repository root (#163)
 
-## [2.4.0] - 2026-07-24
+## [2.4.0] - 2026-07-30
 
 ### Added
 - `diagnose`: expanded from fstab-only to 21 boot-failure categories (81 patterns) across the boot chain, storage, kernel, and runtime (#148)
@@ -152,7 +155,7 @@ Thanks to @kirtxn, @srijan116 and @rubensalmeida for the changes in this release
 ### Changed
 - Post-GA README and CI workflow updates (#83).
 
-## [2.0.0] - 2026-03-04
+## [2.0.0] - 2026-03-17
 
 ### GA Release
 - CLI command renamed from `gce-rescue-v2` to `gce-rescue`
