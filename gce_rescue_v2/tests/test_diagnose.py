@@ -3260,6 +3260,38 @@ class TestFstabDistroBroadening:
         # Root cause wins; the generic emergency catch-all stays demoted.
         assert 'fstab_emergency_mode' not in names
 
+    def test_snap_auto_import_flag_is_not_a_mount_failure(self):
+        """Ubuntu 22.04 with snapd: systemd-udevd logs a routine exit code 1
+        for 'snap auto-import --mount=/dev/sda1'. On a boot stalled for
+        another reason, the flag matched 'mount.*failed' and `repair` went
+        after an fstab that is fine (#276)."""
+        serial = (
+            "Jan 01 00:00:05 vm-1 systemd-udevd[439]: sda1: Process "
+            "'/usr/bin/unshare -m /usr/bin/snap auto-import "
+            "--mount=/dev/sda1' failed with exit code 1.\n"
+            "systemd[1]: Starting systemd-networkd-wait-online.service - "
+            "Wait for Network to be Configured...\n"
+        )
+        data = _diagnose(serial)
+        names = [e['name'] for e in data['boot_errors']]
+        assert 'fstab_mount_failed' not in names
+        assert data['diagnosis_status'] == 'healthy'
+
+    def test_snap_auto_import_flag_does_not_replace_a_real_failure(self):
+        """The last match wins, so the flag also hid an earlier real one."""
+        serial = (
+            "Jan 01 00:00:04 vm-1 mount[430]: mount failed for /opt\n"
+            "Jan 01 00:00:05 vm-1 systemd-udevd[439]: sda1: Process "
+            "'/usr/bin/unshare -m /usr/bin/snap auto-import "
+            "--mount=/dev/sda1' failed with exit code 1.\n"
+        )
+        data = _diagnose(serial)
+        patterns = [
+            e['detected_pattern'] for e in data['boot_errors']
+            if e['name'] == 'fstab_mount_failed'
+        ]
+        assert patterns == ['mount[430]: mount failed']
+
 
 # ---------------------------------------------------------------------------
 # TestDistroBroadeningRedTeamRegressions

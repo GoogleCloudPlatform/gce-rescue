@@ -276,6 +276,21 @@ def latest_boot_completed(serial_output: str) -> bool:
 _OOM_KILL_RE = re.compile(
     r'(Memory cgroup )?out of memory: Kill(?:ed)? process \d+', re.IGNORECASE)
 _OOM_CONSTRAINT_RE = re.compile(r'oom-kill:constraint=(\w+)')
+# The invocation header that opens every OOM report (same anchor as the
+# oom rule in diagnose_rules/oom.yaml).
+_OOM_INVOKED_RE = re.compile(r'invoked oom-killer: gfp_mask=')
+
+
+def has_oom_kill(serial_output: str) -> bool:
+    """Whether serial_output holds any OOM kill evidence.
+
+    Checks the same lines as the oom rule: the kill line, the 4.19+
+    oom-kill summary line, or the 'invoked oom-killer' header.
+    """
+    if not serial_output:
+        return False
+    return any(regex.search(serial_output)
+               for regex in (_OOM_KILL_RE, _OOM_CONSTRAINT_RE, _OOM_INVOKED_RE))
 
 
 def oom_kills_only_memcg(serial_output: str) -> bool:

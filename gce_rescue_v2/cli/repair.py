@@ -998,7 +998,8 @@ def handle_repair(args: argparse.Namespace) -> int:
     spinner = _Spinner("Validating permissions")
     if not debug:
         spinner.start()
-    valid = orchestrator.validate()
+    # Only the diagnosis can tell whether this repair needs rescue mode.
+    valid = orchestrator.validate(defer_rescue_permissions=not config.fix_script)
     if not debug:
         spinner.stop()
     if not valid:
@@ -1033,6 +1034,9 @@ def handle_repair(args: argparse.Namespace) -> int:
         print("  No boot issues found. Nothing to repair.")
         print("  Run 'diagnose' for details.")
         return 0
+
+    if fixable and not orchestrator.validate_rescue_permissions():
+        return 1
 
     oom, oom_exit = _prepare_oom_repair(
         args, orchestrator, diagnosis, config, project,

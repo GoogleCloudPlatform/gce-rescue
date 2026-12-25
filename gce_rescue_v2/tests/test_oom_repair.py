@@ -5,7 +5,9 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from gce_rescue_v2.core.diagnosis import latest_boot_output, oom_kills_only_memcg
+from gce_rescue_v2.core.diagnosis import (
+    has_oom_kill, latest_boot_output, oom_kills_only_memcg,
+)
 from gce_rescue_v2.operations.base import OperationResult
 from gce_rescue_v2.orchestration.repair import RepairOrchestrator
 
@@ -70,6 +72,23 @@ class TestOomKillsOnlyMemcg:
         assert oom_kills_only_memcg('') is False
 
 
+class TestHasOomKill:
+
+    def test_kill_line(self):
+        assert has_oom_kill('Out of memory: Killed process 812 (java)\n') is True
+
+    def test_summary_line(self):
+        assert has_oom_kill('oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null)\n') is True
+
+    def test_invoked_header(self):
+        assert has_oom_kill('java invoked oom-killer: gfp_mask=0x140cca\n') is True
+
+    def test_no_kill(self):
+        assert has_oom_kill('Startup finished in 5s\n') is False
+        assert has_oom_kill('') is False
+        assert has_oom_kill(None) is False
+
+
 OOM_DIAGNOSIS = {'boot_errors': [{'category': 'oom', 'name': 'oom_killed_process'}]}
 MIG_URL = 'projects/123/zones/zone-a/instanceGroupManagers/web'
 
@@ -112,6 +131,34 @@ class TestOomResizeBlocker:
         assert 'instance template' in reason
 
 
+class TestOomResizeBlockerLatestBoot:
+    """Only kills in the latest boot decide the proposal (#266)."""
+
+    @staticmethod
+    def _boot(body=''):
+        return (f'[0.0] Linux version {KERNEL} (x) #1 SMP\n{body}'
+                '[12.0] systemd[1]: Startup finished in 12.0s (kernel) + 9s.\n')
+
+    def test_kill_in_earlier_boot_only(self):
+        serial = self._boot(GLOBAL_KILL) + self._boot()
+        reason = _orchestrator(serial=serial).oom_resize_blocker(OOM_DIAGNOSIS)
+        assert reason is not None
+        assert 'earlier boot' in reason
+
+    def test_kill_in_latest_boot(self):
+        serial = self._boot() + self._boot(GLOBAL_KILL)
+        assert _orchestrator(serial=serial).oom_resize_blocker(OOM_DIAGNOSIS) is None
+
+    def test_memcg_kill_in_latest_boot_after_earlier_global_kill(self):
+        serial = self._boot(GLOBAL_KILL) + self._boot(MEMCG_KILL)
+        reason = _orchestrator(serial=serial).oom_resize_blocker(OOM_DIAGNOSIS)
+        assert 'memory cgroup' in reason
+
+    def test_global_kill_in_latest_boot_after_earlier_memcg_kill(self):
+        serial = self._boot(MEMCG_KILL) + self._boot(GLOBAL_KILL)
+        assert _orchestrator(serial=serial).oom_resize_blocker(OOM_DIAGNOSIS) is None
+
+
 class TestMissingMachineTypePermission:
 
     def _permissions(self, orch, granted):
@@ -119,21 +166,33 @@ class TestMissingMachineTypePermission:
         test_iam.return_value.execute.return_value = {'permissions': granted}
         return test_iam
 
-    def test_granted(self):
-        orch = _orchestrator()
-        test_iam = self._permissions(orch, ['compute.instances.setMachineType'])
+    permissions = [
+        'compute.instances.get', 'compute.instances.stop',
+        'compute.instances.start', 'compute.instances.setMachineType',
+    ]
 
-        assert orch.missing_machine_type_permission() is None
+    def test_resize_without_rescue_permissions(self, mock_vm_response):
+        orch = _orchestrator()
+        compute = orch.tracked_compute
+        compute.instances.return_value.get.return_value.execute.return_value = (
+            mock_vm_response)
+        test_iam = self._permissions(orch, self.permissions)
+        with patch('google.auth.default', return_value=(Mock(), 'proj')), \
+                patch('gce_rescue_v2.validators.BaseValidator._create_tracked_client',
+                      return_value=compute):
+            assert orch.validate(defer_rescue_permissions=True)
+            assert orch.missing_machine_type_permission() is None
         test_iam.assert_called_once_with(
             project='proj', zone='zone-a', resource='vm-1',
-            body={'permissions': ['compute.instances.setMachineType']})
+            body={'permissions': self.permissions})
+        compute.disks.assert_not_called()
 
-    def test_missing(self):
+    @pytest.mark.parametrize('missing', permissions)
+    def test_missing(self, missing):
         orch = _orchestrator()
-        self._permissions(orch, [])
+        self._permissions(orch, [p for p in self.permissions if p != missing])
 
-        assert (orch.missing_machine_type_permission()
-                == 'compute.instances.setMachineType')
+        assert orch.missing_machine_type_permission() == missing
 
 
 class TestProposeMachineType:
@@ -320,7 +379,7 @@ class TestRepairCliOom:
 
     def _run(self, args, boot_errors=(OOM_ERROR,), fixable=(), inputs=(),
              blocker=None, proposed=MEDIUM, repair_result=SUCCESS,
-             missing_permission=None, external_ip=None):
+             missing_permission=None, external_ip=None, rescue_allowed=True):
         from gce_rescue_v2.cli.repair import handle_repair
         from gce_rescue_v2.core.config import RescueConfig
 
@@ -339,6 +398,7 @@ class TestRepairCliOom:
         orch = Mock()
         orch.config = RescueConfig()
         orch.validate.return_value = True
+        orch.validate_rescue_permissions.return_value = rescue_allowed
         orch.diagnose.return_value = {
             'vm_name': 'vm-1', 'zone': 'us-central1-a', 'status': 'RUNNING',
             'diagnosis_status': 'boot_errors_detected',
@@ -390,6 +450,8 @@ class TestRepairCliOom:
         assert rc == 0
         orch.execute_machine_type_change.assert_called_once_with('e2-medium')
         orch.execute.assert_not_called()
+        orch.validate.assert_called_once_with(defer_rescue_permissions=True)
+        orch.validate_rescue_permissions.assert_not_called()
 
     def test_plan_warns_about_stop_and_ephemeral_ip(self, capsys):
         rc, orch = self._run(_cli_args(), inputs=['y', 'y'],
@@ -570,6 +632,15 @@ class TestRepairCliOom:
         assert rc == 0
         assert '--machine-type ignored' in capsys.readouterr().out
         orch.execute.assert_called_once()
+        orch.execute_machine_type_change.assert_not_called()
+
+    def test_mixed_repair_needs_rescue_permissions(self):
+        rc, orch = self._run(_cli_args(quiet=True, machine_type='e2-medium'),
+                             boot_errors=[GRUB_ERROR, OOM_ERROR],
+                             fixable=['grub'], rescue_allowed=False)
+
+        assert rc == 1
+        orch.execute.assert_not_called()
         orch.execute_machine_type_change.assert_not_called()
 
     def test_with_other_repair_runs_it_first(self):
