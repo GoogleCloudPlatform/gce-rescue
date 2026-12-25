@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `diagnose`: live-validated Windows kernel bugcheck patterns (`windows_bugcheck.yaml`) on an EMS-enabled Windows Server 2022 VM (`0x7B INACCESSIBLE_BOOT_DEVICE` and `0xDEADDEAD`), added EMS `<BP>` XML `STOPCODE` / `<INSTANCE CLASSNAME="BLUESCREEN">`, modern `!SAC>` crash banner (`Your (?:PC|device) ran into a problem...`), and port-1 `pvpanic.sys` stacktrace regexes so `windows_bugcheck_generic` catches modern GCE Windows Server BSODs that omit legacy `*** STOP: 0x000000XX` text (#270)
 - `diagnose`: the routine `snap auto-import --mount=/dev/sdX` exit message that `systemd-udevd` logs on Ubuntu no longer counts as a failed mount (`fstab_mount_failed`), so `repair` does not go after a healthy fstab when the boot stalls for another reason (#276)
 - `repair`: an out-of-memory repair that only changes the machine type no longer requires the disk and snapshot permissions of a full rescue; it checks `compute.instances.get`, `stop`, `start` and `setMachineType` before the VM is stopped (#267)
+- Windows: preserve the original `.gce-repair-backup` copy of `BCD` on repeat runs of `windows_bcd_fix.ps1`, copy without `-Force` / `-ErrorAction SilentlyContinue`, and abort before running `bcdboot.exe` if creating the backup fails (Refs #268)
 
 ## [2.7.1] - 2026-11-23
 
