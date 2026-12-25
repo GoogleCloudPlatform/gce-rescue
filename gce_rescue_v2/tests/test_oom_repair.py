@@ -5,7 +5,9 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from gce_rescue_v2.core.diagnosis import latest_boot_output, oom_kills_only_memcg
+from gce_rescue_v2.core.diagnosis import (
+    has_oom_kill, latest_boot_output, oom_kills_only_memcg,
+)
 from gce_rescue_v2.operations.base import OperationResult
 from gce_rescue_v2.orchestration.repair import RepairOrchestrator
 
@@ -70,6 +72,23 @@ class TestOomKillsOnlyMemcg:
         assert oom_kills_only_memcg('') is False
 
 
+class TestHasOomKill:
+
+    def test_kill_line(self):
+        assert has_oom_kill('Out of memory: Killed process 812 (java)\n') is True
+
+    def test_summary_line(self):
+        assert has_oom_kill('oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null)\n') is True
+
+    def test_invoked_header(self):
+        assert has_oom_kill('java invoked oom-killer: gfp_mask=0x140cca\n') is True
+
+    def test_no_kill(self):
+        assert has_oom_kill('Startup finished in 5s\n') is False
+        assert has_oom_kill('') is False
+        assert has_oom_kill(None) is False
+
+
 OOM_DIAGNOSIS = {'boot_errors': [{'category': 'oom', 'name': 'oom_killed_process'}]}
 MIG_URL = 'projects/123/zones/zone-a/instanceGroupManagers/web'
 
@@ -110,6 +129,34 @@ class TestOomResizeBlocker:
               'metadata': {'items': [{'key': 'created-by', 'value': MIG_URL}]}}
         reason = _orchestrator(vm, GLOBAL_KILL).oom_resize_blocker(OOM_DIAGNOSIS)
         assert 'instance template' in reason
+
+
+class TestOomResizeBlockerLatestBoot:
+    """Only kills in the latest boot decide the proposal (#266)."""
+
+    @staticmethod
+    def _boot(body=''):
+        return (f'[0.0] Linux version {KERNEL} (x) #1 SMP\n{body}'
+                '[12.0] systemd[1]: Startup finished in 12.0s (kernel) + 9s.\n')
+
+    def test_kill_in_earlier_boot_only(self):
+        serial = self._boot(GLOBAL_KILL) + self._boot()
+        reason = _orchestrator(serial=serial).oom_resize_blocker(OOM_DIAGNOSIS)
+        assert reason is not None
+        assert 'earlier boot' in reason
+
+    def test_kill_in_latest_boot(self):
+        serial = self._boot() + self._boot(GLOBAL_KILL)
+        assert _orchestrator(serial=serial).oom_resize_blocker(OOM_DIAGNOSIS) is None
+
+    def test_memcg_kill_in_latest_boot_after_earlier_global_kill(self):
+        serial = self._boot(GLOBAL_KILL) + self._boot(MEMCG_KILL)
+        reason = _orchestrator(serial=serial).oom_resize_blocker(OOM_DIAGNOSIS)
+        assert 'memory cgroup' in reason
+
+    def test_global_kill_in_latest_boot_after_earlier_memcg_kill(self):
+        serial = self._boot(MEMCG_KILL) + self._boot(GLOBAL_KILL)
+        assert _orchestrator(serial=serial).oom_resize_blocker(OOM_DIAGNOSIS) is None
 
 
 class TestMissingMachineTypePermission:
