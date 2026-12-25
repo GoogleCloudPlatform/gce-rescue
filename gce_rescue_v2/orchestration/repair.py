@@ -37,8 +37,8 @@ import httplib2
 from ..core.auth import RetryingHttpRequest
 from ..core.config import RescueConfig, RestoreConfig, VERSION, build_user_agent
 from ..core.diagnosis import (
-    initramfs_kernel_versions, is_safe_root_device, latest_boot_output,
-    oom_kills_only_memcg,
+    has_oom_kill, initramfs_kernel_versions, is_safe_root_device,
+    latest_boot_output, oom_kills_only_memcg,
 )
 from ..core.fix_catalog import (
     INITRAMFS_REBUILD_PATTERNS, SUPPORTED_FIX_CATEGORIES,
@@ -677,9 +677,14 @@ class RepairOrchestrator:
         """Return why a larger machine type cannot fix the oom findings.
 
         Returns None when the machine type repair applies: the diagnosis
-        has an oom finding, at least one kill was VM-wide (not a memory
-        cgroup hitting its own limit), and no managed instance group would
-        revert the change from its template.
+        has an oom finding, the latest boot has a kill, at least one kill
+        in that boot was VM-wide (not a memory cgroup hitting its own
+        limit), and no managed instance group would revert the change
+        from its template.
+
+        Kills stay in the serial buffer across reboots, so only the latest
+        boot is looked at, the same as the check after the change
+        (_verify_boot_after_repair with latest_boot_only=True).
         """
         if not any(e.get('category') == 'oom'
                    for e in diagnosis.get('boot_errors', [])):
@@ -694,7 +699,13 @@ class RepairOrchestrator:
         serial_output = compute.instances().getSerialPortOutput(
             project=self.project, zone=self.zone, instance=self.vm_name
         ).execute().get('contents', '')
-        if oom_kills_only_memcg(serial_output):
+        latest_boot = latest_boot_output(serial_output)
+        if not has_oom_kill(latest_boot):
+            return (
+                "the out-of-memory kill is from an earlier boot; the VM has "
+                "not run out of memory since it last started"
+            )
+        if oom_kills_only_memcg(latest_boot):
             return (
                 "every kill hit a memory cgroup limit (container or service), "
                 "not the VM's memory; raise that limit instead"
