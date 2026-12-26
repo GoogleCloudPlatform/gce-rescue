@@ -9,6 +9,7 @@ from googleapiclient.errors import HttpError
 from gce_rescue_v2.core.diagnosis import analyze_serial_output
 from gce_rescue_v2.operations.diagnose import DiagnoseOperation
 from gce_rescue_v2.operations.base import OperationResult
+from gce_rescue_v2.utils.report_formatter import DiagnosisReportFormatter
 
 
 # ---------------------------------------------------------------------------
@@ -4318,6 +4319,29 @@ class TestOomDetection:
         assert err['name'] == 'oom_killed_process'
         assert err['severity'] == 'warning'
         assert err['category'] == 'oom'
+
+    def test_earlier_boot_oom_does_not_suggest_repair(self):
+        data = _diagnose(
+            "Out of memory: Killed process 812 (java)\n"
+            "Linux version 6.1.0-28-cloud-amd64 (x) #1\n"
+            "Startup finished in 5s\n"
+        )
+        report = DiagnosisReportFormatter().format_report(data)
+        assert data['boot_errors'][0]['category'] == 'oom'
+        assert 'earlier boot' in report
+        assert 'gce-rescue repair' not in report
+        assert 'set-machine-type' not in report
+        assert 'larger machine type' not in report
+
+    def test_new_oom_after_reset_still_suggests_repair(self):
+        data = _diagnose(
+            "Out of memory: Killed process 812 (java)\n"
+            "Linux version 6.1.0-28-cloud-amd64 (x) #1\n"
+            "python invoked oom-killer: gfp_mask=0x140cca\n"
+        )
+        report = DiagnosisReportFormatter().format_report(data)
+        assert 'earlier boot' not in report
+        assert 'gce-rescue repair test-vm --zone=zone-a' in report
 
     def test_invoked_oom_killer_line_alone_detected(self):
         """The invocation header alone (kill line lost to buffer rotation)

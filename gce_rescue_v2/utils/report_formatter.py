@@ -187,7 +187,10 @@ class DiagnosisReportFormatter:
         """Format the consolidated fix section at the bottom."""
         vm_name = diagnosis['vm_name']
         zone = diagnosis['zone']
-        errors = diagnosis.get('boot_errors', [])
+        errors = [e for e in diagnosis.get('boot_errors', [])
+                  if not e.get('earlier_boot')]
+        if not errors:
+            return ""
 
         issue_word = "this issue" if len(errors) == 1 else "these issues"
         lines = [f"To fix {issue_word}:", ""]
