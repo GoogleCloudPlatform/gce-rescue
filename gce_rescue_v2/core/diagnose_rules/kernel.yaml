@@ -91,6 +91,14 @@ patterns:
       # 4-digit error code, because bare 'Oops' appears in ordinary log
       # prose and application output.
       - '^(?:\[[\d\. ]+\] ?)?Oops: \d{4}'
+      # Linux 6.10+ doubles the prefix: 'Oops: Oops: 0000 [#1] PREEMPT SMP'.
+      # The line-anchored x86 regex above does not match it because the
+      # first 'Oops: ' is followed by 'Oops:' rather than a 4-digit code.
+      - '^(?:\[[\d\. ]+\] ?)?Oops: Oops: \d{4}'
+      # General protection fault on a non-canonical address (Linux 6.10+
+      # wording): 'general protection fault, probably for non-canonical
+      # address 0x...'. Kernel-only phrase, no prose collision.
+      - 'general protection fault, probably for non-canonical address'
       # arm64 (T2A) Oops header: 'Internal error: Oops: 96000004 [#1]
       # PREEMPT SMP' - the arm64 fault path prefixes 'Internal error: ',
       # so the line-anchored x86 regex above never matches it.

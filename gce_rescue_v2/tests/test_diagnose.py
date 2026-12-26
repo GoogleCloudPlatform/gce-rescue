@@ -3829,6 +3829,30 @@ class TestKernelEarlyFaultDetection:
         names = [e.name for e in result.boot_errors]
         assert 'kernel_bug_oops' in names
 
+    def test_linux_6_10_oops_and_gpf_detected(self):
+        """Linux 6.10+ 'Oops: Oops: 0000 [#1]' header and the 'general
+        protection fault, probably for non-canonical address' message
+        both report kernel_bug_oops; the older 'Oops: 0002' form still
+        matches."""
+        new_oops = (
+            "[  310.412345] Oops: Oops: 0000 [#1] PREEMPT SMP NOPTI\n"
+            "[  310.418442] RIP: 0010:broken_driver_fn+0x12/0x40\n"
+        )
+        new_gpf = (
+            "[  420.512345] general protection fault, probably for "
+            "non-canonical address 0xdead000000000100: 0000 [#1] SMP PTI\n"
+        )
+        old_oops = (
+            "[  184.136122] Oops: 0002 [#1] SMP PTI\n"
+            "[  184.141233] RIP: 0010:broken_driver_fn+0x12/0x40 "
+            "[broken_driver]\n"
+        )
+        for serial in (new_oops, new_gpf, old_oops):
+            result = analyze_serial_output(serial, 'test-vm', 'zone-a',
+                                           'TERMINATED')
+            names = [e.name for e in result.boot_errors]
+            assert 'kernel_bug_oops' in names, serial
+
     def test_oops_in_prose_not_flagged(self):
         """Bare 'Oops'/'oops' in ordinary log prose must never match - the
         pattern requires the Oops header with a 4-digit error code."""
