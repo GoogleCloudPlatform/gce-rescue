@@ -44,7 +44,9 @@ from ..core.fix_catalog import (
     INITRAMFS_REBUILD_PATTERNS, SUPPORTED_FIX_CATEGORIES,
     grub_findings_only_missing_initrd, selinux_findings_only_relabel,
 )
-from ..core.machine_types import machine_type_name, next_larger_machine_type
+from ..core.machine_types import (
+    in_place_change_blocker, machine_type_name, next_larger_machine_type,
+)
 from ..operations import (
     DiagnoseOperation, SetMachineTypeOperation, StartVMOperation,
     StopVMOperation,
@@ -694,8 +696,8 @@ class RepairOrchestrator:
         Returns None when the machine type repair applies: the diagnosis
         has an oom finding, the latest boot has a kill, at least one kill
         in that boot was VM-wide (not a memory cgroup hitting its own
-        limit), and no managed instance group would revert the change
-        from its template.
+        limit), no managed instance group would revert the change from
+        its template, and Compute Engine supports the change for this VM.
 
         Kills stay in the serial buffer across reboots, so only the latest
         boot is looked at, the same as the check after the change
@@ -724,6 +726,21 @@ class RepairOrchestrator:
             return (
                 "every kill hit a memory cgroup limit (container or service), "
                 "not the VM's memory; raise that limit instead"
+            )
+        # Checked before the VM is stopped: the stop alone would already
+        # discard the data on a Local SSD.
+        vm_info = self._vm_info or {}
+        unsupported = in_place_change_blocker(
+            {'name': machine_type_name(vm_info.get('machineType', ''))})
+        if unsupported is None and any(
+                disk.get('type') == 'SCRATCH'
+                for disk in vm_info.get('disks', [])):
+            unsupported = "the VM has Local SSD attached"
+        if unsupported:
+            return (
+                f"{unsupported}, and Compute Engine cannot change the machine "
+                f"type of such a VM in place; move the workload to a new, "
+                f"larger VM instead"
             )
         return None
 
