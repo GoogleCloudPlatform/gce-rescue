@@ -94,6 +94,7 @@ _BY_DIR_FSTAB_PREFIX = {
     'by-uuid': 'UUID=',
     'by-label': 'LABEL=',
     'by-partuuid': 'PARTUUID=',
+    'by-partlabel': 'PARTLABEL=',
 }
 
 
@@ -1344,36 +1345,37 @@ class RepairOrchestrator:
         This prevents false-positive commenting of legitimate secondary disk entries.
 
         Returns:
-            Deduplicated list of identifier strings (UUIDs, device names, mount paths).
+            Deduplicated list of identifiers as fstab writes them (UUID=...,
+            LABEL=..., /dev/..., mount paths). The fix script compares whole
+            fields, so each value keeps its type.
         """
         targets = []
         seen = set()
 
+        # (regex, prefix that makes the captured value an fstab identifier)
         extraction_patterns = [
-            # UUID from "UUID=xxx" or "can't find UUID=xxx"
-            (r'UUID=([\w-]+)', 1),
+            # UUID from "UUID=xxx" or "can't find UUID=xxx" (not PARTUUID=)
+            (r'(?<!PART)UUID=([\w-]+)', 'UUID='),
             # UUID from /dev/disk/by-uuid/xxx paths
-            (r'/by-uuid/([\w-]+)', 1),
-            # Systemd escaped device path: dev-disk-by\x2duuid-UUID.device
-            # systemd replaces / with - and escapes special chars
-            (r'dev-disk-by\\x2duuid-([\w-]+)\.device', 1),
-            # Systemd escaped device path (already unescaped): dev-disk-by-uuid-UUID.device
-            (r'dev-disk-by-uuid-([\w-]+)\.device', 1),
-            # PARTUUID from "PARTUUID=xxx"
-            (r'PARTUUID=([\w-]+)', 1),
-            # Systemd escaped PARTUUID: dev-disk-by\x2dpartuuid-UUID.device
-            (r'dev-disk-by\\x2dpartuuid-([\w-]+)\.device', 1),
-            (r'dev-disk-by-partuuid-([\w-]+)\.device', 1),
+            (r'/by-uuid/([\w-]+)', 'UUID='),
+            # Systemd device unit, already decoded: dev-disk-by-uuid-UUID.device
+            (r'dev-disk-by-uuid-([\w-]+)\.device', 'UUID='),
+            # PARTUUID from "PARTUUID=xxx", by-partuuid path or systemd unit
+            (r'PARTUUID=([\w-]+)', 'PARTUUID='),
+            (r'/by-partuuid/([\w-]+)', 'PARTUUID='),
+            (r'dev-disk-by-partuuid-([\w-]+)\.device', 'PARTUUID='),
             # Raw device like /dev/sdb1
-            (r'/dev/(sd[a-z]+\d*)', 1),
+            (r'/dev/(sd[a-z]+\d*)', '/dev/'),
             # Raw NVMe devices (e.g. /dev/nvme0n1, /dev/nvme1n1p2)
-            (r'/dev/(nvme\d+n\d+(?:p\d+)?)', 1),
+            (r'/dev/(nvme\d+n\d+(?:p\d+)?)', '/dev/'),
             # Systemd unit name -> mount point (e.g., "mnt-data.mount" -> /mnt/data)
-            (r'for ([\w.-]+)\.mount', 1),
-            # Disk label from /dev/disk/by-label/xxx
-            (r'/by-label/([\w-]+)', 1),
-            # LABEL= entries
-            (r'LABEL=([\w-]+)', 1),
+            (r'for ([\w.-]+)\.mount', '/'),
+            # Filesystem label from "LABEL=xxx" (not PARTLABEL=) or by-label path
+            (r'(?<!PART)LABEL=([\w-]+)', 'LABEL='),
+            (r'/by-label/([\w-]+)', 'LABEL='),
+            # Partition label from "PARTLABEL=xxx" or by-partlabel path
+            (r'PARTLABEL=([\w-]+)', 'PARTLABEL='),
+            (r'/by-partlabel/([\w-]+)', 'PARTLABEL='),
         ]
 
         for err in diagnosis.get('boot_errors', []):
@@ -1390,13 +1392,14 @@ class RepairOrchestrator:
                 pattern_text
             )
 
-            for regex, group in extraction_patterns:
+            for regex, prefix in extraction_patterns:
                 match = re.search(regex, pattern_text, re.IGNORECASE)
                 if match:
-                    value = match.group(group)
+                    value = match.group(1)
                     # Convert systemd unit name to mount path: mnt-data -> /mnt/data
-                    if regex.startswith(r'for '):
-                        value = '/' + value.replace('-', '/')
+                    if prefix == '/':
+                        value = value.replace('-', '/')
+                    value = prefix + value
                     if value not in seen:
                         seen.add(value)
                         targets.append(value)
