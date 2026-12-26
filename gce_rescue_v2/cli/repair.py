@@ -543,9 +543,14 @@ def _prepare_oom_repair(args: argparse.Namespace, orchestrator,
     return oom, None
 
 
-def _prompt_machine_type(oom: Dict[str, Any],
-                         zone: str) -> Tuple[Optional[str], int]:
+def _prompt_machine_type(oom: Dict[str, Any], zone: str,
+                         advice: List[str]) -> Tuple[Optional[str], int]:
     """Prompt for the machine type of the oom repair.
+
+    Args:
+        oom: The machine type repair from _prepare_oom_repair().
+        zone: Zone of the VM.
+        advice: Lines shown before the question, for a one-time event.
 
     Returns:
         Tuple of (machine_type, '' to skip, or None on abort;
@@ -553,10 +558,17 @@ def _prompt_machine_type(oom: Dict[str, Any],
     """
     current = oom['machine_types'].get(oom['current'])
     proposed = oom['proposed']
-    print("")
-    print(f"  Out of memory: [{oom['current']}] ({_memory_gb(current)}) is "
-          f"too small for the workload.")
-    lines_printed = 2
+    intro = [
+        "",
+        f"  The VM ran out of memory on [{oom['current']}] "
+        f"({_memory_gb(current)}).",
+        *advice,
+        "  If it keeps happening, use a larger machine type. It costs more "
+        "to run.",
+    ]
+    for line in intro:
+        print(line)
+    lines_printed = len(intro)
     if proposed:
         prompt = (f"  Change machine type? Enter a type, 'y' for "
                   f"{proposed['name']} ({_memory_gb(proposed)}), or 'n' to "
@@ -678,7 +690,12 @@ def _run_oom_only_repair(args: argparse.Namespace, orchestrator,
             print(line)
         total_printed_lines = len(intro_block)
         if oom['target'] is None:
-            target, prompt_lines = _prompt_machine_type(oom, args.zone)
+            target, prompt_lines = _prompt_machine_type(oom, args.zone, [
+                "  If this happened only once, answer 'n' and try a restart "
+                "first:",
+                f"    $ gcloud compute instances reset {args.instance_name} "
+                f"--zone={args.zone} --project={project}",
+            ])
             total_printed_lines += prompt_lines
             if target is None:
                 return 0
@@ -1227,7 +1244,10 @@ def handle_repair(args: argparse.Namespace) -> int:
                     print(line)
                 total_printed_lines += len(intro_block)
                 plan_block = ["", "  Repair plan:"]
-            target, prompt_lines = _prompt_machine_type(oom, args.zone)
+            target, prompt_lines = _prompt_machine_type(oom, args.zone, [
+                "  If this happened only once, answer 'n': this repair "
+                "restarts the VM anyway.",
+            ])
             total_printed_lines += prompt_lines
             if target is None:
                 return 0
