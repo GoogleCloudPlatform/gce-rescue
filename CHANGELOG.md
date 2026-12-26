@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `repair`: packaged Windows Safe Mode & SAC/Boot-EMS fix script (`--fix-script=windows_safe_mode_fix.ps1`); backs up the BCD store to `BCD.gce-safe-mode-backup`, sets `safeboot network`, `bootems Yes`, and `ems Yes` offline, flushes the boot partition cache before releasing any temporary drive letter, refuses BitLocker-locked volumes, and prints the `bcdedit /deletevalue {default} safeboot` exit hint (#231)
 
 ### Fixed
+- `diagnose` / `repair`: when several fstab entries fail in the same boot, every one is reported and repaired, not only the last (entries of an earlier boot are left alone). For other findings the newest matching line wins over every expression of the rule, so an old "no space left" line no longer hides a current one (#303)
 - `repair`: the fstab repair keeps the last line of a file that has no final newline; before, that entry was removed, even when it was the root entry. If the repaired file cannot be written, the original is put back (#292)
 - `repair`: the fstab repair only comments out entries whose whole identifier matches the failed device; before, `LABEL=db` also disabled `UUID=C3DB-11F2`, and `sdb1` also disabled `sdb10` (#293)
 - `diagnose`: label out-of-memory kills from an earlier boot and no longer suggest resizing the VM for them (#283)
