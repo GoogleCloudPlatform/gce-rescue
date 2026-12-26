@@ -66,6 +66,9 @@ Current options are:
 
 ### Issue / Pull request content
 
+Before you start on an issue, comment on it and wait until it is assigned to
+you. This avoids two people working on the same fix.
+
 Several useful templates for new issues and pull requests will be provided
 automatically. Although not mandatory, adhering to them helps standardize the
 review process.
