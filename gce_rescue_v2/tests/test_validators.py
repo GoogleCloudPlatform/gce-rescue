@@ -17,7 +17,7 @@ from googleapiclient.errors import HttpError
 from gce_rescue_v2.validators.base import ValidationRunner, BaseValidator
 from gce_rescue_v2.validators.credentials import CredentialsValidator
 from gce_rescue_v2.validators.iam_permissions import IAMPermissionsValidator
-from gce_rescue_v2.validators.vm_state import VMStateValidator
+from gce_rescue_v2.validators.vm_state import VMRestoreStateValidator, VMStateValidator
 
 
 class TestCredentialsValidator:
@@ -129,6 +129,21 @@ class TestVMStateValidator:
         instances = mock_compute.instances.return_value
         instances.get.return_value.execute.return_value = payload
         return instances
+
+    def test_restore_original_disk_name_containing_rescue_disk(self, mock_compute):
+        self._set_vm(mock_compute, {
+            "metadata": {"items": [{"key": "rescue-mode", "value": "123"}]},
+            "disks": [
+                {"source": "projects/p/zones/z/disks/rescue-disk-123", "boot": True},
+                {"source": "projects/p/zones/z/disks/my-rescue-disk-test", "boot": False},
+            ],
+        })
+        validator = VMRestoreStateValidator(mock_compute, "proj", "zone", "vm-1")
+
+        result = validator.validate()
+        assert result.passed, result.message
+        assert result.details["rescue_disk"] == "rescue-disk-123"
+        assert result.details["original_disk"] == "my-rescue-disk-test"
 
     def test_vm_running(self, mock_compute):
         """Test VM in RUNNING state - should pass."""
