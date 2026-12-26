@@ -1,6 +1,7 @@
 """Tests for DiagnoseOperation: serial console analysis, error handling, edge cases."""
 
 import logging
+import time
 from unittest.mock import Mock, patch, MagicMock
 
 import pytest
@@ -2892,6 +2893,34 @@ class TestCryptDetection:
         data = _diagnose(serial)
         names = [e['name'] for e in data['boot_errors']]
         assert 'crypt_unlock_wait' in names
+
+    @pytest.mark.parametrize('last_line, waiting', [
+        ('', True),
+        ('[  OK  ] Finished Cryptography Setup for luks-2f4c8e11.\n', False),
+    ], ids=['waiting', 'finished'])
+    def test_crypt_start_job_large_console(self, last_line, waiting):
+        """A 1 MB console of spinner lines used to take minutes."""
+        spinner = (
+            "[ ***  ] A start job is running for Cryptography Setup for "
+            "luks-2f4c8e11 (1min 30s / no limit)\n"
+        )
+        serial = spinner * (1_000_000 // len(spinner)) + last_line
+        start = time.monotonic()
+        data = _diagnose(serial)
+        assert time.monotonic() - start < 30
+        names = [e['name'] for e in data['boot_errors']]
+        assert ('crypt_unlock_wait' in names) == waiting
+
+    def test_crypt_start_job_after_other_spinner_on_one_line(self):
+        serial = (
+            "[ ***  ] A start job is running for Raise network interfaces "
+            "(5s / 5min)\r"
+            "[  *** ] A start job is running for Cryptography Setup for "
+            "luks-2f4c8e11 (6s / no limit)\n"
+        )
+        data = _diagnose(serial)
+        assert [e['detected_pattern'] for e in data['boot_errors']] == [
+            'A start job is running for Cryptography Setup for luks']
 
     def test_benign_start_job_not_flagged(self):
         """FP guard: 'A start job is running for' is a benign transient on
