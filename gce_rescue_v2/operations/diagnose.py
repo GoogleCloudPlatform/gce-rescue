@@ -307,7 +307,8 @@ class DiagnoseOperation(BaseOperation):
                     'context_lines': err.context_lines,
                     'matched_line_index': err.matched_line_index,
                     'kernel_version': err.kernel_version,
-                    'root_device': err.root_device
+                    'root_device': err.root_device,
+                    **({'earlier_boot': True} if err.earlier_boot else {}),
                 }
                 for err in diagnosis.boot_errors
             ],
