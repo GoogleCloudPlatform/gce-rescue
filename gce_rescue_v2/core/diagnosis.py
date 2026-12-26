@@ -312,16 +312,65 @@ _FSTAB_MULTI_MATCH_NAMES = frozenset({
 })
 
 
+_ANSI_RE = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
+
+# What a failed-mount line can name, most telling first. A device wins over
+# a mount point, so 'mount: /mnt/a: special device /dev/sdb does not exist'
+# belongs to /dev/sdb.
+_FSTAB_SUBJECT_RES = tuple(re.compile(r, re.IGNORECASE) for r in (
+    r'\b((?:PART)?(?:UUID|LABEL)=[^\s:,;\'")]+)',
+    r'(/dev/[^\s:,;\'")]+)',
+    r'waiting for device (\S+)',
+    r'\b(dev-[\w\\.:@+-]+\.device)\b',
+    r'([\w\\.:@+-]+\.mount)\b',
+    r'(?:Failed to mount|Dependency failed for) (/[^\s:,;\'")]+)',
+    r'\bmount[\w.]*(?:\[\d+\])?: (/[^\s:,;\'")]+)',
+    r'\bmounting \S+ on (/[^\s:,;\'")]+)',
+    r'\bmounting ([^\s:]+:/[^\s:,;\'")]*)',
+    r'special device (\S+) does not exist',
+))
+
+
+def _fstab_subject(text: str) -> str:
+    """Device or mount point a failed-mount line is about, '' if none.
+
+    Different spellings of one entry give the same result: 'UUID=X',
+    '/dev/disk/by-uuid/X' and the systemd unit 'dev-disk-by\\x2duuid-X.device',
+    or '/mnt/a' and 'mnt-a.mount'.
+    """
+    text = _ANSI_RE.sub('', text)
+    for regex in _FSTAB_SUBJECT_RES:
+        match = regex.search(text)
+        if not match:
+            continue
+        name = match.group(1).rstrip('.')
+        tag, sep, value = name.partition('=')
+        if sep and tag.upper() in ('UUID', 'LABEL', 'PARTUUID', 'PARTLABEL'):
+            return f'/dev/disk/by-{tag.lower()}/{value}'
+        unit = re.sub(r'\.(?:device|mount)$', '', name)
+        if '/' in name or (unit == name and not name.startswith('dev-')):
+            return name
+        # systemd unit names: '-' stands for '/', a real '-' is '\x2d'
+        return '/' + '/'.join(
+            re.sub(r'\\x([0-9a-fA-F]{2})',
+                   lambda m: chr(int(m.group(1), 16)), part)
+            for part in unit.split('-'))
+    return ''
+
+
 def _select_matches(pattern_def, text: str, boot_start: int):
     """Pick the match(es) that represent a pattern definition.
 
     One candidate per line: when several expressions match the same line, the
     one listed first (the more specific) wins. Normally the newest line is
-    returned. For the device-naming fstab patterns every distinct candidate
-    of the latest boot is returned, oldest first, one per distinct text from
-    the match start to the end of its line, PIDs aside (the match itself can
-    be cut short, as in 'Dependency failed for /m'); without a candidate in the
-    latest boot the newest one is returned as before.
+    returned. For the device-naming fstab patterns the latest boot gives one
+    match per device or mount point, so a retry with a new PID, time or
+    counter in its text is not a new finding. Of the lines about one entry
+    the earlier listed expression wins, then the newest line: a later
+    'mnt-a.mount: Failed with result' must not replace 'Dependency failed
+    for mnt-a.mount', which is what names the repair target. Lines that name
+    neither share their newest match. Without a candidate in the latest boot
+    the newest one is returned as before.
     """
     by_line = {}  # line start -> (expression index, match)
     for idx, regex_pattern in enumerate(pattern_def.patterns):
@@ -344,19 +393,25 @@ def _select_matches(pattern_def, text: str, boot_start: int):
                     by_line[start] = (idx, m)
     if not by_line:
         return []
-    ordered = [by_line[k][1] for k in sorted(by_line)]
+    ordered = [by_line[k] for k in sorted(by_line)]
     if pattern_def.name in _FSTAB_MULTI_MATCH_NAMES:
-        latest = [m for m in ordered if m.start() >= boot_start]
+        latest = [(i, m) for i, m in ordered if m.start() >= boot_start]
         if latest:
             unique = {}
-            for m in latest:
+            for idx, m in latest:
+                start = text.rfind('\n', 0, m.start()) + 1
                 end = text.find('\n', m.start())
-                tail = text[m.start():end if end >= 0 else len(text)]
-                # 'mount[812]: ...' repeats with a new PID on every retry
-                key = re.sub(r'\[\d+\]', '', tail).rstrip().lower()
-                unique[key] = m
-            return list(unique.values())
-    return ordered[-1:]
+                end = end if end >= 0 else len(text)
+                # From the match on first: a '\r' progress line may precede
+                # it on the same line and name another device.
+                key = (_fstab_subject(text[m.start():end])
+                       or _fstab_subject(text[start:end]))
+                if key and key in unique and unique[key][0] < idx:
+                    continue
+                unique.pop(key, None)  # keep the result oldest first
+                unique[key] = (idx, m)
+            return [m for _, m in unique.values()]
+    return [ordered[-1][1]]
 
 
 def latest_boot_completed(serial_output: str) -> bool:
@@ -747,8 +802,8 @@ def analyze_serial_output(
 
     # Check each pattern. Serial console buffers accumulate across reboots,
     # so use the newest matching line over all of the pattern's expressions
-    # (see _select_matches); fstab device findings keep every distinct match
-    # of the latest boot.
+    # (see _select_matches); fstab device findings keep one match per device
+    # or mount point of the latest boot.
     boot_start = len(serial_output) - len(latest_boot_output(serial_output))
     for pattern_def in BOOT_ERROR_PATTERNS:
         # OS scoping: skip patterns authored for a different OS. 'any'

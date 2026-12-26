@@ -3,7 +3,9 @@
 import logging
 from unittest.mock import Mock
 
-from gce_rescue_v2.core.diagnosis import analyze_serial_output
+import pytest
+
+from gce_rescue_v2.core.diagnosis import _fstab_subject, analyze_serial_output
 from gce_rescue_v2.orchestration.repair import RepairOrchestrator
 
 _UUID_A = '6c78e5d3-3672-4c05-8f65-fe4b9c1233a7'
@@ -15,6 +17,11 @@ _PAD = 'systemd[1]: Reached target Basic System.\n' * 3
 
 def _analyze(serial, status='TERMINATED'):
     return analyze_serial_output(serial, 'vm-1', 'zone-a', status)
+
+
+def _patterns(serial, name):
+    return [e.detected_pattern for e in _analyze(serial).boot_errors
+            if e.name == name]
 
 
 def _diagnosis_dict(result):
@@ -179,6 +186,49 @@ class TestFstabDependencyAndMountFailures:
                   if e.name == 'fstab_mount_failed']
         assert failed == ['mount[812]: /mnt/a: mount failed']
 
+    def test_retries_with_changing_text_are_one_finding_per_mount(self):
+        """Time, PID and counter change on every line, the mount does not."""
+        serial = _PAD + ''.join(
+            f"[  {n}.0] mount[{800 + n}]: /mnt/{mnt}: mount attempt {n} "
+            f"failed, retrying in {n * 2}s\n"
+            for n in range(1, 101) for mnt in ('a', 'b'))
+        assert _patterns(serial, 'fstab_mount_failed') == [
+            'mount[900]: /mnt/a: mount attempt 100 failed',
+            'mount[900]: /mnt/b: mount attempt 100 failed']
+
+    def test_retries_naming_no_mount_are_one_finding(self):
+        """kubelet names a volume, not a device or mount point."""
+        serial = _PAD + ''.join(
+            f"kubelet[1207]: E1226 10:{n // 60:02}:{n % 60:02}.000 "
+            f"nestedpendingoperations.go:348] MountVolume.SetUp failed for "
+            f'volume "data" (durationBeforeRetry {n}s)\n'
+            for n in range(200))
+        assert len(_patterns(serial, 'fstab_mount_failed')) == 1
+
+    def test_unnamed_retries_do_not_hide_a_named_mount(self):
+        serial = (_PAD + "[FAILED] Failed to mount /mnt/a.\n" + ''.join(
+            f'kubelet[1207]: MountVolume.SetUp failed for volume "v" ({n})\n'
+            for n in range(50)))
+        assert _patterns(serial, 'fstab_mount_failed') == [
+            'Failed to mount /mnt/a.', 'MountVolume.SetUp failed']
+
+    def test_unit_name_before_the_match_tells_mounts_apart(self):
+        """The rule matches from 'mount: Failed' on, after the unit name."""
+        serial = _PAD + ''.join(
+            f"systemd[1]: mnt-{mnt}.mount: Failed with result 'exit-code'.\n"
+            for mnt in ('a', 'b', 'a', 'b'))
+        assert len(_patterns(serial, 'fstab_mount_failed')) == 2
+
+    def test_later_vague_line_does_not_drop_the_repair_target(self):
+        """Only the 'Dependency failed' lines give repair a mount point."""
+        serial = _PAD + ''.join(
+            f"systemd[1]: Dependency failed for mnt-{mnt}.mount.\n" + _FILLER
+            for mnt in ('a', 'b')) + ''.join(
+            f"systemd[1]: mnt-{mnt}.mount: Failed with result "
+            f"'dependency'.\n" + _FILLER for mnt in ('a', 'b'))
+        assert len(_patterns(serial, 'fstab_mount_failed')) == 2
+        assert _targets(_analyze(serial)) == ['/mnt/a', '/mnt/b']
+
     def test_root_cause_still_drops_the_generic_symptoms(self):
         serial = (
             _PAD + "[DEPEND] Dependency failed for /mnt/a.\n" + _FILLER
@@ -199,3 +249,25 @@ class TestFstabDependencyAndMountFailures:
         names = [e.name for e in _analyze(serial).boot_errors]
         assert names.count('fstab_emergency_mode') <= 1
         assert names.count('fstab_fsck_failed') == 1
+
+
+@pytest.mark.parametrize('line, subject', [
+    (f"mount: /mnt/a: can't find UUID={_UUID_A}.",
+     f'/dev/disk/by-uuid/{_UUID_A}'),
+    (f'Expecting device /dev/disk/by-uuid/{_UUID_A}...',
+     f'/dev/disk/by-uuid/{_UUID_A}'),
+    (f'Timed out waiting for device dev-disk-by\\x2duuid-{_ESC_A}.device.',
+     f'/dev/disk/by-uuid/{_UUID_A}'),
+    ('Timed out waiting for device dev-sdc.device - /dev/sdc.', '/dev/sdc'),
+    ('Timed out waiting for device dev-sdc.device.', '/dev/sdc'),
+    ('mount: /mnt/a: special device /dev/sdb does not exist.', '/dev/sdb'),
+    ('mount: special device /srv/src does not exist', '/srv/src'),
+    ('Failed to mount mnt-my\\x2ddata.mount - /mnt/my-data.', '/mnt/my-data'),
+    ('Failed to mount \x1b[0;1;39mmnt-a.mount\x1b[0m.', '/mnt/a'),
+    ('[DEPEND] Dependency failed for /mnt/a.', '/mnt/a'),
+    ('mount: mounting nas:/export on /mnt/a failed: Timeout', '/mnt/a'),
+    ('mount.nfs4: mounting nas:/export failed', 'nas:/export'),
+    ('kubelet: MountVolume.SetUp failed for volume "data"', ''),
+])
+def test_fstab_subject(line, subject):
+    assert _fstab_subject(line) == subject
