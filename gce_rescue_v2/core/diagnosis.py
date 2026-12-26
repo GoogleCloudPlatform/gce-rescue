@@ -64,6 +64,7 @@ class DetectedError:
     # categories in KERNEL_VERSION_CATEGORIES; '' when unknown. Always
     # passes is_safe_root_device() - it is injected into the repair script.
     root_device: str = ''
+    earlier_boot: bool = False
 
     def format_fixes(self, vm_name: str, zone: str) -> List[str]:
         """Format suggested fixes with actual VM name and zone."""
@@ -857,6 +858,14 @@ def analyze_serial_output(
                     e for e in detected_errors if e.category != 'disk_full'
                 ]
 
+
+    # Keep historical OOM evidence, but only the latest boot can justify
+    # a resize, just as in repair's oom_resize_blocker().
+    for err in detected_errors:
+        if err.category == 'oom' and not has_oom_kill(latest_boot_output(serial_output)):
+            err.earlier_boot = True
+            err.description = "The out-of-memory kill is from an earlier boot"
+            err.suggested_fixes = []
 
     # Determine diagnosis status and recommendations
     if detected_errors:

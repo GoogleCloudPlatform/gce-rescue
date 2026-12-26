@@ -10,11 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [2.8.0] - 2026-12-25
 
 ### Added
-- `repair`: out-of-memory kills are repaired by moving the VM to a larger machine type. `repair` proposes the next size of the same series and applies it after confirmation; `--machine-type` picks another type and is required with `--quiet`. The prompt suggests a restart when the VM ran out of memory only once. It only stops the VM, changes the type and starts it again (no rescue mode, no snapshot), and sets the original type back if the VM does not start. Proposed only when the VM ran out of memory in its latest boot; not applied to memory cgroup kills or VMs in a managed instance group. Needs `compute.instances.get`, `stop`, `start` and `setMachineType` (#204, #254, contributed by @nbrette; #266, #275, contributed by @AloysJehwin; #267, #279, contributed by @AnuragTummapudi; #286, #287)
+- `repair`: out-of-memory kills are repaired by moving the VM to a larger machine type. `repair` proposes the next size of the same series and applies it after confirmation; `--machine-type` picks another type and is required with `--quiet`. The prompt suggests a restart when the VM ran out of memory only once. It only stops the VM, changes the type and starts it again (no rescue mode, no snapshot), and sets the original type back if the VM does not start. Proposed only when the VM ran out of memory in its latest boot; not applied to memory cgroup kills, VMs in a managed instance group, VMs with Local SSD, bare metal VMs or accelerator-optimized VMs. Needs `compute.instances.get`, `stop`, `start` and `setMachineType`, and `compute.machineTypes.list` (#204, #254, contributed by @nbrette; #266, #275, contributed by @AloysJehwin; #267, #279, contributed by @AnuragTummapudi; #286, #287; #291, #294, #307)
 - Windows: packaged Safe Mode script for `repair --fix-script=windows_safe_mode_fix.ps1`. It turns on Safe Mode with Networking and the serial console (SAC, port 2) for a VM that a driver keeps from booting, refuses BitLocker-locked volumes and prints the command that returns the VM to normal boot (#231, #226, #274, contributed by @rubensalmeida)
 - `repair` / `rescue`: custom Linux fix scripts can use a packaged chroot helper by declaring `# gce-rescue-requires: chroot`. It mounts the target system, gives package managers working DNS and undoes both when it finishes. The initramfs repair now uses it (#210, #228, contributed by @kirtxn)
 
 ### Fixed
+- `repair`: the fstab repair only disables entries whose whole identifier matches the failed device. Before, a failed `LABEL=db` also disabled `UUID=C3DB-11F2`, and `sdb1` also disabled `sdb10` (#293, #306)
+- `repair`: the fstab repair keeps the last line of a file that has no final newline. Before, that entry was removed, even when it was the root entry. If the repaired file cannot be written, the original is put back (#292, #306)
+- `restore`: works when the original disk has a name such as `my-rescue-disk-test`; before, it stopped with "Original disk not found" (#299, #305, contributed by @AnuragTummapudi)
+- `diagnose`: an out-of-memory kill from an earlier boot is labeled as such and no longer comes with advice to resize the VM (#283, #288, contributed by @AnuragTummapudi; #289, #290, contributed by @pratstick)
 - `rescue` / `restore` / `repair`: temporary Compute Engine API failures (HTTP 5xx, 429, socket timeouts, SSL errors) are retried with backoff instead of ending the run (#242, #245, contributed by @toddfrederick)
 - `rescue` / `restore` / `repair`: a retried API call that had already succeeded no longer fails or runs twice; each change now carries a request ID (#246, #253, contributed by @powerman2026)
 - `rescue` / `restore` / `repair`: permanent errors, such as a missing permission or a deleted VM, are reported at once with their cause instead of as a timeout (#249, #251, contributed by @powerman2026)
@@ -30,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `diagnose`: the routine `snap auto-import --mount=/dev/sdX` message on Ubuntu no longer counts as a failed mount, so `repair` does not change a healthy fstab (#276, #280, contributed by @pcbeingused33)
 
 ### Contributors
-Thanks to @AloysJehwin, @AnuragTummapudi, @kirtxn, @nbrette, @pcbeingused33, @powerman2026, @rubensalmeida and @toddfrederick for the changes in this release.
+Thanks to @AloysJehwin, @AnuragTummapudi, @kirtxn, @nbrette, @pcbeingused33, @powerman2026, @pratstick, @rubensalmeida and @toddfrederick for the changes in this release.
 
 ## [2.7.1] - 2026-11-23
 

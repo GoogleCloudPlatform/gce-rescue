@@ -187,7 +187,17 @@ class DiagnosisReportFormatter:
         """Format the consolidated fix section at the bottom."""
         vm_name = diagnosis['vm_name']
         zone = diagnosis['zone']
-        errors = diagnosis.get('boot_errors', [])
+        all_errors = diagnosis.get('boot_errors', [])
+        errors = [e for e in all_errors if not e.get('earlier_boot')]
+        if not errors:
+            if all_errors and all(e.get('category') == 'oom'
+                                  for e in all_errors):
+                return (
+                    "No action needed: the VM has not run out of memory since "
+                    "it last started.\n"
+                    "If it happens again, run diagnose again."
+                )
+            return ""
 
         issue_word = "this issue" if len(errors) == 1 else "these issues"
         lines = [f"To fix {issue_word}:", ""]

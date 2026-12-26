@@ -3,7 +3,9 @@
 import logging
 from unittest.mock import Mock, patch
 
+import httplib2
 import pytest
+from googleapiclient.errors import HttpError
 
 from gce_rescue_v2.core.diagnosis import (
     has_oom_kill, latest_boot_output, oom_kills_only_memcg,
@@ -157,6 +159,19 @@ class TestOomResizeBlocker:
               'metadata': {'items': [{'key': 'created-by', 'value': MIG_URL}]}}
         reason = _orchestrator(vm, GLOBAL_KILL).oom_resize_blocker(OOM_DIAGNOSIS)
         assert 'instance template' in reason
+
+    @pytest.mark.parametrize('machine_type,disks,expected', [
+        ('n2-standard-4', [{'boot': True}, {'type': 'SCRATCH'}], 'Local SSD'),
+        ('c3-standard-192-metal', [], 'bare metal'),
+        ('a2-highgpu-1g', [], 'accelerator-optimized'),
+        ('g2-standard-4', [], 'accelerator-optimized'),
+    ])
+    def test_vm_without_in_place_change(self, machine_type, disks, expected):
+        vm = {'machineType': f'zones/zone-a/machineTypes/{machine_type}',
+              'disks': disks}
+        reason = _orchestrator(vm, GLOBAL_KILL).oom_resize_blocker(OOM_DIAGNOSIS)
+        assert expected in reason
+        assert 'new, larger VM' in reason
 
 
 class TestOomResizeBlockerLatestBoot:
@@ -376,6 +391,7 @@ MICRO, SMALL, MEDIUM, STANDARD_2 = (
     {'name': 'e2-medium', 'memoryMb': 4096},
     {'name': 'e2-standard-2', 'memoryMb': 8192},
 )
+GPU_TYPE = {'name': 'g2-standard-4', 'memoryMb': 16384}
 OOM_ERROR = {
     'category': 'oom', 'severity': 'warning', 'name': 'oom_killed_process',
     'description': 'The kernel out-of-memory killer terminated a process',
@@ -407,7 +423,8 @@ class TestRepairCliOom:
 
     def _run(self, args, boot_errors=(OOM_ERROR,), fixable=(), inputs=(),
              blocker=None, proposed=MEDIUM, repair_result=SUCCESS,
-             missing_permission=None, external_ip=None, rescue_allowed=True):
+             missing_permission=None, external_ip=None, rescue_allowed=True,
+             api_error=None):
         from gce_rescue_v2.cli.repair import handle_repair
         from gce_rescue_v2.core.config import RescueConfig
 
@@ -441,8 +458,11 @@ class TestRepairCliOom:
         orch.propose_machine_type.return_value = {
             'current': 'e2-small', 'proposed': proposed,
             'machine_types': {
-                mt['name']: mt for mt in (MICRO, SMALL, MEDIUM, STANDARD_2)},
+                mt['name']: mt for mt in (
+                    MICRO, SMALL, MEDIUM, STANDARD_2, GPU_TYPE)},
         }
+        if api_error:
+            getattr(orch, api_error[0]).side_effect = api_error[1]
         orch.execute.return_value = repair_result
         orch.execute_machine_type_change.return_value = dict(
             SUCCESS, fix_lines=['Machine type changed e2-small -> e2-medium'],
@@ -540,6 +560,54 @@ class TestRepairCliOom:
         assert 'missing permission' in capsys.readouterr().out
         orch.execute.assert_called_once()
         orch.execute_machine_type_change.assert_not_called()
+
+    API_ERRORS = [
+        HttpError(httplib2.Response({'status': 403}),
+                  b'{"error": {"message": "Required compute.machineTypes.list '
+                  b'permission"}}'),
+        TimeoutError('timed out'),
+    ]
+
+    @pytest.mark.parametrize('error', API_ERRORS)
+    @pytest.mark.parametrize('call', [
+        'oom_resize_blocker', 'missing_machine_type_permission',
+        'propose_machine_type',
+    ])
+    def test_api_error_does_not_stop_other_repair(self, capsys, call, error):
+        rc, orch = self._run(_cli_args(quiet=True, machine_type='e2-medium'),
+                             boot_errors=[GRUB_ERROR, OOM_ERROR],
+                             fixable=['grub'], api_error=(call, error))
+
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert 'machine type not changed' in out
+        assert getattr(error, 'reason', 'timed out') in out
+        orch.execute.assert_called_once()
+        orch.execute_machine_type_change.assert_not_called()
+
+    def test_api_error_without_other_repair(self, capsys):
+        rc, orch = self._run(
+            _cli_args(), api_error=('propose_machine_type', self.API_ERRORS[0]))
+
+        assert rc == 1
+        assert ('Required compute.machineTypes.list permission'
+                in capsys.readouterr().err)
+        orch.execute_machine_type_change.assert_not_called()
+        self.input.assert_not_called()
+
+    def test_flag_type_without_in_place_change_is_refused(self, capsys):
+        rc, orch = self._run(_cli_args(quiet=True, machine_type='g2-standard-4'))
+
+        assert rc == 1
+        assert 'accelerator-optimized' in capsys.readouterr().err
+        orch.execute_machine_type_change.assert_not_called()
+
+    def test_typed_type_without_in_place_change_asks_again(self, capsys):
+        rc, orch = self._run(_cli_args(), inputs=['g2-standard-4', 'y', 'y'])
+
+        assert rc == 0
+        assert 'accelerator-optimized' in capsys.readouterr().out
+        orch.execute_machine_type_change.assert_called_once_with('e2-medium')
 
     def test_interactive_typed_type(self):
         rc, orch = self._run(_cli_args(), inputs=['e2-standard-2', 'y'])
