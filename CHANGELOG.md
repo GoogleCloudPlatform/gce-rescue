@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `repair`: packaged Windows Safe Mode & SAC/Boot-EMS fix script (`--fix-script=windows_safe_mode_fix.ps1`); backs up the BCD store to `BCD.gce-safe-mode-backup`, sets `safeboot network`, `bootems Yes`, and `ems Yes` offline, flushes the boot partition cache before releasing any temporary drive letter, refuses BitLocker-locked volumes, and prints the `bcdedit /deletevalue {default} safeboot` exit hint (#231)
 
 ### Fixed
+- `rescue` / `repair` / `restore`: check `compute.disks.use`, and `compute.disks.resize` when a resize is planned, before the VM is stopped (#298)
 - `diagnose`: a kernel log that rsyslog prints a second time (lines with a syslog prefix) is no longer taken for a reboot, so a disk-full or out-of-memory error before it is still reported. A boot with firmware lines starts at the firmware, not at `Linux version` (#301)
 - `repair`: the fstab repair keeps the last line of a file that has no final newline; before, that entry was removed, even when it was the root entry. If the repaired file cannot be written, the original is put back (#292)
 - `repair`: the fstab repair only comments out entries whose whole identifier matches the failed device; before, `LABEL=db` also disabled `UUID=C3DB-11F2`, and `sdb1` also disabled `sdb10` (#293)
