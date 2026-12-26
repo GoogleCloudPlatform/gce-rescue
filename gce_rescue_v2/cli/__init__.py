@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 from typing import List
 from ..core.config import RescueConfig, RestoreConfig, VERSION
+from ..orchestration.compose import load_fix_lib, required_fix_libs
 from ..utils.colors import error_prefix
 from ..utils.version_check import VersionChecker
 
@@ -312,6 +313,9 @@ EXAMPLES
     Repair in automation (no prompts):
         $ gce-rescue repair my-vm --zone=us-central1-a --quiet
 
+    Repair out-of-memory kills in automation:
+        $ gce-rescue repair my-vm --zone=us-central1-a --quiet --machine-type=e2-medium
+
 SUPPORTED FIXES
     - fstab: Comments out invalid UUID, device, or label entries (Linux)
     - grub: Reinstalls GRUB and regenerates its configuration (Linux)
@@ -325,16 +329,21 @@ SUPPORTED FIXES
       reports the largest directories (no files are deleted) (Linux)
     - windows_boot_manager: Rebuilds the Windows Boot Configuration Data (BCD)
       store (Windows)
+    - oom: Moves the VM to a larger machine type after confirmation
+      (--machine-type with --quiet); stop and start only, no rescue mode.
+      Not applied to memory cgroup kills or managed instance group VMs (Linux)
     - Custom fix scripts via --fix-script (Linux and Windows), e.g.
-      --fix-script=windows_bcd_fix.ps1 (bare names resolve to bundled
+      --fix-script=windows_bcd_fix.ps1 or
+      --fix-script=windows_safe_mode_fix.ps1 (bare names resolve to bundled
       scripts; explicit file paths also work)
       Bundled fix scripts: {bundled_scripts}
 
 NOTES
     Diagnosis-driven repair supports Linux and Windows Boot Manager (BCD)
     failures. Other Windows failure modes can use --fix-script (e.g.
-    --fix-script=windows_bcd_fix.ps1), which skips diagnosis and runs the
-    supplied PowerShell script, or use 'rescue' to fix manually.
+    --fix-script=windows_bcd_fix.ps1 or
+    --fix-script=windows_safe_mode_fix.ps1), which skips diagnosis and runs
+    the supplied PowerShell script, or use 'rescue' to fix manually.
     The VM will be stopped during repair and restarted when complete.
         """
     )
@@ -568,6 +577,18 @@ def _add_repair_args(parser: argparse.ArgumentParser):
     )
 
 
+    machine_type_group = parser.add_argument_group('MACHINE TYPE FLAGS')
+    machine_type_group.add_argument(
+        '--machine-type',
+        metavar='TYPE',
+        dest='machine_type',
+        default=None,
+        help=(
+            'Machine type to move the VM to when repairing out-of-memory'
+            ' kills (oom), e.g. e2-medium. Required with --quiet.'
+        )
+    )
+
     _add_verification_timeout_arg(parser)
 
 
@@ -598,6 +619,8 @@ def validate_args(args: argparse.Namespace) -> bool:
 
 # The combined startup script is delivered via VM metadata, which caps values
 # at 256 KB. Leave headroom for the mount script and composition overhead.
+# Shared fix libraries a script declares are inlined into the same value, so
+# they count against this budget too.
 MAX_FIX_SCRIPT_BYTES = 200 * 1024
 
 BUNDLED_FIXES_DIR = Path(__file__).parent.parent / 'startup_scripts' / 'fixes'
@@ -655,8 +678,9 @@ def read_fix_script(path: str) -> str:
         The script content.
 
     Raises:
-        ValueError: If the file does not exist, cannot be read, is empty, or
-            exceeds the metadata size budget.
+        ValueError: If the file does not exist, cannot be read, is empty,
+            declares an unknown or malformed fix library, or (together with
+            the libraries it declares) exceeds the metadata size budget.
     """
     script_path = resolve_fix_script_path(path)
     try:
@@ -665,10 +689,20 @@ def read_fix_script(path: str) -> str:
         raise ValueError(f"--fix-script: could not read {path}: {e}") from e
     if not content.strip():
         raise ValueError(f"--fix-script: file is empty: {path}")
+    # A custom script may ask for a shared fix library
+    # ("# gce-rescue-requires: chroot"). Custom scripts are composed only
+    # once the VM is already stopped and its disk swapped, so a typo or an
+    # unknown library must fail here, before any change to the VM.
+    try:
+        libs = [load_fix_lib(name) for name in required_fix_libs([content])]
+    except ValueError as e:
+        raise ValueError(f"--fix-script: {e}") from e
     size = len(content.encode('utf-8'))
-    if size > MAX_FIX_SCRIPT_BYTES:
+    lib_size = sum(len(lib.encode('utf-8')) for lib in libs)
+    if size + lib_size > MAX_FIX_SCRIPT_BYTES:
+        with_libs = f" plus {lib_size} bytes of declared libraries" if lib_size else ""
         raise ValueError(
-            f"--fix-script: file is too large ({size} bytes, max "
+            f"--fix-script: file is too large ({size} bytes{with_libs}, max "
             f"{MAX_FIX_SCRIPT_BYTES}). The script is delivered via VM "
             f"metadata (256 KB limit); reduce the script size."
         )
@@ -700,6 +734,10 @@ def args_to_rescue_config(args: argparse.Namespace) -> RescueConfig:
     # Boot disk resize increment for disk_full auto-repair
     if getattr(args, 'resize_disk_gb', None) is not None:
         config.resize_disk_gb = args.resize_disk_gb
+
+    # Machine type for the oom repair
+    if getattr(args, 'machine_type', None):
+        config.machine_type = args.machine_type
 
     # Force setting (for Local SSD VMs)
     if hasattr(args, 'force'):

@@ -187,7 +187,17 @@ class DiagnosisReportFormatter:
         """Format the consolidated fix section at the bottom."""
         vm_name = diagnosis['vm_name']
         zone = diagnosis['zone']
-        errors = diagnosis.get('boot_errors', [])
+        all_errors = diagnosis.get('boot_errors', [])
+        errors = [e for e in all_errors if not e.get('earlier_boot')]
+        if not errors:
+            if all_errors and all(e.get('category') == 'oom'
+                                  for e in all_errors):
+                return (
+                    "No action needed: the VM has not run out of memory since "
+                    "it last started.\n"
+                    "If it happens again, run diagnose again."
+                )
+            return ""
 
         issue_word = "this issue" if len(errors) == 1 else "these issues"
         lines = [f"To fix {issue_word}:", ""]
@@ -268,13 +278,13 @@ class DiagnosisReportFormatter:
         auto_fixable = [c for c in categories if c in SUPPORTED_FIX_CATEGORIES]
 
         # Auto-repair for fstab needs extractable identifiers to target specific
-        # entries; disk_full, grub and selinux are repaired as a whole, and
-        # initramfs only needs a finding that a rebuild can fix.
+        # entries, and initramfs needs a finding that a rebuild can fix. Every
+        # other fixable category is repaired as a whole.
         if auto_fixable:
             has_targets = grub_as_initramfs or any(
                 (err.get('name') in INITRAMFS_REBUILD_PATTERNS)
                 if err['category'] == 'initramfs'
-                else (err['category'] in ('disk_full', 'grub', 'selinux')
+                else (err['category'] != 'fstab'
                       or _extract_identifier(err.get('detected_pattern', '')))
                 for err in errors
                 if err['category'] in SUPPORTED_FIX_CATEGORIES

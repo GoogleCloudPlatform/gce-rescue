@@ -5,6 +5,37 @@ All notable changes to GCE Rescue will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [2.8.0] - 2026-12-25
+
+### Added
+- `repair`: out-of-memory kills are repaired by moving the VM to a larger machine type. `repair` proposes the next size of the same series and applies it after confirmation; `--machine-type` picks another type and is required with `--quiet`. The prompt suggests a restart when the VM ran out of memory only once. It only stops the VM, changes the type and starts it again (no rescue mode, no snapshot), and sets the original type back if the VM does not start. Proposed only when the VM ran out of memory in its latest boot; not applied to memory cgroup kills, VMs in a managed instance group, VMs with Local SSD, bare metal VMs or accelerator-optimized VMs. Needs `compute.instances.get`, `stop`, `start` and `setMachineType`, and `compute.machineTypes.list` (#204, #254, contributed by @nbrette; #266, #275, contributed by @AloysJehwin; #267, #279, contributed by @AnuragTummapudi; #286, #287; #291, #294, #307)
+- Windows: packaged Safe Mode script for `repair --fix-script=windows_safe_mode_fix.ps1`. It turns on Safe Mode with Networking and the serial console (SAC, port 2) for a VM that a driver keeps from booting, refuses BitLocker-locked volumes and prints the command that returns the VM to normal boot (#231, #226, #274, contributed by @rubensalmeida)
+- `repair` / `rescue`: custom Linux fix scripts can use a packaged chroot helper by declaring `# gce-rescue-requires: chroot`. It mounts the target system, gives package managers working DNS and undoes both when it finishes. The initramfs repair now uses it (#210, #228, contributed by @kirtxn)
+
+### Fixed
+- `repair`: the fstab repair only disables entries whose whole identifier matches the failed device. Before, a failed `LABEL=db` also disabled `UUID=C3DB-11F2`, and `sdb1` also disabled `sdb10` (#293, #306)
+- `repair`: the fstab repair keeps the last line of a file that has no final newline. Before, that entry was removed, even when it was the root entry. If the repaired file cannot be written, the original is put back (#292, #306)
+- `restore`: works when the original disk has a name such as `my-rescue-disk-test`; before, it stopped with "Original disk not found" (#299, #305, contributed by @AnuragTummapudi)
+- `diagnose`: an out-of-memory kill from an earlier boot is labeled as such and no longer comes with advice to resize the VM (#283, #288, contributed by @AnuragTummapudi; #289, #290, contributed by @pratstick)
+- `rescue` / `restore` / `repair`: temporary Compute Engine API failures (HTTP 5xx, 429, socket timeouts, SSL errors) are retried with backoff instead of ending the run (#242, #245, contributed by @toddfrederick)
+- `rescue` / `restore` / `repair`: a retried API call that had already succeeded no longer fails or runs twice; each change now carries a request ID (#246, #253, contributed by @powerman2026)
+- `rescue` / `restore` / `repair`: permanent errors, such as a missing permission or a deleted VM, are reported at once with their cause instead of as a timeout (#249, #251, contributed by @powerman2026)
+- `rescue` / `restore` / `repair`: when a VM cannot start, for example because the zone has no capacity, the reason is reported instead of a timeout (#247, #252, contributed by @powerman2026)
+- `rescue` / `restore` / `repair`: a VM that is still stopping when a stop or start is requested no longer fails the run (#243, #245, contributed by @toddfrederick)
+- `rescue` / `repair`: the default time limit for creating the rescue disk is now 600 seconds (was 300), enough for large Windows images under load (#241, #245, contributed by @toddfrederick)
+- Windows `repair`: changes made to the disk are flushed before the rescue VM stops and before the boot partition is released, so a repaired boot configuration is not lost (#244, #245, contributed by @toddfrederick; #248, #271, contributed by @rubensalmeida)
+- Windows `repair`: running the BCD repair again keeps the first backup of the boot configuration instead of overwriting it, and stops before any change if the backup cannot be written (#268, #272, contributed by @rubensalmeida)
+- Windows `repair`: boot verification now recognizes a normal reboot, so it finishes as soon as Windows is up instead of waiting up to three minutes (#236, #262, contributed by @rubensalmeida)
+- `diagnose`: Windows crash (bugcheck) screens on Windows Server 2022 are now detected (#270, #264, contributed by @rubensalmeida)
+- `diagnose`: Windows Boot Manager patterns were checked against captures from Windows Server 2016 and 2022 and now also detect a damaged BCD store on UEFI VMs (`0x8000002a`) (#269, #263, contributed by @rubensalmeida)
+- `diagnose`: Windows Boot Manager failures now show the `gce-rescue repair` command first; before, only the manual steps were listed (#282, #284)
+- `diagnose`: the routine `snap auto-import --mount=/dev/sdX` message on Ubuntu no longer counts as a failed mount, so `repair` does not change a healthy fstab (#276, #280, contributed by @pcbeingused33)
+
+### Contributors
+Thanks to @AloysJehwin, @AnuragTummapudi, @kirtxn, @nbrette, @pcbeingused33, @powerman2026, @pratstick, @rubensalmeida and @toddfrederick for the changes in this release.
+
 ## [2.7.1] - 2026-11-23
 
 ### Security
@@ -24,7 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A resumed `restore` that was interrupted after detaching the rescue disk asks you to type the boot disk name, and keeps the rescue disk; the command to check it is printed
 - If you used Windows rescue with 2.7.0 or older, restore the VM with 2.7.1 and delete local `gce-rescue` log files from that rescue
 
-## [2.7.0] - 2026-11-14
+## [2.7.0] - 2026-11-13
 
 ### Added
 - `repair`: automatic Windows Boot Manager (BCD) repair. `windows_boot_manager` findings (`0xc000000e`, `0xc000000f`, `0xc0000225`, `0xc000014c`, `BOOTMGR is missing`) are now auto-repaired via `windows_bcd_fix.ps1` without `--fix-script` (#232, #227, contributed by @rubensalmeida)
@@ -65,7 +96,7 @@ Thanks to @kirtxn and @rubensalmeida for the changes in this release.
 ### Contributors
 Thanks to @kirtxn, @srijan116 and @rubensalmeida for the changes in this release. Welcome @rubensalmeida, who made their first contribution in #185.
 
-## [2.5.0] - 2026-08-23
+## [2.5.0] - 2026-08-25
 
 ### Added
 - `repair`: automatic GRUB bootloader repair on Linux. The `grub` category (missing or empty `grub.cfg`, broken kernel paths, invalid filesystem UUIDs, corrupt EFI modules) is now auto-repaired by chrooting into the affected disk, regenerating the GRUB configuration and reinstalling the bootloader. Detects separate `/boot` and `/boot/efi` partitions and handles Debian/Ubuntu and RHEL-family distributions. Validated end to end against five real failure modes (#157, #158)
@@ -75,7 +106,7 @@ Thanks to @kirtxn, @srijan116 and @rubensalmeida for the changes in this release
 - Windows: post-repair boot verification reported a VM as healthy while it was stuck at a boot-manager error, because verification only read serial port 1 with Linux patterns. Verification now applies Windows patterns against port 2 (#124, #152)
 - Tests: running `pytest` no longer leaves CLI log files in the repository root (#163)
 
-## [2.4.0] - 2026-07-24
+## [2.4.0] - 2026-07-30
 
 ### Added
 - `diagnose`: expanded from fstab-only to 21 boot-failure categories (81 patterns) across the boot chain, storage, kernel, and runtime (#148)
@@ -128,7 +159,7 @@ Thanks to @kirtxn, @srijan116 and @rubensalmeida for the changes in this release
 ### Changed
 - Post-GA README and CI workflow updates (#83).
 
-## [2.0.0] - 2026-03-04
+## [2.0.0] - 2026-03-17
 
 ### GA Release
 - CLI command renamed from `gce-rescue-v2` to `gce-rescue`

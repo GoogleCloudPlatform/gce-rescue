@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 # Version for usage tracking (SemVer: MAJOR.MINOR.PATCH-PRERELEASE)
-VERSION = '2.7.1'
+VERSION = '2.8.0'
 
 
 def _sanitize_ua_value(value: str) -> str:
@@ -106,6 +106,10 @@ class RescueConfig:
     # >0 = increase original boot disk capacity by this many GiB.
     resize_disk_gb: Optional[int] = None
 
+    # Machine type for the oom repair (--machine-type). None = not decided
+    # (CLI prompts interactively; --quiet skips the oom repair).
+    machine_type: Optional[str] = None
+
     # Custom rescue image (overrides all auto-selection when set)
     # Accepts full image URL: projects/PROJECT/global/images/IMAGE
     # or family URL: projects/PROJECT/global/images/family/FAMILY
@@ -143,7 +147,7 @@ class RescueConfig:
     # Timeout settings (in seconds)
     vm_stop_timeout: int = 300  # 5 minutes
     vm_start_timeout: int = 300  # 5 minutes
-    disk_create_timeout: int = 300  # 5 minutes
+    disk_create_timeout: int = 600  # 10 minutes (50GB Windows images can take >5m)
     operation_timeout: int = 600  # 10 minutes
     # Startup-script verification (poll serial console for the completion marker).
     # Linux/general default; Windows boots slower and the Windows mount script can

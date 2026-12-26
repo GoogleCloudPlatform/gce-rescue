@@ -5,6 +5,7 @@ Creates a new Compute Engine persistent disk from an image. Rollback deletes
 the disk that was created by this operation.
 """
 
+from uuid import uuid4
 import time
 from typing import Optional
 from .base import BaseOperation, OperationResult, extract_error_message
@@ -31,7 +32,7 @@ class CreateDiskOperation(BaseOperation):
     def execute(self, disk_name: str, size_gb: int = 10,
                 disk_type: str = 'pd-standard',
                 source_image: str = 'projects/debian-cloud/global/images/family/debian-12',
-                timeout: int = 300, tracking_label: str = None,
+                timeout: int = 600, tracking_label: str = None,
                 description: str = None) -> OperationResult:
         """
         Create a new persistent disk from the specified image.
@@ -83,6 +84,7 @@ class CreateDiskOperation(BaseOperation):
             start_time = time.time()
             # Create the disk (returns an async zone operation)
             operation = compute.disks().insert(
+                requestId=str(uuid4()),
                 project=self.project,
                 zone=self.zone,
                 body=disk_body
@@ -181,6 +183,7 @@ class CreateDiskOperation(BaseOperation):
 
             compute = self._rollback_client(tracking_label)
             compute.disks().delete(
+                requestId=str(uuid4()),
                 project=self.project,
                 zone=self.zone,
                 disk=disk_name

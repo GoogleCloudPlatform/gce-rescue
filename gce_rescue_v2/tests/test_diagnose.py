@@ -9,6 +9,7 @@ from googleapiclient.errors import HttpError
 from gce_rescue_v2.core.diagnosis import analyze_serial_output
 from gce_rescue_v2.operations.diagnose import DiagnoseOperation
 from gce_rescue_v2.operations.base import OperationResult
+from gce_rescue_v2.utils.report_formatter import DiagnosisReportFormatter
 
 
 # ---------------------------------------------------------------------------
@@ -3260,6 +3261,38 @@ class TestFstabDistroBroadening:
         # Root cause wins; the generic emergency catch-all stays demoted.
         assert 'fstab_emergency_mode' not in names
 
+    def test_snap_auto_import_flag_is_not_a_mount_failure(self):
+        """Ubuntu 22.04 with snapd: systemd-udevd logs a routine exit code 1
+        for 'snap auto-import --mount=/dev/sda1'. On a boot stalled for
+        another reason, the flag matched 'mount.*failed' and `repair` went
+        after an fstab that is fine (#276)."""
+        serial = (
+            "Jan 01 00:00:05 vm-1 systemd-udevd[439]: sda1: Process "
+            "'/usr/bin/unshare -m /usr/bin/snap auto-import "
+            "--mount=/dev/sda1' failed with exit code 1.\n"
+            "systemd[1]: Starting systemd-networkd-wait-online.service - "
+            "Wait for Network to be Configured...\n"
+        )
+        data = _diagnose(serial)
+        names = [e['name'] for e in data['boot_errors']]
+        assert 'fstab_mount_failed' not in names
+        assert data['diagnosis_status'] == 'healthy'
+
+    def test_snap_auto_import_flag_does_not_replace_a_real_failure(self):
+        """The last match wins, so the flag also hid an earlier real one."""
+        serial = (
+            "Jan 01 00:00:04 vm-1 mount[430]: mount failed for /opt\n"
+            "Jan 01 00:00:05 vm-1 systemd-udevd[439]: sda1: Process "
+            "'/usr/bin/unshare -m /usr/bin/snap auto-import "
+            "--mount=/dev/sda1' failed with exit code 1.\n"
+        )
+        data = _diagnose(serial)
+        patterns = [
+            e['detected_pattern'] for e in data['boot_errors']
+            if e['name'] == 'fstab_mount_failed'
+        ]
+        assert patterns == ['mount[430]: mount failed']
+
 
 # ---------------------------------------------------------------------------
 # TestDistroBroadeningRedTeamRegressions
@@ -4286,6 +4319,49 @@ class TestOomDetection:
         assert err['name'] == 'oom_killed_process'
         assert err['severity'] == 'warning'
         assert err['category'] == 'oom'
+
+    def test_earlier_boot_oom_does_not_suggest_repair(self):
+        data = _diagnose(
+            "Out of memory: Killed process 812 (java)\n"
+            "Linux version 6.1.0-28-cloud-amd64 (x) #1\n"
+            "Startup finished in 5s\n"
+        )
+        report = DiagnosisReportFormatter().format_report(data)
+        assert data['boot_errors'][0]['category'] == 'oom'
+        assert 'earlier boot' in report
+        assert (
+            'No action needed: the VM has not run out of memory since it last '
+            'started.'
+        ) in report
+        assert 'If it happens again, run diagnose again.' in report
+        assert 'gce-rescue repair' not in report
+        assert 'set-machine-type' not in report
+        assert 'larger machine type' not in report
+
+    def test_earlier_boot_oom_with_other_finding_omits_no_action_needed(self):
+        data = _diagnose(
+            "Out of memory: Killed process 812 (java)\n"
+            "Linux version 6.1.0-28-cloud-amd64 (x) #1\n"
+            "Kernel panic - not syncing: VFS: Unable to mount root fs\n"
+        )
+        report = DiagnosisReportFormatter().format_report(data)
+        assert any(
+            e['category'] == 'oom' and e.get('earlier_boot')
+            for e in data['boot_errors']
+        )
+        assert any(e['category'] != 'oom' for e in data['boot_errors'])
+        assert 'No action needed' not in report
+
+    def test_new_oom_after_reset_still_suggests_repair(self):
+        data = _diagnose(
+            "Out of memory: Killed process 812 (java)\n"
+            "Linux version 6.1.0-28-cloud-amd64 (x) #1\n"
+            "python invoked oom-killer: gfp_mask=0x140cca\n"
+        )
+        report = DiagnosisReportFormatter().format_report(data)
+        assert 'earlier boot' not in report
+        assert 'No action needed' not in report
+        assert 'gce-rescue repair test-vm --zone=zone-a' in report
 
     def test_invoked_oom_killer_line_alone_detected(self):
         """The invocation header alone (kill line lost to buffer rotation)

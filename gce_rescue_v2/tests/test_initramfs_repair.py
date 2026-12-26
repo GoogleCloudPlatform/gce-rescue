@@ -45,6 +45,7 @@ from gce_rescue_v2.utils.report_formatter import DiagnosisReportFormatter
 
 SCRIPT = (Path(__file__).parent.parent / 'startup_scripts' / 'fixes'
           / 'initramfs_fix.sh')
+CHROOT_LIB = SCRIPT.parent / 'lib' / 'chroot.sh'
 
 RHEL9 = '5.14.0-427.13.1.el9_4.x86_64'
 RHEL9_OLD = '5.14.0-362.8.1.el9_3.x86_64'
@@ -840,6 +841,78 @@ class TestLatestBootCompleted:
         assert not latest_boot_completed('')
         assert not latest_boot_completed(None)
 
+    def test_windows_steady_state_and_legacy_markers(self):
+        uefi_banner = (
+            'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+            'UEFI: Attempting to start image.\n'
+        )
+        markers = [
+            '2026-12-08T15:26:02.3543Z [INFO]: Running metadata script '
+            'runner (version 20261021.00) for "startup" event\n',
+            '2026-12-08T15:25:24.7705Z  CorePlugin: [INFO]: Initialized '
+            '(version: "20261021.00")\n',
+            '2026-12-08T15:27:45.4974Z  GCEGuestAgentManager: [INFO]: '
+            'Google Guest Agent (version: "20261021.00") Initialized...\n',
+            '2026-12-08T15:27:49.0116Z  GCEGuestCompatManager: [INFO]: '
+            'Google Guest Compat Manager (version: "20261021.00") '
+            'Initialized...\n',
+            '2023-06-01T10:00:00Z GCEGuestAgent: GCE Agent Started '
+            '(version 20230601.00)\n',
+            '2020-01-01T10:00:00Z GCEWindowsAgent: GCE Agent Started '
+            '(version 4.13.0)\n',
+            '2023/06/01 10:00:00 GCEMetadataScripts: Starting startup '
+            'scripts (version 20230601.00).\n',
+            '2026/12/08 15:21:41 GCEInstanceSetup: Instance setup '
+            'finished. win-vm is ready to use.\n',
+        ]
+        for marker in markers:
+            assert latest_boot_completed(uefi_banner + marker), (
+                f'Expected completion for marker: {marker!r}'
+            )
+
+    def test_windows_pre_ready_and_shutdown_lines_do_not_match(self):
+        uefi_banner = (
+            'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+            'UEFI: Attempting to start image.\n'
+        )
+        incomplete = (
+            uefi_banner
+            + '2026-12-08T15:27:39.0069Z  GCEGuestAgentManager: [INFO]: '
+            'Initializing Google Guest Agent...\n'
+            '2026-12-08T15:27:42.5329Z  CorePlugin: [INFO]: '
+            'Initializing core plugin server...\n'
+            '2026-12-08T15:21:40.0000Z [INFO]: Running metadata script '
+            'runner (version 20261021.00) for "shutdown" event\n'
+        )
+        assert not latest_boot_completed(incomplete)
+
+    def test_windows_earlier_boot_marker_ignored_after_later_banner(self):
+        completed_boot = (
+            'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+            'UEFI: Attempting to start image.\n'
+            '2026/12/08 15:21:41 GCEInstanceSetup: Instance setup '
+            'finished. win-vm is ready to use.\n'
+            '2026-12-08T15:21:43.8845Z [INFO]: Running metadata script '
+            'runner (version 20261021.00) for "startup" event\n'
+            '2026-12-08T15:25:24.7705Z  CorePlugin: [INFO]: Initialized '
+            '(version: "20261021.00")\n'
+        )
+        uefi_hung = (
+            completed_boot
+            + 'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+            'UEFI: Attempting to start image.\n'
+            '2026-12-08T15:27:39.0069Z  GCEGuestAgentManager: [INFO]: '
+            'Initializing Google Guest Agent...\n'
+        )
+        assert not latest_boot_completed(uefi_hung)
+
+        bios_hung = (
+            completed_boot
+            + 'SeaBIOS (version 1.8.2-20231011_165638-google)\n'
+            'Booting from Hard Disk 0...\n'
+        )
+        assert not latest_boot_completed(bios_hung)
+
 
 class TestBootVerificationWait:
     """_verify_boot_after_repair polls the serial console."""
@@ -1051,6 +1124,8 @@ class TestScriptStatic:
 HARNESS = r'''
 export LOGFILE="$WORK/log"
 GCE_INITRAMFS_FIX_LIB_ONLY=1
+# The composed startup script inlines the chroot helper before the fix.
+source "$CHROOT_LIB" 2>/dev/null
 source "$SCRIPT" 2>/dev/null
 SYSROOT="$ROOT"
 
@@ -1261,6 +1336,7 @@ class FakeRoot:
         full_env = {
             'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
             'SCRIPT': str(SCRIPT), 'ROOT': str(self.root),
+            'CHROOT_LIB': str(CHROOT_LIB),
             'WORK': str(self.work),
             'FAKE_TOOLS': TOOLS[self.family] if tools is None else tools,
         }
@@ -1447,6 +1523,28 @@ class TestScriptGuards:
         res = root.run()
         assert res.result == 'FAILED:unsupported Linux distribution'
         assert root.snapshot() == before
+
+    @pytest.mark.parametrize('os_release,expected', [
+        (None, 'SUCCESS:'),                                    # full repair
+        ('ID=arch\n', 'FAILED:unsupported Linux distribution'),  # early return
+    ])
+    def test_unmounts_its_own_binds_on_every_path(self, tmp_path, os_release, expected):
+        """initramfs_repair undoes chroot_enter (shared helper, #210) however it ends."""
+        root = FakeRoot(tmp_path, 'rhel', [RHEL9], images={RHEL9: 'missing'})
+        for d in ('proc', 'sys', 'dev/pts', 'run'):
+            root.path(d).mkdir(parents=True, exist_ok=True)
+        if os_release:
+            root.path('etc/os-release').write_text(os_release)
+        res = root.run('mount() { echo "mount ${!#}" >> "$WORK/cmds"; }\n'
+                       'umount() { echo "umount ${!#}" >> "$WORK/cmds"; }\n'
+                       'initramfs_repair')
+        assert res.result.startswith(expected)
+        lines = (root.work / 'cmds').read_text().splitlines()
+        binds = [l.split(' ', 1)[1] for l in lines if l.startswith('mount ')]
+        umounts = [l.split(' ', 1)[1] for l in lines if l.startswith('umount ')]
+        expected_binds = [str(root.path(d)) for d in ('proc', 'sys', 'dev', 'dev/pts', 'run')]
+        assert binds == expected_binds
+        assert umounts == list(reversed(expected_binds))
 
     def test_no_kernels(self, tmp_path):
         root = FakeRoot(tmp_path, 'rhel', [], modules=[RHEL9])
