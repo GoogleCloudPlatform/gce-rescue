@@ -221,6 +221,8 @@ gcloud projects add-iam-policy-binding PROJECT_ID \
 | `compute.disks.create` | | x | x | |
 | `compute.disks.delete` | | x | x | x |
 | `compute.disks.get` | | x | x | x |
+| `compute.disks.use` | | x | x | x |
+| `compute.disks.resize` | | x | | |
 | `compute.disks.createSnapshot` | | x* | x* | |
 | `compute.snapshots.create` | | x* | x* | |
 | `compute.snapshots.get` | | x* | x* | |

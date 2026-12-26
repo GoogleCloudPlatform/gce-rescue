@@ -106,6 +106,120 @@ class TestIAMPermissionsValidator:
         for perm in validator.INSTANCE_PERMISSIONS[2:]:
             assert perm in result.details["missing"]
 
+    def _set_boot_disk(self, mock_compute, disk_name="boot-disk"):
+        """Set up a VM response with a boot disk for disk permission tests."""
+        instances = mock_compute.instances.return_value
+        instances.get.return_value.execute.return_value = {
+            "disks": [{
+                "boot": True,
+                "source": f"projects/proj/zones/zone/disks/{disk_name}",
+            }]
+        }
+
+    def _set_disk_permissions(self, mock_compute, permissions):
+        """Set disk-level permissions returned by testIamPermissions."""
+        disks = mock_compute.disks.return_value
+        tester = disks.testIamPermissions.return_value
+        tester.execute.return_value = {"permissions": permissions}
+        return disks
+
+    @pytest.mark.parametrize(
+        "missing_permission",
+        IAMPermissionsValidator.INSTANCE_PERMISSIONS
+        + IAMPermissionsValidator.DISK_PERMISSIONS,
+    )
+    def test_each_required_permission_is_checked(self, mock_compute, missing_permission):
+        """Removing any one required permission makes validation fail."""
+        validator = IAMPermissionsValidator(mock_compute, "proj", "zone", "vm-1")
+        self._set_boot_disk(mock_compute)
+        self._set_permissions(
+            mock_compute,
+            [p for p in validator.INSTANCE_PERMISSIONS if p != missing_permission],
+        )
+        self._set_disk_permissions(
+            mock_compute,
+            [p for p in validator.DISK_PERMISSIONS if p != missing_permission],
+        )
+
+        result = validator.validate()
+
+        assert result.passed is False
+        assert missing_permission in result.details["missing"]
+
+    def test_resize_permission_required_when_resize_planned(self, mock_compute):
+        """A planned resize requires compute.disks.resize."""
+        validator = IAMPermissionsValidator(
+            mock_compute, "proj", "zone", "vm-1", resize_planned=True
+        )
+        self._set_boot_disk(mock_compute)
+        self._set_permissions(mock_compute, validator.INSTANCE_PERMISSIONS)
+        self._set_disk_permissions(mock_compute, validator.DISK_PERMISSIONS)
+
+        result = validator.validate()
+
+        assert result.passed is False
+        assert "compute.disks.resize" in result.details["missing"]
+
+    def test_resize_permission_not_required_without_resize(self, mock_compute):
+        """Without a planned resize, compute.disks.resize is not required."""
+        validator = IAMPermissionsValidator(
+            mock_compute, "proj", "zone", "vm-1", resize_planned=False
+        )
+        self._set_boot_disk(mock_compute)
+        self._set_permissions(mock_compute, validator.INSTANCE_PERMISSIONS)
+        self._set_disk_permissions(mock_compute, validator.DISK_PERMISSIONS)
+
+        result = validator.validate()
+
+        assert result.passed is True
+
+    def test_missing_permission_blocks_rescue_before_vm_stop(self, monkeypatch):
+        """A missing permission fails validate() before the VM is stopped."""
+        from gce_rescue_v2.core.config import RescueConfig
+        from gce_rescue_v2.orchestration.rescue import RescueOrchestrator
+        from gce_rescue_v2.validators.base import ValidationResult
+
+        class _PassValidator:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def validate(self):
+                return ValidationResult(
+                    validator_name="Pass", passed=True, message="ok"
+                )
+
+        monkeypatch.setattr(
+            "gce_rescue_v2.orchestration.rescue.CredentialsValidator",
+            _PassValidator,
+        )
+        monkeypatch.setattr(
+            "gce_rescue_v2.orchestration.rescue.VMStateValidator",
+            _PassValidator,
+        )
+        from unittest.mock import MagicMock
+
+        compute = MagicMock()
+        instances = compute.instances.return_value
+        instances.testIamPermissions.return_value.execute.return_value = {
+            "permissions": []
+        }
+        instances.get.return_value.execute.return_value = {
+            "disks": [{
+                "boot": True,
+                "source": "projects/p/zones/z/disks/boot-disk",
+            }]
+        }
+        compute.disks.return_value.testIamPermissions.return_value.execute.return_value = {
+            "permissions": []
+        }
+        orch = RescueOrchestrator(
+            compute=compute, project="p", zone="z", vm_name="vm-1",
+            config=RescueConfig(), suppress_progress=True,
+        )
+
+        assert orch.validate() is False
+        instances.stop.assert_not_called()
+
     def test_vm_not_found_is_skipped(self, mock_compute):
         """Test 404 on VM is treated as skip (handled later)."""
         from googleapiclient.errors import HttpError
@@ -346,4 +460,3 @@ class TestValidationRunner:
         results = runner.run_all()
         assert results.all_passed() is True
         assert results.results == []
-

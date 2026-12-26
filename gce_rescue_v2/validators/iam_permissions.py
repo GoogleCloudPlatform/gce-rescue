@@ -26,6 +26,8 @@ class IAMPermissionsValidator(BaseValidator):
     - compute.disks.create
     - compute.disks.delete
     - compute.disks.get
+    - compute.disks.use
+    - compute.disks.resize (only when a disk resize is planned)
     - compute.disks.createSnapshot (default, use --no-snapshot to skip)
     - compute.snapshots.create (default, use --no-snapshot to skip)
     - compute.snapshots.get (default, use --no-snapshot to skip)
@@ -61,7 +63,13 @@ class IAMPermissionsValidator(BaseValidator):
         'compute.disks.create',
         'compute.disks.delete',
         'compute.disks.get',
+        'compute.disks.use',
         'compute.disks.createSnapshot',
+    ]
+
+    # Disk resize permission, checked only when a resize is planned
+    RESIZE_PERMISSIONS = [
+        'compute.disks.resize',
     ]
 
     # Snapshot permissions (tested on boot disk resource where possible)
@@ -75,10 +83,23 @@ class IAMPermissionsValidator(BaseValidator):
         'compute.snapshots.delete',
     ]
 
+    def __init__(self, compute, project: str, zone: str, vm_name: str = None,
+                 tracking_label: str = None, resize_planned: bool = False):
+        super().__init__(compute, project, zone, vm_name, tracking_label=tracking_label)
+        self.resize_planned = resize_planned
+
     @property
     def name(self) -> str:
         """Display name for this validator."""
         return "IAM Permissions"
+
+    @property
+    def required_disk_permissions(self) -> list:
+        """Disk permissions required for this run."""
+        permissions = list(self.DISK_PERMISSIONS)
+        if self.resize_planned:
+            permissions.extend(self.RESIZE_PERMISSIONS)
+        return permissions
 
     def _get_boot_disk_name(self, compute) -> str:
         """Get the boot disk name from the VM.
@@ -99,25 +120,28 @@ class IAMPermissionsValidator(BaseValidator):
             pass
         return None
 
-    def _test_disk_permissions(self, compute, disk_name: str) -> list:
+    def _test_disk_permissions(self, compute, disk_name: str,
+                               permissions: list = None) -> list:
         """Test disk-level permissions on the boot disk.
 
         Args:
             compute: Compute API client.
             disk_name: Name of the disk to test permissions on.
+            permissions: Permissions to test; defaults to required disk permissions.
 
         Returns:
             List of missing disk permissions.
         """
+        required = permissions if permissions is not None else self.required_disk_permissions
         try:
             result = compute.disks().testIamPermissions(
                 project=self.project,
                 zone=self.zone,
                 resource=disk_name,
-                body={'permissions': self.DISK_PERMISSIONS}
+                body={'permissions': required}
             ).execute()
             granted = result.get('permissions', [])
-            return [p for p in self.DISK_PERMISSIONS if p not in granted]
+            return [p for p in required if p not in granted]
         except HttpError:
             # If we can't test disk permissions (e.g., disk not found
             # during restore), skip and let execution validate
@@ -162,10 +186,13 @@ class IAMPermissionsValidator(BaseValidator):
             ]
 
             # 2. Test disk-level permissions on boot disk
+            required_disk = self.required_disk_permissions
             missing_disk = []
             boot_disk = self._get_boot_disk_name(compute)
             if boot_disk:
-                missing_disk = self._test_disk_permissions(compute, boot_disk)
+                missing_disk = self._test_disk_permissions(
+                    compute, boot_disk, required_disk
+                )
 
             # Combine all missing permissions
             all_missing = missing_instance + missing_disk
@@ -185,7 +212,7 @@ class IAMPermissionsValidator(BaseValidator):
                 )
 
             # All checked permissions granted
-            total_checked = len(granted_instance) + len(self.DISK_PERMISSIONS) - len(missing_disk)
+            total_checked = len(granted_instance) + len(required_disk) - len(missing_disk)
             return ValidationResult(
                 validator_name=self.name,
                 passed=True,
@@ -230,7 +257,7 @@ class IAMPermissionsValidator(BaseValidator):
                         passed=False,
                         message="Permission denied",
                         details={
-                            "missing": self.INSTANCE_PERMISSIONS + self.DISK_PERMISSIONS,
+                            "missing": self.INSTANCE_PERMISSIONS + self.required_disk_permissions,
                             "required_roles": [
                                 "roles/compute.instanceAdmin.v1"
                             ],
