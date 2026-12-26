@@ -228,7 +228,11 @@ KERNEL_VERSION_CATEGORIES = frozenset({'initramfs'})
 # Lines a Linux (or Windows) boot prints only once userspace is up. Used to
 # tell a finished boot from one that is still in progress or hung.
 BOOT_SUCCESS_MARKERS = [
-    r'Startup finished in',
+    # Only the boot-time manager (systemd[1]:) or an unprefixed console line
+    # counts. "systemd[1781]: Startup finished in ..." is a user session
+    # (for example an SSH login), not a finished boot, and must not hide an
+    # earlier failure such as a CPU lockup.
+    r'(?m)^(?![^\n]*systemd\[(?!1\]:)\d+\]:)[^\n]*?Startup finished in',
     r'Reached target .*multi-user\.target',
     r'Started .*OpenBSD Secure Shell server',
     r'Started .*Google Compute Engine Startup Scripts',
