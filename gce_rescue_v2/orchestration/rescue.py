@@ -588,7 +588,7 @@ class RescueOrchestrator:
 
         # Add validators with tracking labels
         runner.add(CredentialsValidator(self.compute, self.project, self.zone))
-        runner.add(IAMPermissionsValidator(self.compute, self.project, self.zone, self.vm_name, tracking_label=self._ua('val-iam')))
+        runner.add(IAMPermissionsValidator(self.compute, self.project, self.zone, self.vm_name, tracking_label=self._ua('val-iam'), check_resize=bool(self.config.resize_disk_gb)))
         vm_validator = VMStateValidator(self.compute, self.project, self.zone, self.vm_name, tracking_label=self._ua('val-vm-state'))
         runner.add(vm_validator)
 
