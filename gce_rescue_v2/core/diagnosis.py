@@ -291,8 +291,8 @@ def _select_matches(pattern_def, text: str, boot_start: int):
     one listed first (the more specific) wins. Normally the newest line is
     returned. For the device-naming fstab patterns every distinct candidate
     of the latest boot is returned, oldest first, one per distinct text from
-    the match start to the end of its line (the match itself can be cut
-    short, as in 'Dependency failed for /m'); without a candidate in the
+    the match start to the end of its line, PIDs aside (the match itself can
+    be cut short, as in 'Dependency failed for /m'); without a candidate in the
     latest boot the newest one is returned as before.
     """
     by_line = {}  # line start -> (expression index, match)
@@ -324,7 +324,9 @@ def _select_matches(pattern_def, text: str, boot_start: int):
             for m in latest:
                 end = text.find('\n', m.start())
                 tail = text[m.start():end if end >= 0 else len(text)]
-                unique.setdefault(tail.rstrip().lower(), m)
+                # 'mount[812]: ...' repeats with a new PID on every retry
+                key = re.sub(r'\[\d+\]', '', tail).rstrip().lower()
+                unique[key] = m
             return list(unique.values())
     return ordered[-1:]
 

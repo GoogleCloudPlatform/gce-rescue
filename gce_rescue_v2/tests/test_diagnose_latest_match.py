@@ -170,6 +170,15 @@ class TestFstabDependencyAndMountFailures:
         assert any('/mnt/a' in p for p in failed)
         assert any('/mnt/b' in p for p in failed)
 
+    def test_retries_of_one_mount_are_one_finding(self):
+        """Each retry logs a new PID; the newest one is kept."""
+        serial = _PAD + ''.join(
+            f"[  {pid}.0] mount[{pid}]: /mnt/a: mount failed\n" + _FILLER
+            for pid in (810, 811, 812))
+        failed = [e.detected_pattern for e in _analyze(serial).boot_errors
+                  if e.name == 'fstab_mount_failed']
+        assert failed == ['mount[812]: /mnt/a: mount failed']
+
     def test_root_cause_still_drops_the_generic_symptoms(self):
         serial = (
             _PAD + "[DEPEND] Dependency failed for /mnt/a.\n" + _FILLER
