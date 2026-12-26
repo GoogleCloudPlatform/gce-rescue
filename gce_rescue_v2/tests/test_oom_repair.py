@@ -568,6 +568,25 @@ class TestRepairCliOom:
         assert rc == 0
         orch.execute_machine_type_change.assert_not_called()
 
+    def test_prompt_suggests_a_restart_first(self, capsys):
+        self._run(_cli_args(), inputs=['n'])
+
+        out = capsys.readouterr().out
+        assert ('gcloud compute instances reset vm-1 --zone=us-central1-a '
+                '--project=proj') in out
+        assert 'It costs more to run' in out
+
+    def test_prompt_with_other_repair_has_no_reset_command(self, capsys):
+        rc, orch = self._run(_cli_args(), boot_errors=[GRUB_ERROR, OOM_ERROR],
+                             fixable=['grub'], inputs=['n', 'y'])
+
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert 'this repair restarts the VM anyway' in out
+        assert 'instances reset' not in out
+        orch.execute.assert_called_once()
+        orch.execute_machine_type_change.assert_not_called()
+
     def test_interactive_declined_plan(self):
         rc, orch = self._run(_cli_args(), inputs=['y', 'n'])
 
