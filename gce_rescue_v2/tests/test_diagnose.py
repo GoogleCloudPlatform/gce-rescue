@@ -1406,6 +1406,23 @@ class TestDiagnoseCpuLockup:
         )
         assert err['severity'] == 'critical'
 
+    def test_lockup_before_user_login_is_reported(self):
+        """A user-session 'Startup finished' line (systemd[1781]:, e.g. an
+        SSH login) is not a finished boot and must not hide an earlier
+        CPU lockup on a RUNNING VM."""
+        serial = (
+            "[  241.693421] watchdog: BUG: soft lockup - CPU#0 stuck for 22s! [stress-ng-cpu:1523]\n"
+            "[  241.710233] Modules linked in: nft_ct nf_tables binfmt_misc virtio_net\n"
+            "[  241.737010] Call Trace:\n"
+            "[  241.741232]  <IRQ>\n"
+            "debian-vm login: \n"
+            "systemd[1781]: Startup finished in 107ms.\n"
+        )
+        data = _diagnose(serial)
+        assert data['diagnosis_status'] == 'boot_errors_detected'
+        names = [e['name'] for e in data['boot_errors']]
+        assert 'cpu_lockup_soft_lockup' in names
+
     def test_benign_watchdog_boot_lines_not_matched(self):
         """Healthy watchdog boot lines (present on every GCE boot) must not
         trigger the hard lockup pattern."""
