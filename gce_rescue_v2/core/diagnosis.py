@@ -93,9 +93,14 @@ SEVERITY_ORDER = {'critical': 0, 'error': 1, 'warning': 2}
 # Serial console markers indicating a fresh boot or root filesystem expansion.
 # Any disk_full log line that appeared prior to the latest of these markers is
 # treated as stale from a previous boot iteration.
-_DISK_FULL_RESET_MARKERS = (
+# The two kernel markers also appear on a syslog-prefixed copy of the kernel
+# log, which is not a new boot.
+_DISK_FULL_BOOT_MARKERS = (
     r'Command line: BOOT_IMAGE=',
     r'Linux version \d+\.\d+',
+)
+_DISK_FULL_RESET_MARKERS = (
+    *_DISK_FULL_BOOT_MARKERS,
     r'BdsDxe: starting Boot',
     r'gce-disk-expand: Done',
     r'systemd-growfs\[\d+\]: Successfully resized',
@@ -262,12 +267,35 @@ def latest_boot_output(serial_output: str) -> str:
     The serial buffer can hold several boots (a reboot or reset keeps the
     earlier ones); the latest boot starts at the last boot boundary
     ('Linux version', UEFI BdsDxe/image start, or SeaBIOS / 'Booting from'
-    banner). Without a boundary the whole buffer is returned.
+    banner). A boot with firmware lines starts at the first of them, not at
+    its 'Linux version'. Lines with a syslog prefix (rsyslog printing the
+    kernel log a second time) are not boundaries. Without a boundary the
+    whole buffer is returned.
     """
     if not serial_output:
         return ''
     start = 0
-    for match in _BOOT_BOUNDARY_RE.finditer(serial_output):
+    stage = None  # firmware stage reached in the current boot
+    kernel_seen = False
+    for match in _boundaries(_BOOT_BOUNDARY_RE, serial_output):
+        text = match.group(0)
+        if match.group(1):  # 'Linux version'
+            if stage is not None and not kernel_seen:
+                kernel_seen = True
+                continue
+            stage, kernel_seen = None, True
+        else:
+            # Stages of one firmware block: 0 'BdsDxe: loading' / 'failed to
+            # load', 1 'BdsDxe: starting', 2 'UEFI: Attempting' / 'Booting
+            # from'. SeaBIOS always opens a new boot.
+            new_stage = (2 if text.startswith(('UEFI', 'Booting'))
+                         else 1 if text.startswith('BdsDxe: starting') else 0)
+            if (not text.startswith('SeaBIOS') and not kernel_seen
+                    and stage is not None
+                    and (new_stage > stage or new_stage == stage == 0)):
+                stage = new_stage
+                continue
+            stage, kernel_seen = new_stage, False
         start = match.start()
     return serial_output[start:]
 
@@ -330,13 +358,40 @@ def oom_kills_only_memcg(serial_output: str) -> bool:
 _SAFE_KERNEL_VERSION_RE = re.compile(r"[0-9][A-Za-z0-9_.+~-]{0,127}")
 _KVER = r'([0-9][A-Za-z0-9_.+~-]{0,127})'
 
+# Syslog line prefix (RFC 3164 or RFC 3339 timestamp, host, tag) in front of
+# a console line that rsyslog printed a second time.
+_SYSLOG_PREFIX_RE = re.compile(
+    r'[ \t]*(?:[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d'
+    r'|\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)?)'
+    r' \S+ [^\s:\[]+(?:\[\d+\])?: ')
+
+
+def _has_syslog_prefix(text: str, pos: int) -> bool:
+    """Whether the line holding text[pos] starts with a syslog prefix."""
+    return _SYSLOG_PREFIX_RE.match(text, text.rfind('\n', 0, pos) + 1) is not None
+
+
+def _boundaries(regex, text: str, pos: int = 0, endpos: int = None):
+    """Matches of regex that are not on a syslog-prefixed line."""
+    end = len(text) if endpos is None else endpos
+    return [m for m in regex.finditer(text, pos, end)
+            if not _has_syslog_prefix(text, m.start())]
+
+
+def _prefer_direct(regex, text: str, pos: int = 0, endpos: int = None):
+    """Console matches of regex, or the syslog-prefixed ones if none."""
+    return (_boundaries(regex, text, pos, endpos)
+            or list(regex.finditer(text, pos,
+                                   len(text) if endpos is None else endpos)))
+
+
 # Start of a boot: '[    0.000000] Linux version 6.1.0-18-cloud-amd64 (...'
 _LINUX_VERSION_RE = re.compile(r'\bLinux version ' + _KVER + r'(?=\s)')
 # Boundaries marking a fresh Linux or Windows boot attempt in the serial
 # ring buffer so an earlier boot's success marker cannot vouch for a later boot.
 _BOOT_BOUNDARY_RE = re.compile(
     '|'.join([
-        _LINUX_VERSION_RE.pattern,
+        '(' + _LINUX_VERSION_RE.pattern + ')',
         r'BdsDxe: (?:loading|starting|failed to load) Boot[0-9A-Fa-f]{4}\b',
         r'UEFI: Attempting to start image\.',
         r'SeaBIOS \(version ',
@@ -440,25 +495,25 @@ def extract_kernel_version(serial_output: str, match_pos: int) -> str:
     before = serial_output[:match_pos]
 
     candidate = ''
-    banners = list(_LINUX_VERSION_RE.finditer(before))
+    banners = _prefer_direct(_LINUX_VERSION_RE, before)
     if banners:
         candidate = banners[-1].group(1)
         # BOOT_IMAGE of the same boot: after the banner, before the match.
         # A rescue entry (vmlinuz-0-rescue-<machine-id>) is a copy of some
         # kernel and names no release, so the banner is kept for it.
-        same_boot = list(_BOOT_IMAGE_RE.finditer(before, banners[-1].end()))
+        same_boot = _prefer_direct(_BOOT_IMAGE_RE, before, banners[-1].end())
         if (same_boot and is_safe_kernel_version(same_boot[-1].group(1))
                 and not same_boot[-1].group(1).startswith('0-rescue-')):
             candidate = same_boot[-1].group(1)
     else:
-        images = list(_BOOT_IMAGE_RE.finditer(before))
+        images = _prefer_direct(_BOOT_IMAGE_RE, before)
         if images:
             candidate = images[-1].group(1)
         else:
             after = serial_output[match_pos:]
-            next_boot = _LINUX_VERSION_RE.search(after)
+            next_boot = _boundaries(_LINUX_VERSION_RE, after)
             if next_boot:
-                after = after[:next_boot.start()]
+                after = after[:next_boot[0].start()]
             comm = _PANIC_COMM_RE.search(after)
             if comm:
                 candidate = comm.group(1)
@@ -486,7 +541,8 @@ def is_safe_root_device(value: str) -> bool:
 def extract_root_device(serial_output: str, match_pos: int) -> str:
     """Return the root= argument of the boot that printed the match.
 
-    Uses the last 'Kernel command line:' line before match_pos, but only
+    Uses the last 'Kernel command line:' line before match_pos (a console
+    line, else a syslog-prefixed copy), but only
     when no 'Linux version' banner sits between that line and the match
     (otherwise the command line belongs to an earlier boot). When root=
     appears several times the last one wins, as in the kernel.
@@ -498,11 +554,15 @@ def extract_root_device(serial_output: str, match_pos: int) -> str:
     if not serial_output or match_pos is None or match_pos < 0:
         return ''
     before = serial_output[:match_pos]
-    cmdlines = list(_CMDLINE_RE.finditer(before))
-    if not cmdlines:
-        return ''
-    cmdline = cmdlines[-1]
-    if _LINUX_VERSION_RE.search(before, cmdline.end()):
+    banners = _prefer_direct(_LINUX_VERSION_RE, before)
+    # A console command line wins; a syslog copy is the fallback.
+    for cmdlines in (_boundaries(_CMDLINE_RE, before),
+                     list(_CMDLINE_RE.finditer(before))):
+        if cmdlines and not any(
+                b.start() >= cmdlines[-1].end() for b in banners):
+            cmdline = cmdlines[-1]
+            break
+    else:
         return ''
     roots = _ROOT_ARG_RE.findall(cmdline.group(1))
     if not roots:
@@ -834,6 +894,9 @@ def analyze_serial_output(
         last_reset_pos = -1
         for marker in _DISK_FULL_RESET_MARKERS:
             for match in re.finditer(marker, serial_output, re.IGNORECASE):
+                if (marker in _DISK_FULL_BOOT_MARKERS
+                        and _has_syslog_prefix(serial_output, match.start())):
+                    continue
                 last_reset_pos = max(last_reset_pos, match.end())
 
         if last_reset_pos > 0:
