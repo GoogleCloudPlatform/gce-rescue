@@ -339,7 +339,8 @@ class RepairOrchestrator:
         runner = ValidationRunner()
         runner.add(IAMPermissionsValidator(
             self.compute, self.project, self.zone, self.vm_name,
-            tracking_label=self._ua('val-iam')
+            tracking_label=self._ua('val-iam'),
+            check_resize=bool(self.config.resize_disk_gb)
         ))
         results = runner.run_all(self.logger)
         if not results.all_passed():
