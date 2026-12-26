@@ -5414,3 +5414,199 @@ class TestDiagnoseCliWindowsUnblocked:
         exit_code, calls = self._run_cli(monkeypatch, _WINDOWS_VM_INFO)
         assert exit_code == 0
         assert calls == ['win-vm']
+
+
+# ---------------------------------------------------------------------------
+# Boot boundaries: syslog copies of the kernel log and firmware banners
+# ---------------------------------------------------------------------------
+
+_SYSLOG_PREFIXES = [
+    "Dec 26 09:00:00 host kernel: ",
+    "2026-12-26T09:00:00.123456+00:00 host kernel: ",
+]
+_DISK_FULL_LINE = (
+    "[  242.104233] systemd-journald[312]: Failed to write entry "
+    "(23 items, 812 bytes), ignoring: No space left on device\n"
+)
+_OOM_LINE = (
+    "[ 1000.209972] Out of memory: Killed process 1234 (java) "
+    "total-vm:8388608kB, anon-rss:3145728kB, file-rss:0kB\n"
+)
+
+
+def _syslog_copy(prefix, eol="\n"):
+    """The kernel log printed a second time by rsyslog to the console."""
+    return (
+        f"{prefix}[    0.000000] Linux version 6.1.0-18-cloud-amd64 (x){eol}"
+        f"{prefix}[    0.000000] Kernel command line: "
+        f"BOOT_IMAGE=/boot/vmlinuz-6.1.0-18-cloud-amd64 root=/dev/sda1 ro{eol}"
+    )
+
+
+class TestSyslogCopyOfKernelLog:
+    """A repeated kernel log is not a reboot."""
+
+    BOOT = "[    0.000000] Linux version 6.1.0-18-cloud-amd64 (x)\n"
+
+    @pytest.mark.parametrize('prefix', _SYSLOG_PREFIXES)
+    @pytest.mark.parametrize('eol', ['\n', '\r\n'])
+    def test_disk_full_before_syslog_copy_still_reported(self, prefix, eol):
+        data = _diagnose(
+            self.BOOT + _DISK_FULL_LINE + _syslog_copy(prefix, eol)
+        )
+        names = [e['name'] for e in data['boot_errors']]
+        assert 'disk_full_no_space' in names
+        assert data['diagnosis_status'] == 'boot_errors_detected'
+
+    @pytest.mark.parametrize('prefix', _SYSLOG_PREFIXES)
+    def test_disk_full_before_real_reboot_still_cleared(self, prefix):
+        data = _diagnose(
+            self.BOOT + _DISK_FULL_LINE + _syslog_copy(prefix)
+            + self.BOOT + "login: \n"
+        )
+        assert data['diagnosis_status'] == 'healthy'
+
+    @pytest.mark.parametrize('prefix', _SYSLOG_PREFIXES)
+    def test_syslog_prefixed_resize_marker_still_clears_disk_full(self, prefix):
+        data = _diagnose(
+            self.BOOT + _DISK_FULL_LINE
+            + f"{prefix}gce-disk-expand: Done\n"
+        )
+        assert data['diagnosis_status'] == 'healthy'
+
+    @pytest.mark.parametrize('prefix', _SYSLOG_PREFIXES)
+    def test_oom_before_syslog_copy_belongs_to_latest_boot(self, prefix):
+        data = _diagnose(self.BOOT + _OOM_LINE + _syslog_copy(prefix))
+        oom = [e for e in data['boot_errors'] if e['category'] == 'oom']
+        assert oom and not any(e.get('earlier_boot') for e in oom)
+
+    def test_oom_before_real_reboot_is_earlier_boot(self):
+        data = _diagnose(
+            self.BOOT + _OOM_LINE + _syslog_copy(_SYSLOG_PREFIXES[0])
+            + self.BOOT
+        )
+        oom = [e for e in data['boot_errors'] if e['category'] == 'oom']
+        assert oom and all(e.get('earlier_boot') for e in oom)
+
+    @pytest.mark.parametrize('prefix', _SYSLOG_PREFIXES)
+    def test_latest_boot_output_ignores_syslog_copy(self, prefix):
+        from gce_rescue_v2.core.diagnosis import latest_boot_output
+        serial = self.BOOT + "marker-a\n" + _syslog_copy(prefix, "\r\n")
+        assert latest_boot_output(serial) == serial[
+            serial.index('Linux version'):]
+        # a direct console banner after the copy is still a boundary
+        assert latest_boot_output(serial + self.BOOT + "b\n") == (
+            self.BOOT.split('] ')[1] + "b\n")
+
+    @pytest.mark.parametrize('prefix', _SYSLOG_PREFIXES)
+    def test_version_and_root_ignore_syslog_copy(self, prefix):
+        from gce_rescue_v2.core.diagnosis import (
+            extract_kernel_version, extract_root_device,
+        )
+        serial = (
+            "[    0.000000] Linux version 6.1.0-18-cloud-amd64 (x)\n"
+            "[    0.000000] Kernel command line: BOOT_IMAGE=/vmlinuz-6.1.0-18-cloud-amd64"
+            " root=UUID=abc ro\n"
+            + _syslog_copy(prefix).replace('6.1.0-18', '9.9.9-copy').replace(
+                'root=/dev/sda1', 'root=/dev/copy')
+            + "error here\n"
+        )
+        pos = serial.index("error here")
+        assert extract_kernel_version(serial, pos) == '6.1.0-18-cloud-amd64'
+        assert extract_root_device(serial, pos) == 'UUID=abc'
+
+
+class TestFirmwareBootStart:
+    """A boot with a firmware banner starts at the firmware block."""
+
+    SEABIOS = "SeaBIOS (version 1.16.2)\nBooting from Hard Disk...\n"
+    KERNEL = "[    0.000000] Linux version 6.1.0-18-cloud-amd64 (x)\n"
+
+    def _latest(self, serial):
+        from gce_rescue_v2.core.diagnosis import latest_boot_output
+        return latest_boot_output(serial)
+
+    def test_boot_starts_at_firmware_not_at_kernel(self):
+        boot = self.SEABIOS + "GRUB error\n" + self.KERNEL + "late\n"
+        assert self._latest("old\n" + self.KERNEL + boot) == boot
+
+    def test_consecutive_firmware_lines_are_one_boot(self):
+        boot = (
+            "BdsDxe: loading Boot0001 \"UEFI\"\n"
+            "BdsDxe: starting Boot0001 \"UEFI\"\n"
+            "UEFI: Attempting to start image.\n" + self.KERNEL
+        )
+        assert self._latest("old\n" + self.KERNEL + boot) == boot
+
+    def test_second_seabios_banner_is_new_boot(self):
+        second = self.SEABIOS + "only second\n"
+        assert self._latest(self.SEABIOS + "first\n" + second) == second
+
+    def test_firmware_after_kernel_is_new_boot(self):
+        second = "Booting from Hard Disk...\nnew\n"
+        assert self._latest(self.SEABIOS + self.KERNEL + second) == second
+
+    def test_uefi_boot_after_completed_uefi_boot_is_new_boot(self):
+        first = (
+            'BdsDxe: loading Boot0001 "UEFI"\n'
+            'BdsDxe: starting Boot0001 "UEFI"\n'
+            'GCEInstanceSetup: Instance setup finished. vm is ready to use.\n'
+        )
+        second = (
+            'BdsDxe: loading Boot0001 "UEFI"\n'
+            'BdsDxe: starting Boot0001 "UEFI"\n'
+        )
+        from gce_rescue_v2.core.diagnosis import latest_boot_completed
+        assert self._latest(first + second) == second
+        assert not latest_boot_completed(first + second)
+
+    def test_failed_boot_option_then_next_option_is_one_boot(self):
+        boot = (
+            'BdsDxe: loading Boot0001 "A"\n'
+            'BdsDxe: failed to load Boot0001 "A"\n'
+            'BdsDxe: loading Boot0002 "B"\n'
+            'BdsDxe: starting Boot0002 "B"\n'
+        )
+        assert self._latest("old\n" + boot) == boot
+
+    def test_second_booting_from_is_new_boot(self):
+        second = "Booting from Hard Disk 0...\nnew\n"
+        assert self._latest(
+            "Booting from Hard Disk 0...\nold\n" + second) == second
+
+    def test_without_firmware_linux_version_is_boundary(self):
+        banner = self.KERNEL.split('] ')[1]
+        assert self._latest(self.KERNEL + "a\n" + self.KERNEL + "b\n") == (
+            banner + "b\n")
+
+    def test_oom_in_firmware_prefixed_boot_is_latest_boot(self):
+        data = _diagnose(
+            self.KERNEL + _OOM_LINE + self.SEABIOS + self.KERNEL
+            + _OOM_LINE
+        )
+        oom = [e for e in data['boot_errors'] if e['category'] == 'oom']
+        assert oom and not any(e.get('earlier_boot') for e in oom)
+
+
+class TestSyslogCopyOnly:
+    """Only a syslog copy of the kernel log is in the buffer."""
+
+    @pytest.mark.parametrize('prefix', _SYSLOG_PREFIXES)
+    def test_version_and_root_found_in_syslog_copy(self, prefix):
+        from gce_rescue_v2.core.diagnosis import (
+            extract_kernel_version, extract_root_device,
+        )
+        serial = _syslog_copy(prefix) + "error here\n"
+        pos = serial.index("error here")
+        assert extract_kernel_version(serial, pos) == '6.1.0-18-cloud-amd64'
+        assert extract_root_device(serial, pos) == '/dev/sda1'
+
+    def test_console_cmdline_of_earlier_boot_not_given_to_new_boot(self):
+        from gce_rescue_v2.core.diagnosis import extract_root_device
+        serial = (
+            "[    0.000000] Kernel command line: root=UUID=old ro\n"
+            "[    0.000000] Linux version 6.1.0-18-cloud-amd64 (x)\n"
+            + _syslog_copy(_SYSLOG_PREFIXES[0]) + "error here\n"
+        )
+        assert extract_root_device(
+            serial, serial.index("error here")) == '/dev/sda1'
