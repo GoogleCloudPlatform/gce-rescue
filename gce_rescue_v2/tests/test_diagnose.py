@@ -4329,9 +4329,28 @@ class TestOomDetection:
         report = DiagnosisReportFormatter().format_report(data)
         assert data['boot_errors'][0]['category'] == 'oom'
         assert 'earlier boot' in report
+        assert (
+            'No action needed: the VM has not run out of memory since it last '
+            'started.'
+        ) in report
+        assert 'If it happens again, run diagnose again.' in report
         assert 'gce-rescue repair' not in report
         assert 'set-machine-type' not in report
         assert 'larger machine type' not in report
+
+    def test_earlier_boot_oom_with_other_finding_omits_no_action_needed(self):
+        data = _diagnose(
+            "Out of memory: Killed process 812 (java)\n"
+            "Linux version 6.1.0-28-cloud-amd64 (x) #1\n"
+            "Kernel panic - not syncing: VFS: Unable to mount root fs\n"
+        )
+        report = DiagnosisReportFormatter().format_report(data)
+        assert any(
+            e['category'] == 'oom' and e.get('earlier_boot')
+            for e in data['boot_errors']
+        )
+        assert any(e['category'] != 'oom' for e in data['boot_errors'])
+        assert 'No action needed' not in report
 
     def test_new_oom_after_reset_still_suggests_repair(self):
         data = _diagnose(
@@ -4341,6 +4360,7 @@ class TestOomDetection:
         )
         report = DiagnosisReportFormatter().format_report(data)
         assert 'earlier boot' not in report
+        assert 'No action needed' not in report
         assert 'gce-rescue repair test-vm --zone=zone-a' in report
 
     def test_invoked_oom_killer_line_alone_detected(self):
