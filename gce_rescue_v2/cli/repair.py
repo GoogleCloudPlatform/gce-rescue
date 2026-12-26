@@ -8,11 +8,17 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, Any, List, TextIO, Tuple
+
+import httplib2
+from google.auth.exceptions import GoogleAuthError
+from googleapiclient.errors import HttpError
+
 from ..core.config import build_user_agent, DEFAULT_DISK_RESIZE_INCREMENT_GB
 from ..core.diagnosis import initramfs_kernel_versions
 from ..core.fix_catalog import (
     SELINUX_RELABEL_IN_PROGRESS_MESSAGE, selinux_findings_only_relabel,
 )
+from ..core.machine_types import in_place_change_blocker
 from ..utils.colors import error_prefix, warning_prefix, clear_lines, green, bold
 from ..utils.logger import setup_logging
 from ..utils.safe_text import safe_text
@@ -470,6 +476,10 @@ def _check_machine_type(oom: Dict[str, Any], machine_type: str,
         return (f"Machine type {machine_type} is not available in zone "
                 f"{zone}. List the available types with: gcloud compute "
                 f"machine-types list --zones={zone}"), None
+    unsupported = in_place_change_blocker(target)
+    if unsupported:
+        return (f"{unsupported}; Compute Engine cannot change a VM to it in "
+                f"place."), None
     current = oom['machine_types'].get(oom['current'])
     if current and target.get('memoryMb', 0) <= current.get('memoryMb', 0):
         return None, (f"{machine_type} ({_memory_gb(target)}) has no more "
@@ -498,22 +508,36 @@ def _prepare_oom_repair(args: argparse.Namespace, orchestrator,
                   f"out-of-memory kill was detected.")
         return None, None
 
-    blocker = orchestrator.oom_resize_blocker(diagnosis)
-    if blocker:
-        print(f"  {warning_prefix()} [OOM] machine type not changed: {blocker}.")
-        return None, None
+    oom = None
+    message = None
+    try:
+        blocker = orchestrator.oom_resize_blocker(diagnosis)
+        if blocker:
+            print(f"  {warning_prefix()} [OOM] machine type not changed: "
+                  f"{blocker}.")
+            return None, None
+        missing = orchestrator.missing_machine_type_permission()
+        if missing:
+            message = (f"[OOM] machine type not changed: missing permission "
+                       f"{missing} (included in "
+                       f"roles/compute.instanceAdmin.v1).")
+        else:
+            oom = orchestrator.propose_machine_type()
+    except (HttpError, httplib2.HttpLib2Error, GoogleAuthError,
+            OSError) as exc:
+        # These lookups only serve the machine type change, so a failure
+        # must not stop the other repairs.
+        reason = exc.reason if isinstance(exc, HttpError) else exc
+        message = (f"[OOM] machine type not changed: the Compute Engine API "
+                   f"lookup failed: {safe_text(str(reason))}")
 
-    missing = orchestrator.missing_machine_type_permission()
-    if missing:
-        message = (f"[OOM] machine type not changed: missing permission "
-                   f"{missing} (included in roles/compute.instanceAdmin.v1).")
+    if oom is None:
         if not has_other_fixes:
             print(f"{error_prefix()} {message}", file=sys.stderr)
             return None, 1
         print(f"  {warning_prefix()} {message}")
         return {'target': None, 'skipped': True}, None
 
-    oom = orchestrator.propose_machine_type()
     oom.update(target=None, skipped=False)
 
     if config.machine_type:
