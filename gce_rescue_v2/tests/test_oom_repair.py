@@ -50,7 +50,7 @@ class TestLatestBootOutput:
 
         latest = latest_boot_output(serial)
 
-        assert latest.startswith('Booting from Hard Disk')
+        assert latest.startswith('SeaBIOS (version')
         assert 'Out of memory' not in latest
         assert 'GRUB loading.' in latest
 
@@ -64,7 +64,7 @@ class TestLatestBootOutput:
 
         latest = latest_boot_output(serial)
 
-        assert latest.startswith('UEFI: Attempting to start image.')
+        assert latest.startswith('BdsDxe: starting Boot0001')
         assert 'Out of memory' not in latest
         assert 'error: premature end of file.' in latest
 

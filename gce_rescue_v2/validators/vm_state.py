@@ -275,6 +275,9 @@ class VMRestoreStateValidator(BaseValidator):
             ValidationResult with pass/fail
         """
 
+        # Import here because orchestration imports the validators.
+        from ..orchestration.ownership import RESCUE_DISK_NAME
+
         # VM name is required
         if not self.vm_name:
             return ValidationResult(
@@ -326,7 +329,7 @@ class VMRestoreStateValidator(BaseValidator):
                 if not source:
                     continue
                 disk_name = source.split('/')[-1]
-                if 'rescue-disk' in disk_name:
+                if RESCUE_DISK_NAME.match(disk_name):
                     rescue_disk = disk_name
                 elif not disk.get('boot'):
                     original_disk = disk_name
