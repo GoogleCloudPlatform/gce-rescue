@@ -331,7 +331,10 @@ class RepairOrchestrator:
         runner.add(CredentialsValidator(self.compute, self.project, self.zone))
         runner.add(IAMPermissionsValidator(
             self.compute, self.project, self.zone, self.vm_name,
-            tracking_label=self._ua('val-iam')
+            tracking_label=self._ua('val-iam'),
+            resize_planned=bool(
+                self.config.resize_disk_gb and self.config.resize_disk_gb > 0
+            ),
         ))
         runner.add(VMStateValidator(
             self.compute, self.project, self.zone, self.vm_name,
