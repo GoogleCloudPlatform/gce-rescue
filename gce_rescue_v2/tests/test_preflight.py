@@ -98,5 +98,5 @@ class TestCheckImageOrgPolicy:
         err = preflight.check_image_org_policy(
             Mock(), 'gokulr', 'debian-cloud', command='repair',
             instance_name='vm-1', zone='us-central1-a')
-        assert ('gce-rescue repair vm-1 --zone=us-central1-a '
+        assert ('gce-rescue repair vm-1 --zone=us-central1-a --project=gokulr '
                 '--rescue-image=projects/my-approved/global/images/IMAGE') in err

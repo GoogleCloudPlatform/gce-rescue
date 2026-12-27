@@ -128,7 +128,7 @@ def handle_rescue(args: argparse.Namespace) -> int:
         )
         policy_err = preflight.check_image_org_policy(
             compute, project, image_project, command='rescue',
-            instance_name=args.instance_name,
+            instance_name=args.instance_name, zone=args.zone,
         )
         if policy_err:
             print(f"{error_prefix()} {policy_err}", file=sys.stderr)

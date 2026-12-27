@@ -175,7 +175,8 @@ def _fetch_trusted_image_policy(compute, project) -> Optional[dict]:
 
 
 def check_image_org_policy(compute, project, image_project, command='rescue',
-                           instance_name='INSTANCE') -> Optional[str]:
+                           instance_name='INSTANCE',
+                           zone='ZONE') -> Optional[str]:
     """Pre-flight: is `image_project` allowed by compute.trustedImageProjects?
 
     Reads the effective org policy (works for users AND service accounts - reading
@@ -183,9 +184,13 @@ def check_image_org_policy(compute, project, image_project, command='rescue',
     the image project is blocked, else None (allowed, OR policy unreadable - in
     which case we fail open and let the operation proceed).
 
+    The policy does not restrict images in the VM's own project, so an image
+    project equal to `project` is allowed without reading the policy. `zone`
+    only fills the --zone flag in the suggested command.
+
     Catches the #122 case BEFORE any destructive step, so the VM is never stopped.
     """
-    if not image_project:
+    if not image_project or image_project == project:
         return None
     resp = _fetch_trusted_image_policy(compute, project)
     if resp is None:
@@ -221,7 +226,8 @@ def check_image_org_policy(compute, project, image_project, command='rescue',
         f"  Allowed image projects:       {allowed_hint}\n"
         f"\n"
         f"To {command} with an approved image, run:\n"
-        f"  $ gce-rescue {command} {instance_name} "
+        f"  $ gce-rescue {command} {instance_name} --zone={zone} "
+        f"--project={project} "
         f"--rescue-image=projects/{example_project}/global/images/IMAGE\n"
         f"\n"
         f"  (An image family also works: .../global/images/family/FAMILY)"
