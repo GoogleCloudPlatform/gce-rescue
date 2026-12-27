@@ -3867,6 +3867,21 @@ class TestKernelEarlyFaultDetection:
         "[  184.123456] Oops: Oops: 0000 [#1]",
         "general protection fault, probably for non-canonical address",
         "[  184.123456] general protection fault, probably for non-canonical address",
+        (
+            "Oops: general protection fault, "
+            "probably for non-canonical address 0x1234"
+        ),
+        (
+            "[  184.123456] Oops: general protection fault, "
+            "probably for non-canonical address 0x1234"
+        ),
+        "general protection fault, maybe for address 0x1234",
+        "[  184.123456] general protection fault, maybe for address 0x1234",
+        "Oops: general protection fault, maybe for address 0x1234",
+        (
+            "[  184.123456] Oops: general protection fault, "
+            "maybe for address 0x1234"
+        ),
         "Oops: 0002 [#1] SMP PTI",
         "[  184.123456] Oops: 0002 [#1] SMP PTI",
     ])
