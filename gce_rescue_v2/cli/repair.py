@@ -1258,6 +1258,8 @@ def handle_repair(args: argparse.Namespace) -> int:
                         f"--zone={args.zone} --project={project}"
                     )
                     return 0
+            elif not orchestrator.validate_rescue_permissions():
+                return 1
             plan_block: List[str] = ["", "  Repair plan:"]
         else:
             plan_block = intro_block + ["", "  Repair plan:"]
