@@ -1957,8 +1957,10 @@ class RepairOrchestrator:
             elif diagnosis.diagnosis_status == 'boot_errors_detected':
                 error_descs = [
                     f"{e.category}: {e.description}"
-                    for e in diagnosis.boot_errors
+                    for e in diagnosis.boot_errors if not e.earlier_boot
                 ]
+                if not error_descs:
+                    return {'verified': True, 'errors': []}
                 self._log_debug(
                     f"Boot verification: {len(error_descs)} error(s) still detected"
                 )
