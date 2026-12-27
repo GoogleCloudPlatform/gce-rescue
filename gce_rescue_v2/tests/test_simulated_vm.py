@@ -188,6 +188,72 @@ def test_quiet_repair_in_rescue_mode(rescued):
     assert 'gce-rescue restore vm-1 --zone=us-central1-a --project=test-project' in rescued.output
 
 
+# --- metadata of the user (#324) ---------------------------------------------
+
+def add_ssh_key(gce):
+    """The user adds an SSH key to the VM's metadata."""
+    gce.vm['metadata']['items'].append(
+        {'key': 'ssh-keys', 'value': 'me:ssh-ed25519 AAAA'})
+    gce.vm['metadata']['fingerprint'] += '-ssh'
+
+
+def with_ssh_key(before):
+    return dict(before, metadata=dict(
+        before['metadata'], **{'ssh-keys': 'me:ssh-ed25519 AAAA'}))
+
+
+def test_restore_keeps_the_script_of_the_other_os():
+    gce = SimulatedGCE(metadata=dict(
+        METADATA, **{'windows-startup-script-ps1': 'Write-Host mine'}))
+    with gce.active():
+        before = gce.vm_state()
+        assert gce.run('rescue', '--quiet') == 0
+        assert gce.run('restore', '--quiet') == 0
+        assert gce.vm_state() == before
+
+
+# From the request that sets the rescue metadata on.
+@pytest.mark.parametrize('position', cases(
+    RESCUE_CALLS, only=range(12, 17)))
+def test_rescue_roll_back_keeps_a_key_added_since(gce, position):
+    before = gce.vm_state()
+    gce.interrupt(position)
+    gce.run('rescue', '--quiet')
+    add_ssh_key(gce)
+
+    assert gce.run('rescue', choice='2') == 0
+    assert_restored(gce, with_ssh_key(before))
+
+
+def test_failed_rescue_rolls_back_the_metadata_of_an_earlier_attempt():
+    """Too much metadata to save the progress in the same request."""
+    gce = SimulatedGCE(metadata=dict(METADATA, large='x' * 200_000,
+                                     larger='y' * 200_000))
+    with gce.active():
+        before = gce.vm_state()
+        gce.interrupt(12)  # the rescue metadata is set, but not saved
+        assert gce.run('rescue', '--quiet') == 130
+        assert 'rescue-mode' in gce.metadata()
+
+        gce.fail('start')
+        assert gce.run('rescue', choice='1') == 1
+        assert_restored(gce, before)
+
+
+@pytest.mark.parametrize('position', cases(
+    RESTORE_CALLS, only=range(10, 13)))
+def test_restore_roll_back_keeps_a_key_added_since(rescued, position):
+    rescued.interrupt(position)
+    rescued.run('restore', '--quiet')
+    add_ssh_key(rescued)
+
+    rescued.run('restore', choice='2')
+    if rescued.in_rescue_mode():
+        assert 'ssh-keys' in rescued.metadata()
+        assert rescued.run('restore', '--quiet') == 0
+    assert_restored(rescued, with_ssh_key(rescued.original))
+
+
 # --- interrupted rescue -----------------------------------------------------
 
 @pytest.mark.parametrize('position', cases(RESCUE_CALLS))
