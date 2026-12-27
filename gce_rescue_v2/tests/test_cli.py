@@ -375,6 +375,24 @@ class TestShowRepairResults:
         captured = capsys.readouterr()
         assert 'restore' in captured.err.lower()
 
+    @pytest.mark.parametrize('status', [
+        'success', 'no_issues', 'failed', 'mount_failed', 'rescue_failed',
+        'restore_failed', 'unknown'])
+    def test_only_a_usable_snapshot_is_called_a_backup(self, capsys, status):
+        """Every result names the backup, or says why there is none."""
+        result = {'status': status, 'error': 'boom', 'snapshot_name': 'snap-1'}
+        cli._show_repair_results(result, 'my-vm')
+        captured = capsys.readouterr()
+        assert 'Backup snapshot: snap-1' in captured.out + captured.err
+
+        result['snapshot_warning'] = 'Could not confirm snap-1'
+        cli._show_repair_results(result, 'my-vm')
+        captured = capsys.readouterr()
+        output = captured.out + captured.err
+        assert 'WARNING: Could not confirm snap-1' in output
+        assert 'Backup snapshot' not in output
+        assert 'To revert' not in output
+
     def test_show_repair_results_includes_duration(self, capsys):
         """Results should include formatted duration."""
         result = {

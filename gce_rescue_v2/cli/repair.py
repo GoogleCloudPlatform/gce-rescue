@@ -181,6 +181,16 @@ def _fill_command_placeholders(text: str, vm_name: str, zone: str = '',
     return text
 
 
+def _show_backup_snapshot(result: Dict[str, Any], indent: str = '',
+                          file: Optional[TextIO] = None) -> None:
+    """Name the backup snapshot, or say why there is none to rely on."""
+    if result.get('snapshot_warning'):
+        print(f"{indent}{warning_prefix()} {result['snapshot_warning']}",
+              file=file)
+    elif result.get('snapshot_name'):
+        print(f"{indent}Backup snapshot: {result['snapshot_name']}", file=file)
+
+
 def _show_repair_results(result: Dict[str, Any], vm_name: str,
                          zone: str = '', project: str = '') -> int:
     """Display repair results and return exit code."""
@@ -214,8 +224,7 @@ def _show_repair_results(result: Dict[str, Any], vm_name: str,
         print(f"  {fixed_count} {issue_word} fixed.")
         if any('fstab' in line.lower() for line in fix_lines):
             print(f"  Original fstab backed up to: /etc/fstab.gce-repair-backup")
-        if snapshot_name:
-            print(f"  Backup snapshot: {snapshot_name}")
+        _show_backup_snapshot(result, indent='  ')
         print("")
         completion = f"Repair complete. Instance [{vm_name}] is now running."
         if duration_str:
@@ -228,8 +237,7 @@ def _show_repair_results(result: Dict[str, Any], vm_name: str,
         print("")
         print("Repair results:")
         print("  No issues needed fixing (boot configuration was already valid).")
-        if snapshot_name:
-            print(f"  Backup snapshot: {snapshot_name}")
+        _show_backup_snapshot(result, indent='  ')
         print("")
         completion = f"Repair complete. Instance [{vm_name}] is now running."
         if duration_str:
@@ -255,8 +263,8 @@ def _show_repair_results(result: Dict[str, Any], vm_name: str,
         _show_no_change_outcomes(result, file=sys.stderr)
         print("", file=sys.stderr)
         print(f"Instance [{vm_name}] has been restored and is running.", file=sys.stderr)
-        if snapshot_name:
-            print(f"Backup snapshot: {snapshot_name}", file=sys.stderr)
+        _show_backup_snapshot(result, file=sys.stderr)
+        if snapshot_name and not result.get('snapshot_warning'):
             print("To revert to the pre-repair state:", file=sys.stderr)
             print(f"  https://console.cloud.google.com/compute/snapshotsDetail"
                   f"/projects/{project}/global/snapshots/{snapshot_name}",
@@ -268,8 +276,7 @@ def _show_repair_results(result: Dict[str, Any], vm_name: str,
         print("", file=sys.stderr)
         print(f"{error_prefix()} {error}", file=sys.stderr)
         print("", file=sys.stderr)
-        if snapshot_name:
-            print(f"Backup snapshot: {snapshot_name}", file=sys.stderr)
+        _show_backup_snapshot(result, file=sys.stderr)
         print("VM is in rescue mode for manual investigation.", file=sys.stderr)
         print("Connect via SSH and inspect the disk, then restore:", file=sys.stderr)
         ssh_cmd = f"  $ gcloud compute ssh {vm_name} --zone={zone}"
@@ -320,8 +327,7 @@ def _show_repair_results(result: Dict[str, Any], vm_name: str,
     elif status == 'rescue_failed':
         print("", file=sys.stderr)
         print(f"{error_prefix()} {error}", file=sys.stderr)
-        if snapshot_name:
-            print(f"Backup snapshot: {snapshot_name}", file=sys.stderr)
+        _show_backup_snapshot(result, file=sys.stderr)
         return 1
 
     elif status == 'restore_failed':
@@ -332,8 +338,7 @@ def _show_repair_results(result: Dict[str, Any], vm_name: str,
             for line in fix_lines:
                 print(f"  {line}", file=sys.stderr)
         print("", file=sys.stderr)
-        if snapshot_name:
-            print(f"Backup snapshot: {snapshot_name}", file=sys.stderr)
+        _show_backup_snapshot(result, file=sys.stderr)
         print("VM may still be in rescue mode. Try restoring manually:", file=sys.stderr)
         restore_cmd = f"  $ gce-rescue restore {vm_name}"
         if zone:
@@ -354,8 +359,7 @@ def _show_repair_results(result: Dict[str, Any], vm_name: str,
         if duration_str:
             completion += f" ({duration_str})"
         print(completion)
-        if snapshot_name:
-            print(f"Backup snapshot: {snapshot_name}")
+        _show_backup_snapshot(result)
         _show_boot_verification(boot_verified, boot_errors_after, vm_name, zone)
         # Unconfirmed fix + post-restore boot STILL failing = the repair did
         # not work; automation must see a non-zero exit (a VM was observed

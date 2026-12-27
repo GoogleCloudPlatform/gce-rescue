@@ -342,7 +342,7 @@ class TestOrchestratorRollbackLabels:
         orch = cls(compute=Mock(), project='p', zone='z', vm_name='vm-1',
                    session_id='s', mode='auto')
         orch.checkpoint_manager = Mock()
-        orch.rollback_handler = Mock()
+        orch.rollback_handler = Mock(failed_rollbacks=set())
         orch.rollback_handler.rollback.return_value = True
         getattr(orch, method)()
         kwargs = orch.rollback_handler.rollback.call_args.kwargs

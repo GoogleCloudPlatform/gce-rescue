@@ -154,6 +154,39 @@ class TestSnapshotEdgeCases:
         assert result.success is False
         assert "failed" in result.message.lower()
 
+    @pytest.mark.parametrize("operation", [
+        _exec({"status": "RUNNING"}), Exception("unavailable")])
+    def test_snapshot_that_is_not_there_yet(self, mock_compute, operation):
+        """Without an error of the operation, the snapshot is waited for."""
+        disks = mock_compute.disks.return_value
+        disks.createSnapshot.return_value = _exec({"name": "op-1"})
+        mock_compute.zoneOperations.return_value.get.side_effect = [operation]
+        mock_compute.snapshots.return_value.get.side_effect = [
+            Exception("not found"), _exec({"status": "READY"})]
+
+        op = CreateSnapshotOperation(mock_compute, "proj", "zone", Mock())
+        result = op.execute(disk_name="d1", wait=True, timeout=10)
+
+        assert result.success is True
+        name = result.rollback_data["snapshot_name"]
+        assert name.startswith("pre-rescue-d1-")
+
+    @pytest.mark.parametrize("status, undone", [(404, True), (403, False)])
+    def test_rollback_after_a_failed_operation(
+            self, mock_compute, status, undone):
+        """Nothing to delete is fine; any other error is still reported."""
+        disks = mock_compute.disks.return_value
+        disks.createSnapshot.return_value = _exec({"name": "op-1"})
+        mock_compute.zoneOperations.return_value.get.return_value = _exec(
+            {"status": "DONE", "error": {"errors": [{"message": "quota"}]}})
+        mock_compute.snapshots.return_value.delete.return_value = _exec(
+            exc=HttpError(Mock(status=status, reason="error"), b"{}"))
+
+        op = CreateSnapshotOperation(mock_compute, "proj", "zone", Mock())
+        result = op.execute(disk_name="d1", wait=False)
+
+        assert op.rollback(result.rollback_data) is undone
+
 
 class TestNetworkEdgeCases:
     """Tests for network/API edge cases."""

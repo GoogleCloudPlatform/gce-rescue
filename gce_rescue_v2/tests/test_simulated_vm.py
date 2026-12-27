@@ -12,7 +12,7 @@ import re
 
 import pytest
 
-from .simulated_gce import BOOT_DISK, SimulatedGCE
+from .simulated_gce import BOOT_DISK, PROJECT, ZONE, SimulatedGCE
 
 METADATA = {'startup-script': 'echo mine', 'owner': 'me'}
 
@@ -41,6 +41,10 @@ RESTORE_CALLS = [
     'setMetadata', 'setMetadata',              # progress removed
 ]
 
+FSTAB_TIMEOUT = (
+    '[ TIME ] Timed out waiting for device /dev/sdc.\n'
+    '[DEPEND] Dependency failed for /data.\n'
+    'You are in emergency mode.\n')
 OUT_OF_MEMORY = (
     'java invoked oom-killer: gfp_mask=0x140cca\n'
     'oom-kill:constraint=CONSTRAINT_NONE,global_oom,task=java,pid=812\n'
@@ -148,10 +152,7 @@ def test_rescue_and_restore_with_data_disk(gce_with_data_disk):
 
 def test_repair_fstab(gce):
     before = gce.vm_state()
-    gce.console_fault = (
-        '[ TIME ] Timed out waiting for device /dev/sdc.\n'
-        '[DEPEND] Dependency failed for /data.\n'
-        'You are in emergency mode.\n')
+    gce.console_fault = FSTAB_TIMEOUT
     gce.reboot()
 
     assert gce.run('repair', '--quiet') == 0
@@ -579,6 +580,140 @@ def test_machine_type_change_without_saved_progress(out_of_memory):
     gce.run(*OOM_REPAIR)
     assert 'the progress could not be saved' in gce.output
     assert gce.vm_state() == expected
+
+
+# --- safety snapshot --------------------------------------------------------
+
+def test_disk_with_the_longest_name():
+    gce = SimulatedGCE(boot_disk='d' * 63)
+    before = gce.vm_state()
+    with gce.active():
+        assert gce.run('rescue', '--quiet') == 0
+        [snapshot] = gce.snapshots
+        assert f'Backup snapshot: {snapshot}' in gce.output
+
+        assert gce.run('restore', '--quiet') == 0
+        assert f'Safety snapshot still exists: {snapshot}' in gce.output
+        assert 'No safety snapshot found' not in gce.output
+    assert gce.vm_state() == before
+
+
+def test_restore_ignores_the_snapshot_of_another_disk():
+    """`pre-rescue-web-*` also matches the snapshots of `web-data`."""
+    gce = SimulatedGCE(boot_disk='web')
+    gce.snapshots['pre-rescue-web-data-1700000000'] = {
+        'name': 'pre-rescue-web-data-1700000000', 'status': 'READY',
+        'sourceDisk': f'projects/{PROJECT}/zones/{ZONE}/disks/web-data'}
+    with gce.active():
+        assert gce.run('rescue', '--quiet', '--no-snapshot') == 0
+        assert gce.run('restore', '--quiet') == 0
+    assert 'No safety snapshot found' in gce.output
+    assert 'web-data' not in gce.output
+
+
+def break_snapshot(gce, fault):
+    """Make the next snapshot unusable; returns the reason the user reads."""
+    if fault == 'refused':
+        gce.denied.add('compute.snapshots.create')
+        return "Required 'compute.snapshots.create' permission"
+    if fault == 'error':  # the request is accepted, the operation fails
+        gce.fail('snapshot', message="Quota 'SNAPSHOTS' exceeded")
+        return "Quota 'SNAPSHOTS' exceeded"
+    gce.snapshot_status = fault
+    return f'status {fault}'
+
+
+NO_BACKUP = pytest.mark.parametrize(
+    'fault', ['refused', 'error', 'FAILED', 'CREATING'])
+
+
+@NO_BACKUP
+def test_rescue_without_backup_says_so(gce, fault):
+    reason = break_snapshot(gce, fault)
+    started = gce.now
+    assert gce.run('rescue', '--quiet') == 0
+    assert gce.in_rescue_mode()
+
+    assert 'Backup snapshot:' not in gce.output
+    [warning] = [line for line in gce.output.splitlines()
+                 if line.startswith('WARNING: ')]
+    assert reason in warning
+    if fault == 'CREATING':  # it may still become a backup
+        [snapshot] = gce.snapshots
+        assert f'Could not confirm backup snapshot {snapshot}' in warning
+        assert f'gcloud compute snapshots describe {snapshot} ' in gce.output
+    else:
+        assert 'No usable backup snapshot' in warning
+        assert ('gcloud compute snapshots create pre-rescue-boot-disk-'
+                in gce.output)
+        # Nothing to wait for, so the time limit is not used up.
+        assert gce.now - started < 300
+
+
+@NO_BACKUP
+def test_repair_without_backup_says_so(gce, fault):
+    gce.console_fault = FSTAB_TIMEOUT
+    gce.reboot()
+    reason = break_snapshot(gce, fault)
+    assert gce.run('repair', '--quiet') == 0
+    assert gce.console_fault == ''
+
+    assert 'Backup snapshot:' not in gce.output
+    [warning] = [line for line in gce.output.splitlines()
+                 if line.startswith('  WARNING: ') and reason in line]
+    assert ('No usable backup snapshot' in warning) == (fault != 'CREATING')
+
+
+@pytest.mark.parametrize('flags, warned', [
+    ([], True), (['--no-snapshot'], False)])
+def test_continued_rescue_without_backup_says_so(gce, flags, warned):
+    gce.denied.add('compute.snapshots.create')
+    gce.interrupt('attach rescue-disk')
+    assert gce.run('rescue', '--quiet') == 130
+    gce.denied.clear()
+
+    assert gce.run('rescue', *flags, choice='1') == 0
+    assert not gce.snapshots
+    assert ('No usable backup snapshot' in gce.output) == warned
+
+
+def test_continued_rescue_finds_the_snapshot_of_an_unsaved_step(gce):
+    for attempt in range(3):
+        gce.fail(7 + attempt)  # saving "Create Snapshot"
+    gce.interrupt('start')
+    assert gce.run('rescue', '--quiet') == 130
+
+    assert gce.run('rescue', choice='1') == 0
+    [snapshot] = gce.snapshots
+    assert f'Backup snapshot: {snapshot}' in gce.output
+
+
+def test_restore_does_not_call_a_failed_snapshot_a_backup(gce):
+    gce.snapshot_status = 'FAILED'
+    assert gce.run('rescue', '--quiet') == 0
+    [snapshot] = gce.snapshots
+    assert gce.run('restore', '--quiet') == 0
+    assert 'Safety snapshot still exists' not in gce.output
+    assert f'Failed snapshot still exists: {snapshot}' in gce.output
+
+
+def test_repair_does_not_name_a_snapshot_it_deleted(gce):
+    gce.console_fault = FSTAB_TIMEOUT
+    gce.reboot()
+    gce.fail('start')
+    assert gce.run('repair', '--quiet') == 1
+    assert not gce.snapshots
+    assert 'Backup snapshot:' not in gce.output
+
+
+def test_rollback_without_a_snapshot_to_delete(gce):
+    """The snapshot was refused later, so there is nothing to undo for it."""
+    before = gce.vm_state()
+    gce.fail('snapshot')
+    gce.fail('start')
+    assert gce.run('rescue', '--quiet') == 1
+    assert 'ROLLBACK FAILED' not in gce.output
+    assert gce.vm_state() == before
 
 
 # --- permissions ------------------------------------------------------------
