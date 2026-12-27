@@ -213,7 +213,8 @@ class SimulatedGCE:
                 mock.patch('gce_rescue_v2.cli.VersionChecker'):
             yield self
 
-    def run(self, command: str, *flags: str, choice: str = '1') -> int:
+    def run(self, command: str, *flags: str, choice: str = '1',
+            finish: str = 'y') -> int:
         """Run a gce-rescue command and return its exit code.
 
         What it printed is in `output`, the requests it made in `calls` and
@@ -224,12 +225,14 @@ class SimulatedGCE:
             flags: Extra command line flags.
             choice: Answer when saved progress is found: '1' continue,
                 '2' roll back, '3' abort.
+            finish: Answer to finishing an interrupted machine type change.
         """
         from gce_rescue_v2.cli import main
 
         self.answers = {'Enter your choice': choice,
                         'Type the disk name': self.boot_disk,
-                        'continue (y/N)': 'y'}
+                        'continue (y/N)': 'y',
+                        'Finish the change': finish}
         self.calls = []
         self.questions = []
         argv = ['gce-rescue', command, VM, f'--zone={ZONE}',

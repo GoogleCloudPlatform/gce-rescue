@@ -29,7 +29,7 @@ from .preflight import (
 )
 from .checkpoint_ui import (
     _handle_checkpoint_rollback, _print_quiet_checkpoint_block,
-    _warn_ignored_checkpoint,
+    _read_vm, _warn_ignored_checkpoint,
 )
 
 # Human-readable labels for fix categories, shared by the repair plan
@@ -778,6 +778,55 @@ def _run_oom_only_repair(args: argparse.Namespace, orchestrator,
                                       zone=args.zone, project=project)
 
 
+def _finish_machine_type_change(args: argparse.Namespace, vm_status: str,
+                                orchestrator, change: Tuple[str, str],
+                                project: str) -> Optional[int]:
+    """Finish the machine type change of an interrupted run.
+
+    Returns:
+        The exit code, or None when the VM runs and there is nothing to
+        finish, so the repair can go on.
+    """
+    previous, new = change
+    if vm_status == 'RUNNING':
+        orchestrator.save_machine_type_change(None)
+        return None
+    if vm_status != 'TERMINATED':
+        return None  # reported by the caller
+
+    print(f"{warning_prefix()} An earlier run was interrupted while it changed "
+          f"the machine type of instance [{args.instance_name}] from "
+          f"{previous} to {new}. The instance is stopped.")
+    print("")
+    # As for a new change, --quiet needs the type on the command line.
+    if args.quiet and getattr(args, 'machine_type', None) != new:
+        print("Finish the change and start the instance:", file=sys.stderr)
+        print(f"  $ gce-rescue repair {args.instance_name} --zone={args.zone} "
+              f"--project={project} --quiet --machine-type={new}",
+              file=sys.stderr)
+        print("Or start it as it is:", file=sys.stderr)
+        print(f"  $ gcloud compute instances start {args.instance_name} "
+              f"--zone={args.zone} --project={project}", file=sys.stderr)
+        return 1
+    if not args.quiet:
+        try:
+            response = input("Finish the change and start the instance? "
+                             "[y/N]: ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print("\nAborted.")
+            return 1
+        if response not in ('y', 'yes'):
+            print("Nothing was changed. Start the instance as it is:")
+            print(f"  $ gcloud compute instances start {args.instance_name} "
+                  f"--zone={args.zone} --project={project}")
+            return 1
+        print("")
+    result = orchestrator.execute_machine_type_change(
+        new, previous_type=previous)
+    return _show_machine_type_results(result, args.instance_name,
+                                      zone=args.zone, project=project)
+
+
 def _run_oom_after_repair(result: Dict[str, Any], args: argparse.Namespace,
                           orchestrator, oom: Dict[str, Any],
                           project: str) -> int:
@@ -858,7 +907,9 @@ def handle_repair(args: argparse.Namespace) -> int:
 
     # Create repair orchestrator. Custom-image resolved size (if any) is
     # mutated onto orchestrator.config after the pre-flight check below.
-    from ..orchestration.repair import RepairOrchestrator
+    from ..orchestration.repair import (
+        RepairOrchestrator, interrupted_machine_type_change,
+    )
     from . import args_to_rescue_config
     config = args_to_rescue_config(args)
 
@@ -1003,6 +1054,19 @@ def handle_repair(args: argparse.Namespace) -> int:
                     except (KeyboardInterrupt, EOFError):
                         print("\nAborted.")
                         return 1
+
+        change = interrupted_machine_type_change(vm)
+        if change and not in_rescue:
+            # The interrupted run can have left it stopping or starting.
+            vm = _read_vm(compute, project, args.zone, args.instance_name,
+                          build_user_agent(session_id=session_id,
+                                           command='repair', mode=mode,
+                                           step='vm-state'))
+            vm_status = vm.get('status', 'UNKNOWN')
+            exit_code = _finish_machine_type_change(
+                args, vm_status, orchestrator, change, project)
+            if exit_code is not None:
+                return exit_code
 
         # If not in rescue mode, must be RUNNING
         if not in_rescue and vm_status != 'RUNNING':
