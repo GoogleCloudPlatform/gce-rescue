@@ -90,7 +90,8 @@ patterns:
       # must start with an optional kernel timestamp then 'Oops: ' and a
       # 4-digit error code, because bare 'Oops' appears in ordinary log
       # prose and application output.
-      - '^(?:\[[\d\. ]+\] ?)?Oops: \d{4}'
+      - '^(?:\[[\d\. ]+\] ?)?Oops: (?:Oops: )?\d{4}'
+      - '^(?:\[[\d\. ]+\] ?)?general protection fault, probably for non-canonical address'
       # arm64 (T2A) Oops header: 'Internal error: Oops: 96000004 [#1]
       # PREEMPT SMP' - the arm64 fault path prefixes 'Internal error: ',
       # so the line-anchored x86 regex above never matches it.
