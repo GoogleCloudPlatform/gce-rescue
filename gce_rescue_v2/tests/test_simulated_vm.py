@@ -9,6 +9,7 @@ one pass, the suite fails until its entry is removed here.
 
 import copy
 import re
+import time
 
 import pytest
 
@@ -570,6 +571,27 @@ def test_vm_started_by_hand_after_an_interrupted_change(out_of_memory):
     gce.reboot()
     assert gce.run('repair', '--quiet') == 0
     assert gce.vm_state() == before
+
+
+def test_repair_while_the_vm_still_starts(out_of_memory, monkeypatch):
+    """The interrupted run sent the start; the next one waits for it."""
+    gce = out_of_memory
+    gce.interrupt('start')
+    gce.run(*OOM_REPAIR)
+    gce.console_fault = ''
+    gce.reboot()
+    gce.vm['status'] = 'STAGING'
+    sleep = time.sleep
+
+    def started(seconds):
+        if seconds >= 5:  # not the spinner
+            gce.vm['status'] = 'RUNNING'
+        sleep(seconds)
+
+    monkeypatch.setattr('time.sleep', started)
+    assert gce.run(*OOM_REPAIR) == 0
+    assert 'STAGING' not in gce.output
+    assert gce.vm['machineType'].endswith('e2-medium')
 
 
 def test_machine_type_change_without_saved_progress(out_of_memory):

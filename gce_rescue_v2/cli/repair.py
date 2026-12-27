@@ -778,7 +778,7 @@ def _run_oom_only_repair(args: argparse.Namespace, orchestrator,
                                       zone=args.zone, project=project)
 
 
-def _finish_machine_type_change(args: argparse.Namespace, compute,
+def _finish_machine_type_change(args: argparse.Namespace, vm_status: str,
                                 orchestrator, change: Tuple[str, str],
                                 project: str) -> Optional[int]:
     """Finish the machine type change of an interrupted run.
@@ -788,12 +788,10 @@ def _finish_machine_type_change(args: argparse.Namespace, compute,
         finish, so the repair can go on.
     """
     previous, new = change
-    vm = _read_vm(compute, project, args.zone, args.instance_name,
-                  build_user_agent(command='repair', step='vm-state'))
-    if vm.get('status') == 'RUNNING':
+    if vm_status == 'RUNNING':
         orchestrator.save_machine_type_change(None)
         return None
-    if vm.get('status') != 'TERMINATED':
+    if vm_status != 'TERMINATED':
         return None  # reported by the caller
 
     print(f"{warning_prefix()} An earlier run was interrupted while it changed "
@@ -1059,8 +1057,14 @@ def handle_repair(args: argparse.Namespace) -> int:
 
         change = interrupted_machine_type_change(vm)
         if change and not in_rescue:
+            # The interrupted run can have left it stopping or starting.
+            vm = _read_vm(compute, project, args.zone, args.instance_name,
+                          build_user_agent(session_id=session_id,
+                                           command='repair', mode=mode,
+                                           step='vm-state'))
+            vm_status = vm.get('status', 'UNKNOWN')
             exit_code = _finish_machine_type_change(
-                args, compute, orchestrator, change, project)
+                args, vm_status, orchestrator, change, project)
             if exit_code is not None:
                 return exit_code
 
