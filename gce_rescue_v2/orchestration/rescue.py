@@ -47,7 +47,7 @@ from ..operations.set_metadata import (
 )
 from .state import StateTracker
 from .rollback import RollbackHandler
-from .checkpoint import CheckpointManager, CheckpointData
+from .checkpoint import CheckpointManager, CheckpointData, boot_disk_info
 from .ownership import (
     RESCUE_DISK_NAME, OwnershipChecker, attach_disk_command,
     rescue_disk_description, snapshot_description,
@@ -200,6 +200,13 @@ class RescueOrchestrator:
         # Resume state (set when resuming from checkpoint)
         self._resume_from_step = 0  # 0 = fresh start, >0 = resume from this step
         self._resumed_context = None  # Context from checkpoint
+        # VM status before the rescue; a resumed run finds the VM stopped.
+        self.original_status = None
+        # Resumed run that finds the boot disk detached, but not saved.
+        self._boot_disk_already_detached = False
+        # A resumed run failed: undo it from the saved progress, which also
+        # has the steps of the runs before it.
+        self.rollback_from_checkpoint = False
         # Asks the operator about a disk named in the checkpoint that
         # cannot be shown to be this VM's (set by the CLI when resuming
         # interactively). None: such a resume stops instead.
@@ -405,6 +412,7 @@ class RescueOrchestrator:
             self.rescue_disk_name = self._resumed_context.get('rescue_disk_name')
             self.os_type = self._resumed_context.get('os_type')
             self.architecture = self._resumed_context.get('architecture')
+            self.original_status = self._resumed_context.get('original_status')
             self.original_disk_size_gb = self._resumed_context.get(
                 'original_disk_size_gb',
                 self._resumed_context.get('previous_size_gb')
@@ -550,6 +558,8 @@ class RescueOrchestrator:
             'os_type': self.os_type,
             'architecture': self.architecture,
         }
+        if self.original_status:
+            ctx['original_status'] = self.original_status
         if self.original_disk_size_gb is not None:
             ctx['original_disk_size_gb'] = self.original_disk_size_gb
         if self.original_boot_attachment:
@@ -697,6 +707,8 @@ class RescueOrchestrator:
                     discard_local_ssd=self.config.force,
                     tracking_label=self._ua('vm-stop')
                 )
+                if self._resumed_context and self.original_status and result.rollback_data:
+                    result.rollback_data['original_status'] = self.original_status
                 self.state_tracker.add_operation("Stop VM", result.success, result.message, result.rollback_data, step_number=1)
                 if not result.success:
                     self._finish_progress(False, error=result.error)
@@ -712,7 +724,18 @@ class RescueOrchestrator:
                 self._log_debug("Skipping Step 1 (Stop VM) - already completed")
 
             # Step 2: Detach boot disk
-            if not self._should_skip_step(2):
+            if self._boot_disk_already_detached:
+                self._log_debug("Skipping Step 2 (Detach Boot Disk) - disk already detached")
+                self.checkpoint_manager.update_checkpoint(
+                    step=2, operation_name="Detach Boot Disk",
+                    rollback_data={
+                        'vm_name': self.vm_name,
+                        'disk_info': boot_disk_info(
+                            self._get_checkpoint_context(), self.project,
+                            self.zone)
+                    }
+                )
+            elif not self._should_skip_step(2):
                 self._log_debug("Detaching boot disk...")
                 result = detach_boot.execute(
                     vm_name=self.vm_name,
@@ -934,9 +957,18 @@ class RescueOrchestrator:
                         'key': RESCUE_BOOT_ATTACHMENT_KEY,
                         'value': encode_boot_attachment(self.original_boot_attachment),
                     })
+                saved_items = []
+
+                def save_step(rollback_data):
+                    saved_items.extend(self.checkpoint_manager.completed_step_item(
+                        6, "Set Metadata", rollback_data,
+                        rollback_data['original_metadata']))
+                    return saved_items
+
                 result = set_metadata.execute(
                     vm_name=self.vm_name,
                     metadata_items=metadata_items,
+                    saved_with=save_step,
                     tracking_label=self._ua('meta-set-rescue-keys'),
                     # RDP access adds a rescue_admin key; restore must
                     # put windows-keys back as it was before rescue.
@@ -948,10 +980,11 @@ class RescueOrchestrator:
                     self._finish_progress(False, error=result.error)
                     self._rollback()
                     return False
-                self.checkpoint_manager.update_checkpoint(
-                    step=6, operation_name="Set Metadata",
-                    rollback_data=result.rollback_data
-                )
+                if not saved_items:
+                    self.checkpoint_manager.update_checkpoint(
+                        step=6, operation_name="Set Metadata",
+                        rollback_data=result.rollback_data
+                    )
             else:
                 self._log_debug("Skipping Step 6 (Set Metadata) - already completed")
 
@@ -1162,7 +1195,9 @@ class RescueOrchestrator:
                          and not checker.is_rescue_disk(name))):
             problems.append(f"rescue disk [{name}]")
 
-        if self._should_skip_step(2) and not checker.is_original_disk(
+        # The boot disk is detached, so only the checkpoint names it.
+        detached = self._should_skip_step(2) or self._boot_disk_already_detached
+        if detached and not checker.is_original_disk(
                 self.original_disk_name, rescue_disk=self.rescue_disk_name):
             if checker.confirm_original_disk(
                     self.original_disk_name, self.confirm_disk,
@@ -1200,7 +1235,8 @@ class RescueOrchestrator:
         it from metadata. Unknown (None) when the boot disk was already
         detached before this run, since the checkpoint copy is metadata.
         """
-        if self._resume_from_step and self._should_skip_step(2):
+        if self._resume_from_step and (self._should_skip_step(2)
+                                       or self._boot_disk_already_detached):
             return None
         value = (self.original_boot_attachment or {}).get('autoDelete')
         return value if isinstance(value, bool) else None
@@ -1233,6 +1269,12 @@ class RescueOrchestrator:
         self.os_flavor = detect_os_flavor(self.vm_info)
         self.boot_mode = detect_boot_mode(self.vm_info)
         self._log_debug(f"Detected OS: {get_os_display_name(self.os_type)}, Architecture: {self.architecture}")
+
+        if not self.original_status:
+            self.original_status = self.vm_info.get('status')
+        self._boot_disk_already_detached = bool(
+            self._resume_from_step and self.original_disk_name
+            and not any(d.get('boot') for d in self.vm_info.get('disks', [])))
 
         # Auto-detect rescue disk type based on machine family
         detected_disk_type = get_rescue_disk_type(self.vm_info, self.config.rescue_disk_type)
@@ -1489,6 +1531,11 @@ fi
 
     def _rollback(self):
         """Rollback all operations."""
+        if self._resume_from_step:
+            self.rollback_from_checkpoint = True
+            self._log_error("")
+            self._log_error("Operation failed. The progress is still saved.")
+            return
         self._log_error("")
         self._log_error("Operation failed, rolling back...")
         rollback_success = self.rollback_handler.rollback(
@@ -1496,12 +1543,11 @@ fi
             label_for=self._rollback_label
         )
 
-        # Clear checkpoint after rollback regardless of success/failure.
-        # Success: VM is back to original state, no checkpoint needed.
-        # Failure: state is inconsistent, stale checkpoint won't help recovery.
-        self.checkpoint_manager.clear_checkpoint()
-
-        if not rollback_success:
+        # After a failed rollback the saved progress is what the next run
+        # needs to finish it.
+        if rollback_success:
+            self.checkpoint_manager.clear_checkpoint()
+        else:
             self._log_error("")
             self._log_error("=" * 60)
             self._log_error("CRITICAL: ROLLBACK FAILED!")
@@ -1518,6 +1564,8 @@ fi
             self._log_error("  - Detach/attach disks")
             self._log_error("  - Delete rescue disk")
             self._log_error("  - Start/stop VM")
+            self._log_error("")
+            self._log_error("Or run the same command again and choose Rollback.")
             self._log_error("=" * 60)
 
     def rollback(self) -> bool:
