@@ -358,6 +358,30 @@ def _fstab_subject(text: str) -> str:
     return ''
 
 
+# No path after 'Dependency failed for': that rule stores only 'for /d'.
+_FAILED_MOUNT_RE = re.compile(
+    r'Failed to mount (/\S*?)[.:]?(?:\s|$)'
+    r'|(?:Failed to mount|Dependency failed for) ([^\s/]+\.mount)\b',
+    re.IGNORECASE)
+
+
+def failed_mount_point(detected_pattern: str) -> str:
+    """Mount point that the fstab repair can look for, '' if none.
+
+    The root, kernel file systems, snaps and the initrd's /sysroot are not
+    disk entries of fstab. Other characters are refused by the repair script.
+    """
+    match = _FAILED_MOUNT_RE.search(detected_pattern)
+    if not match:
+        return ''
+    path = match.group(1) or _fstab_subject(match.group(2))
+    if (f'{path}/'.startswith(('//', '/dev/', '/proc/', '/snap/', '/sys/',
+                               '/sysroot/'))
+            or not re.fullmatch(r'/[A-Za-z0-9/_.:@+=,-]+', path)):
+        return ''
+    return path
+
+
 def _select_matches(pattern_def, text: str, boot_start: int):
     """Pick the match(es) that represent a pattern definition.
 
@@ -770,7 +794,7 @@ def _extract_context_lines(
 
 def analyze_serial_output(
     serial_output: str, vm_name: str, zone: str, vm_status: str,
-    os_type: str = 'unknown'
+    os_type: str = 'unknown', project: str = ''
 ) -> DiagnosisResult:
     """Analyze serial console output for boot errors.
 
@@ -783,6 +807,7 @@ def analyze_serial_output(
             Patterns scoped to a specific OS only run when it matches;
             'unknown' (detection failed or unavailable) runs every
             pattern, matching pre-OS-scoping behavior.
+        project: Project of the VM, for the commands in the recommendations
 
     Returns:
         DiagnosisResult with detected errors and recommendations
@@ -1059,7 +1084,9 @@ def analyze_serial_output(
         diagnosis_status = "boot_errors_detected"
         recommendations = [
             f"Found {len(detected_errors)} boot error(s) in serial console output",
-            f"Use 'gce-rescue rescue {vm_name} --zone={zone}' to enter rescue mode",
+            f"Use 'gce-rescue rescue {vm_name} --zone={zone}"
+            + (f" --project={project}" if project else "")
+            + "' to enter rescue mode",
             "Review the suggested fixes above for each detected error"
         ]
     else:

@@ -9,11 +9,13 @@ one pass, the suite fails until its entry is removed here.
 
 import copy
 import re
+import threading
 import time
+from unittest import mock
 
 import pytest
 
-from .simulated_gce import BOOT_DISK, PROJECT, ZONE, SimulatedGCE
+from .simulated_gce import BOOT_DISK, PROJECT, ZONE, ApiError, SimulatedGCE
 
 METADATA = {'startup-script': 'echo mine', 'owner': 'me'}
 
@@ -161,6 +163,15 @@ def test_repair_fstab(gce):
     assert gce.vm_state() == before
 
 
+def test_repair_fstab_without_target_does_not_stop_the_vm(gce):
+    gce.console_fault = 'systemd[1]: Failed to mount Data Disk.\n'
+    gce.reboot()
+
+    assert gce.run('repair', '--quiet') == 1
+    assert gce.calls == []
+    assert 'could not identify specific fstab entries' in gce.output
+
+
 def test_repair_out_of_memory(gce):
     expected = dict(gce.vm_state(), machineType='e2-medium')
     gce.console_fault = OUT_OF_MEMORY
@@ -177,6 +188,72 @@ def test_quiet_repair_in_rescue_mode(rescued):
     assert rescued.calls == []
     assert 'gce-rescue repair vm-1 --zone=us-central1-a --project=test-project' in rescued.output
     assert 'gce-rescue restore vm-1 --zone=us-central1-a --project=test-project' in rescued.output
+
+
+# --- metadata of the user (#324) ---------------------------------------------
+
+def add_ssh_key(gce):
+    """The user adds an SSH key to the VM's metadata."""
+    gce.vm['metadata']['items'].append(
+        {'key': 'ssh-keys', 'value': 'me:ssh-ed25519 AAAA'})
+    gce.vm['metadata']['fingerprint'] += '-ssh'
+
+
+def with_ssh_key(before):
+    return dict(before, metadata=dict(
+        before['metadata'], **{'ssh-keys': 'me:ssh-ed25519 AAAA'}))
+
+
+def test_restore_keeps_the_script_of_the_other_os():
+    gce = SimulatedGCE(metadata=dict(
+        METADATA, **{'windows-startup-script-ps1': 'Write-Host mine'}))
+    with gce.active():
+        before = gce.vm_state()
+        assert gce.run('rescue', '--quiet') == 0
+        assert gce.run('restore', '--quiet') == 0
+        assert gce.vm_state() == before
+
+
+# From the request that sets the rescue metadata on.
+@pytest.mark.parametrize('position', cases(
+    RESCUE_CALLS, only=range(12, 17)))
+def test_rescue_roll_back_keeps_a_key_added_since(gce, position):
+    before = gce.vm_state()
+    gce.interrupt(position)
+    gce.run('rescue', '--quiet')
+    add_ssh_key(gce)
+
+    assert gce.run('rescue', choice='2') == 0
+    assert_restored(gce, with_ssh_key(before))
+
+
+def test_failed_rescue_rolls_back_the_metadata_of_an_earlier_attempt():
+    """Too much metadata to save the progress in the same request."""
+    gce = SimulatedGCE(metadata=dict(METADATA, large='x' * 200_000,
+                                     larger='y' * 200_000))
+    with gce.active():
+        before = gce.vm_state()
+        gce.interrupt(12)  # the rescue metadata is set, but not saved
+        assert gce.run('rescue', '--quiet') == 130
+        assert 'rescue-mode' in gce.metadata()
+
+        gce.fail('start')
+        assert gce.run('rescue', choice='1') == 1
+        assert_restored(gce, before)
+
+
+@pytest.mark.parametrize('position', cases(
+    RESTORE_CALLS, only=range(10, 13)))
+def test_restore_roll_back_keeps_a_key_added_since(rescued, position):
+    rescued.interrupt(position)
+    rescued.run('restore', '--quiet')
+    add_ssh_key(rescued)
+
+    rescued.run('restore', choice='2')
+    if rescued.in_rescue_mode():
+        assert 'ssh-keys' in rescued.metadata()
+        assert rescued.run('restore', '--quiet') == 0
+    assert_restored(rescued, with_ssh_key(rescued.original))
 
 
 # --- interrupted rescue -----------------------------------------------------
@@ -736,6 +813,98 @@ def test_rollback_without_a_snapshot_to_delete(gce):
     assert gce.run('rescue', '--quiet') == 1
     assert 'ROLLBACK FAILED' not in gce.output
     assert gce.vm_state() == before
+
+
+# --- messages ---------------------------------------------------------------
+
+def assert_commands_name_the_project(output):
+    commands = re.findall(
+        r'(?:gcloud compute|gce-rescue (?:rescue|restore|repair|diagnose)) .*',
+        output)
+    assert commands
+    assert [c for c in commands if f'--project={PROJECT}' not in c] == []
+
+
+@pytest.mark.parametrize(
+    'position', cases(RESCUE_CALLS + RESTORE_CALLS))
+def test_command_printed_after_interrupted_repair_works(gce, position):
+    """Whoever runs the printed command gets the VM back."""
+    before = gce.vm_state()
+    gce.console_fault = FSTAB_TIMEOUT
+    gce.reboot()
+    gce.interrupt(position)
+    threads = set(threading.enumerate())
+    assert gce.run('repair', '--quiet') == 130
+    assert set(threading.enumerate()) <= threads  # no progress display left
+    assert_commands_name_the_project(gce.output)
+    [command] = re.findall(r'\$ gce-rescue (\w+) vm-1 ', gce.output)
+    in_rescue_phase = position <= len(RESCUE_CALLS)
+    assert command == ('repair' if in_rescue_phase else 'restore')
+
+    code = gce.run(command, choice='1')
+    # The last two requests come after the VM is restored.
+    done = len(RESCUE_CALLS + RESTORE_CALLS) - 2
+    assert code == 0 or (position > done and not gce.questions)
+    assert_restored(gce, before)
+
+
+def test_repair_interrupted_in_the_boot_check(gce, monkeypatch):
+    """The VM is restored by then, so no phase is reported as failed."""
+    before = gce.vm_state()
+    gce.console_fault = FSTAB_TIMEOUT
+    gce.reboot()
+    monkeypatch.setattr(
+        'gce_rescue_v2.orchestration.repair.RepairOrchestrator'
+        '._verify_boot_after_repair', mock.Mock(side_effect=KeyboardInterrupt))
+    assert gce.run('repair', '--quiet') == 130
+    assert 'FAILED' not in gce.output
+    assert_restored(gce, before)
+
+
+@pytest.mark.parametrize('command', ['rescue', 'restore'])
+def test_interrupted_command_can_be_run_again(rescued, command):
+    if command == 'rescue':
+        assert rescued.run('restore', '--quiet') == 0
+    rescued.interrupt('stop')
+    assert rescued.run(command, '--quiet') == 130
+    assert 'Run the same command again to resume or rollback.' in rescued.output
+
+
+def test_repair_stops_when_the_vm_cannot_be_read(gce, monkeypatch):
+    """Even when the next read, by the permission check, would work."""
+    def fail(*_):
+        raise ApiError(503, 'The service is currently unavailable')
+
+    gce.console_fault = FSTAB_TIMEOUT
+    gce.reboot()
+    monkeypatch.setattr('gce_rescue_v2.cli.repair._create_tracked_client', fail)
+    assert gce.run('repair', '--quiet') == 1
+    assert 'The service is currently unavailable' in gce.output
+    assert 'Unexpected error' not in gce.output
+    assert gce.calls == []
+
+
+@pytest.mark.parametrize('encoding', ['cp1252', 'cp1254', 'ascii', 'utf-8'])
+@pytest.mark.parametrize('command', ['diagnose', 'repair'])
+def test_console_text_the_output_cannot_show(gce, command, encoding):
+    """systemd marks a failed unit with a character outside of cp1252."""
+    text = '\u25cf data.mount - /data'
+    gce.console_fault = f'{text}\n{FSTAB_TIMEOUT}'
+    gce.fix_line = f'[FIXED] fstab: {text}'
+    gce.reboot()
+    gce.encoding = encoding
+    assert gce.run(command, *(['--quiet'] if command == 'repair' else [])) == 0
+    assert 'Unexpected error' not in gce.output
+    shown = text if encoding == 'utf-8' else text.replace('\u25cf', '?')
+    assert shown in gce.output
+
+
+@pytest.mark.parametrize('fault', [FSTAB_TIMEOUT, OUT_OF_MEMORY, ''])
+def test_commands_of_diagnose_name_the_project(gce, fault):
+    gce.console_fault = fault
+    gce.reboot()
+    assert gce.run('diagnose') == 0
+    assert_commands_name_the_project(gce.output)
 
 
 # --- permissions ------------------------------------------------------------

@@ -216,7 +216,8 @@ class RollbackHandler:
             self._log_error("=" * 60)
             self._log_error("")
             self._log_error("Manual intervention required:")
-            self._log_error("  1. Check VM status: gcloud compute instances describe <vm> --zone=<zone>")
+            self._log_error("  1. Check VM status: gcloud compute instances describe <vm>"
+                            " --zone=<zone> --project=<project>")
             self._log_error("  2. Check attached disks")
             self._log_error("  3. Manually reattach boot disk if needed")
             self._log_error("  4. Start VM manually once disk is attached")

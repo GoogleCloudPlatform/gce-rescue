@@ -2,6 +2,7 @@
 
 import pytest
 from unittest.mock import patch
+from gce_rescue_v2.core.diagnosis import BOOT_ERROR_PATTERNS
 from gce_rescue_v2.core.fix_catalog import SUPPORTED_FIX_CATEGORIES
 from gce_rescue_v2.utils.report_formatter import DiagnosisReportFormatter
 
@@ -808,3 +809,21 @@ class TestWave2CategoryLabels:
         assert 'Enter rescue mode' not in report
         assert 'gce-rescue rescue' not in report
         assert 'connect-to-serial-port luks-vm --zone=us-central1-a' in report
+
+
+@pytest.mark.parametrize(
+    'pattern', BOOT_ERROR_PATTERNS, ids=lambda pattern: pattern.name)
+def test_commands_of_every_rule_are_complete(formatter, pattern):
+    report = formatter.format_report({
+        'vm_name': 'test-vm', 'zone': 'us-central1-a', 'project': 'my-proj',
+        'status': 'RUNNING', 'diagnosis_status': 'boot_errors_detected',
+        'boot_errors': [{
+            'name': pattern.name, 'category': pattern.category,
+            'severity': pattern.severity, 'description': pattern.description,
+            'suggested_fixes': pattern.fixes,
+        }],
+    })
+    assert 'VM_NAME' not in report
+    assert 'ZONE' not in report
+    assert (report.count('--zone=us-central1-a')
+            == report.count('--zone=us-central1-a --project=my-proj'))

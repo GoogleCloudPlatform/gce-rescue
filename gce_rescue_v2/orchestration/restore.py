@@ -13,7 +13,7 @@ Coordinates the restore workflow (exit rescue mode):
 """
 
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from googleapiclient.errors import HttpError
 
@@ -93,7 +93,8 @@ class RestoreOrchestrator:
                  config: RestoreConfig = None, logger=None, log_file: str = None,
                  suppress_progress: bool = False, progress_callback=None,
                  session_id: str = None, mode: str = None,
-                 fix_label: Optional[str] = None):
+                 fix_label: Optional[str] = None,
+                 interrupt_hint: Optional[List[str]] = None):
         """
         Initialize restore orchestrator.
 
@@ -109,6 +110,8 @@ class RestoreOrchestrator:
             progress_callback: Optional callback(phase_label) invoked on each step
             fix_label: Fix set of the repair run this restore belongs to
                 (fix/ in the User-Agent); None outside repair.
+            interrupt_hint: Lines printed after Ctrl+C, saying how to go on.
+                Set by repair, whose own run cannot resume this one.
         """
         self.compute = compute
         self.project = project
@@ -122,6 +125,9 @@ class RestoreOrchestrator:
         self.session_id = session_id
         self.mode = mode
         self.fix_label = fix_label
+        self.interrupt_hint = interrupt_hint or [
+            "Run the same command again to resume or rollback."
+        ]
 
         # OS info (detected during disk info retrieval)
         self.os_type = None
@@ -763,9 +769,8 @@ class RestoreOrchestrator:
             self._log_error(
                 "\nOperation interrupted. Progress has been saved."
             )
-            self._log_error(
-                "Run the same command again to resume or rollback."
-            )
+            for line in self.interrupt_hint:
+                self._log_error(line)
             raise
         except Exception as e:
             if self._vm_restored:
@@ -819,7 +824,9 @@ class RestoreOrchestrator:
             self._log_error("The VM may not be in proper rescue mode, or metadata was corrupted.")
             self._log_error("")
             self._log_error("To identify your original boot disk manually:")
-            self._log_error(f"  gcloud compute instances describe {self.vm_name} --zone={self.zone}")
+            self._log_error(
+                f"  gcloud compute instances describe {self.vm_name} "
+                f"--zone={self.zone} --project={self.project}")
             self._log_error("")
             self._log_error("Look for a disk that is NOT the rescue disk (doesn't contain 'rescue-disk' in name)")
             raise ValueError("Missing 'rescue-original-disk' metadata - cannot identify original boot disk")
@@ -875,7 +882,9 @@ class RestoreOrchestrator:
             self._log_error("The original boot disk may have been detached or deleted")
             self._log_error("")
             self._log_error("Check attached disks:")
-            self._log_error(f"  gcloud compute instances describe {self.vm_name} --zone={self.zone} --format='value(disks)'")
+            self._log_error(
+                f"  gcloud compute instances describe {self.vm_name} "
+                f"--zone={self.zone} --project={self.project} --format='value(disks)'")
             raise ValueError(f"Original disk '{self.original_disk_name}' not found on VM")
 
     def _verify_resumed_disks(self) -> bool:
@@ -1031,7 +1040,8 @@ class RestoreOrchestrator:
         """Get metadata with rescue items removed and backed up items restored.
 
         This method:
-        1. Removes all rescue-related keys (rescue-mode, rescue-*, startup-script)
+        1. Removes all rescue-related keys (rescue-mode, rescue-*, and the
+           startup script key this rescue set)
         2. Restores backed up keys (rescue-backup-* -> original key name)
         3. Removes keys rescue added that did not exist before (e.g.
            enable-guest-attributes, #146), as recorded at rescue time
@@ -1141,8 +1151,12 @@ class RestoreOrchestrator:
             self._log_error("Manual intervention is required!")
             self._log_error("")
             self._log_error("Check the following:")
-            self._log_error(f"  1. VM state: gcloud compute instances describe {self.vm_name} --zone={self.zone}")
-            self._log_error(f"  2. Attached disks: gcloud compute disks list --filter='users:{self.vm_name}'")
+            self._log_error(
+                f"  1. VM state: gcloud compute instances describe {self.vm_name} "
+                f"--zone={self.zone} --project={self.project}")
+            self._log_error(
+                f"  2. Attached disks: gcloud compute disks list --project={self.project}"
+                f" --filter='users:{self.vm_name}'")
             self._log_error("")
             self._log_error("You may need to manually:")
             self._log_error("  - Reattach disks in correct order")

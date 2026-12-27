@@ -13,6 +13,7 @@ import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 
 from .base import BaseOperation, OperationResult, extract_error_message
+from ..core.config import OS_TYPE_LINUX, OS_TYPE_WINDOWS
 from ..core.error_messages import get_error_suggestion, METADATA_SET_FAILED
 
 
@@ -94,7 +95,18 @@ _DEVICE_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z')
 # rescue mode (or a rescue of it was interrupted after the metadata step).
 RESCUE_MODE_KEY = 'rescue-mode'
 
-# Keys written for the rescue session itself; removed outright on restore.
+# OS type of the original disk; tells which script key rescue replaced.
+RESCUE_OS_TYPE_KEY = 'rescue-os-type'
+
+# The script key a rescue of the other OS sets. Rescue leaves this one alone,
+# without a backup, so it is the user's own.
+_UNTOUCHED_SCRIPT_KEYS = {
+    OS_TYPE_LINUX: 'windows-startup-script-ps1',
+    OS_TYPE_WINDOWS: 'startup-script',
+}
+
+# Keys written for the rescue session itself; removed outright on restore,
+# except the script key that this rescue did not set.
 RESCUE_SESSION_KEYS = [
     RESCUE_MODE_KEY,
     'startup-script',
@@ -193,7 +205,11 @@ def restore_pre_rescue_items(items: List[Dict[str, str]],
                              ) -> List[Dict[str, str]]:
     """Rebuild the pre-rescue metadata items from rescue-mode metadata.
 
-    - Keys in `strip_keys` (rescue session keys) are dropped.
+    - Keys in `strip_keys` (rescue session keys) are dropped, except the
+      startup script key of the other OS: a Linux rescue does not set
+      windows-startup-script-ps1, nor a Windows rescue startup-script. When
+      the metadata does not say which OS was rescued, both are dropped, so
+      that rescue's script never runs on the restored OS.
     - rescue-backup-<key> is restored as <key>, replacing rescue's value,
       for the keys rescue backs up (RESCUE_BACKED_UP_KEYS). Other
       rescue-backup-* keys are kept as they are.
@@ -213,7 +229,9 @@ def restore_pre_rescue_items(items: List[Dict[str, str]],
     Returns:
         Metadata items as they were before rescue.
     """
-    strip = set(strip_keys)
+    os_type = next((item.get('value') for item in items
+                    if item['key'] == RESCUE_OS_TYPE_KEY), None)
+    strip = set(strip_keys) - {_UNTOUCHED_SCRIPT_KEYS.get(os_type)}
     backups: Dict[str, str] = {}
     absent: Set[str] = set()
     for item in items:
@@ -245,6 +263,15 @@ def restore_pre_rescue_items(items: List[Dict[str, str]],
             result[key] = value
 
     return [{'key': k, 'value': v} for k, v in result.items()]
+
+
+def _changed_keys(before: List[Dict[str, str]],
+                  after: List[Dict[str, str]]) -> Set[str]:
+    """The keys that are added, removed or have another value in `after`."""
+    old = {item['key']: item.get('value') for item in before}
+    new = {item['key']: item.get('value') for item in after}
+    return {key for key in old.keys() | new.keys()
+            if key not in old or key not in new or old[key] != new[key]}
 
 
 class SetMetadataOperation(BaseOperation):
@@ -292,8 +319,8 @@ class SetMetadataOperation(BaseOperation):
                 in the same request.
 
         Returns:
-            OperationResult: Result including `rollback_data` with `vm_name`
-            and `original_metadata` for restoration.
+            OperationResult: Result including `rollback_data` with `vm_name`,
+            `original_metadata` and `changed_keys` for restoration.
         """
 
         self._log_debug(f"Executing {self.name} for {vm_name}")
@@ -322,9 +349,24 @@ class SetMetadataOperation(BaseOperation):
             else:
                 final_items = metadata_items
 
+            if preserve_existing and any(item['key'] == RESCUE_MODE_KEY
+                                         for item in original_items):
+                # An earlier attempt of this rescue already set its keys, so
+                # this is not the state a rollback has to go back to.
+                original_items = restore_pre_rescue_items(original_items)
+                original_metadata = {**original_metadata, 'items': original_items}
+
+            changed_keys = _changed_keys(original_items, final_items)
+            if preserve_existing:
+                # Also when the value is the same now: the rescue owns these
+                # keys until it ends (reset-windows-password changes
+                # windows-keys later on, for example).
+                changed_keys.update(item['key'] for item in metadata_items)
+                changed_keys.update(record_keys)
             rollback_data = {
                 'vm_name': vm_name,
-                'original_metadata': original_metadata
+                'original_metadata': original_metadata,
+                'changed_keys': sorted(changed_keys)
             }
             extra_items = saved_with(rollback_data) if saved_with else []
             if extra_items:
@@ -506,11 +548,17 @@ class SetMetadataOperation(BaseOperation):
     def rollback(self, rollback_data: dict,
                  tracking_label: Optional[str] = None) -> bool:
         """
-        Restore the original metadata captured during execution.
+        Undo the metadata change made by `execute()`.
+
+        Only the keys that `execute()` changed get their earlier value back
+        (or are removed again); keys that were added or edited since then,
+        such as a new SSH key, stay as they are now.
 
         Args:
-            rollback_data (dict): Data from `execute()` including `vm_name`
-                and `original_metadata`.
+            rollback_data (dict): Data from `execute()` including `vm_name`,
+                `original_metadata` and `changed_keys`. Without
+                `changed_keys` (saved by an older version) all of the
+                original metadata is written back.
             tracking_label (str, optional): User-Agent for the rollback's
                 API call (see BaseOperation.rollback).
 
@@ -528,19 +576,26 @@ class SetMetadataOperation(BaseOperation):
             self._log_debug(f"Rolling back {self.name}: restoring metadata")
             self._log_info(f"  Restoring original metadata...")
 
-            # Get current fingerprint (needed for setMetadata)
+            # Get current metadata and fingerprint (needed for setMetadata)
             vm = self.compute.instances().get(
                 project=self.project,
                 zone=self.zone,
                 instance=vm_name
             ).execute()
 
-            current_fingerprint = vm.get('metadata', {}).get('fingerprint')
+            current_metadata = vm.get('metadata', {})
+            items = original_metadata.get('items', [])
+            if 'changed_keys' in rollback_data:
+                # The saved progress changes along with the metadata.
+                undo = {*rollback_data['changed_keys'], CHECKPOINT_KEY}
+                items = (
+                    [item for item in current_metadata.get('items', [])
+                     if item['key'] not in undo]
+                    + [item for item in items if item['key'] in undo])
 
-            # Restore original metadata with current fingerprint
             restore_metadata = {
-                'fingerprint': current_fingerprint,
-                'items': original_metadata.get('items', [])
+                'fingerprint': current_metadata.get('fingerprint'),
+                'items': items
             }
 
             compute = self._rollback_client(tracking_label)

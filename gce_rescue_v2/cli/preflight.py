@@ -175,7 +175,8 @@ def _fetch_trusted_image_policy(compute, project) -> Optional[dict]:
 
 
 def check_image_org_policy(compute, project, image_project, command='rescue',
-                           instance_name='INSTANCE') -> Optional[str]:
+                           instance_name='INSTANCE',
+                           zone='ZONE') -> Optional[str]:
     """Pre-flight: is `image_project` allowed by compute.trustedImageProjects?
 
     Reads the effective org policy (works for users AND service accounts - reading
@@ -183,9 +184,13 @@ def check_image_org_policy(compute, project, image_project, command='rescue',
     the image project is blocked, else None (allowed, OR policy unreadable - in
     which case we fail open and let the operation proceed).
 
+    The policy does not restrict images in the VM's own project, so an image
+    project equal to `project` is allowed without reading the policy. `zone`
+    only fills the --zone flag in the suggested command.
+
     Catches the #122 case BEFORE any destructive step, so the VM is never stopped.
     """
-    if not image_project:
+    if not image_project or image_project == project:
         return None
     resp = _fetch_trusted_image_policy(compute, project)
     if resp is None:
@@ -221,7 +226,8 @@ def check_image_org_policy(compute, project, image_project, command='rescue',
         f"  Allowed image projects:       {allowed_hint}\n"
         f"\n"
         f"To {command} with an approved image, run:\n"
-        f"  $ gce-rescue {command} {instance_name} "
+        f"  $ gce-rescue {command} {instance_name} --zone={zone} "
+        f"--project={project} "
         f"--rescue-image=projects/{example_project}/global/images/IMAGE\n"
         f"\n"
         f"  (An image family also works: .../global/images/family/FAMILY)"
@@ -285,7 +291,8 @@ def _parse_api_error(e: Exception, vm_name: str, zone: str, project: str = None)
             f"Invalid zone '{zone}'.",
             "",
             "To see available zones, run:",
-            "  $ gcloud compute zones list",
+            "  $ gcloud compute zones list"
+            + (f" --project={project}" if project else ""),
             ""
         ]
         return "\n".join(lines)
@@ -403,19 +410,19 @@ def _check_local_ssds(vm_info: dict) -> list:
 
 
 def check_local_ssd_quiet_gate(vm_info, instance_name, zone, command,
-                               quiet, force) -> tuple:
-    """Shared Local SSD safety gate for rescue/repair (quiet mode).
+                               quiet, force, project) -> tuple:
+    """Shared Local SSD safety gate for rescue/repair/restore (quiet mode).
 
     Stopping a VM with Local SSDs permanently destroys their data. In --quiet
     mode there's no prompt, so require --force to opt into the loss explicitly
     (otherwise the stop fails mid-operation with a raw discard-local-ssd API
-    error). Used by both handle_rescue and handle_repair so the gate stays
-    identical across subcommands.
+    error). Used by handle_rescue, handle_repair and handle_restore so the gate
+    stays identical across subcommands.
 
     Args:
         vm_info: VM resource dict (from _validate_vm_exists).
-        instance_name, zone: for the actionable --force command hint.
-        command: 'rescue' or 'repair' (used in the hint).
+        instance_name, zone, project: for the actionable --force command hint.
+        command: 'rescue', 'repair' or 'restore' (used in the hint).
         quiet: whether --quiet was given.
         force: whether --force was given.
 
@@ -433,7 +440,7 @@ def check_local_ssd_quiet_gate(vm_info, instance_name, zone, command,
             " Local SSDs!\n\n"
             "To proceed in quiet mode, use --force flag:\n"
             f"  $ gce-rescue {command} {instance_name} --zone={zone}"
-            f" --quiet --force"
+            f" --project={project} --quiet --force"
         )
         return local_ssds, msg
     return local_ssds, None

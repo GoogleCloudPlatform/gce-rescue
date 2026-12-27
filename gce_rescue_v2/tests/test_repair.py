@@ -2058,6 +2058,20 @@ class TestRepairResumeMethod:
                             orch.resume()
                             assert orch._total_steps == 2
 
+    def test_resume_interrupted_ends_the_progress_display(self, capsys):
+        """Ctrl+C must not leave the thread of the display running."""
+        orch = self._make_resume_orchestrator()
+        orch.logger.console_level = logging.INFO
+
+        with patch.object(orch, '_parse_repair_results', return_value={'status': 'success', 'fixed_count': 1, 'fix_lines': [], 'error': None}):
+            with patch('gce_rescue_v2.orchestration.repair.RestoreOrchestrator') as mock_restore_class:
+                mock_restore_class.return_value.execute.side_effect = KeyboardInterrupt
+                with pytest.raises(KeyboardInterrupt):
+                    orch.resume()
+
+        assert not orch._spinner_thread.is_alive()
+        assert 'FAILED' in capsys.readouterr().out
+
     def test_resume_skips_rescue_phase(self):
         """resume() should not create a RescueOrchestrator."""
         orch = self._make_resume_orchestrator()

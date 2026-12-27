@@ -3891,6 +3891,59 @@ class TestKernelEarlyFaultDetection:
         names = [e.name for e in result.boot_errors]
         assert 'kernel_bug_oops' in names
 
+    @pytest.mark.parametrize("message", [
+        "Oops: Oops: 0000 [#1]",
+        "[  184.123456] Oops: Oops: 0000 [#1]",
+        "general protection fault, probably for non-canonical address",
+        "[  184.123456] general protection fault, probably for non-canonical address",
+        (
+            "Oops: general protection fault, "
+            "probably for non-canonical address 0x1234"
+        ),
+        (
+            "[  184.123456] Oops: general protection fault, "
+            "probably for non-canonical address 0x1234"
+        ),
+        "general protection fault, maybe for address 0x1234",
+        "[  184.123456] general protection fault, maybe for address 0x1234",
+        "Oops: general protection fault, maybe for address 0x1234",
+        (
+            "[  184.123456] Oops: general protection fault, "
+            "maybe for address 0x1234"
+        ),
+        "Oops: 0002 [#1] SMP PTI",
+        "[  184.123456] Oops: 0002 [#1] SMP PTI",
+    ])
+    def test_kernel_oops_message_formats(self, message):
+        """Detect newer kernel crash formats and preserve classic Oops detection."""
+        serial = (
+            "[    0.000000] Linux version 6.10.0-cloud-amd64\n"
+            f"{message}\n"
+        )
+        result = analyze_serial_output(
+            serial, 'test-vm', 'zone-a', 'TERMINATED'
+        )
+        names = [e.name for e in result.boot_errors]
+        assert 'kernel_bug_oops' in names
+
+    @pytest.mark.parametrize("message", [
+        "myapp[123]: Oops: Oops: 0000 [#1]",
+        "myapp[123]: general protection fault, probably for non-canonical address",
+        "Oops: Oops: upload failed",
+    ])
+    def test_new_kernel_oops_prose_not_flagged(self, message):
+        """Ordinary application output must not match kernel crash patterns."""
+        serial = (
+            "[    0.000000] Linux version 6.10.0-cloud-amd64\n"
+            f"{message}\n"
+        )
+        result = analyze_serial_output(
+            serial, 'test-vm', 'zone-a', 'TERMINATED'
+        )
+        assert 'kernel_bug_oops' not in [
+            e.name for e in result.boot_errors
+        ]
+
     def test_oops_in_prose_not_flagged(self):
         """Bare 'Oops'/'oops' in ordinary log prose must never match - the
         pattern requires the Oops header with a 4-digit error code."""

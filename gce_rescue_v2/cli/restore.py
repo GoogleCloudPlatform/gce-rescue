@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from ..core.config import RestoreConfig, OS_TYPE_WINDOWS, build_user_agent
 from ..core.error_messages import get_error_suggestion
-from ..utils.colors import error_prefix, clear_lines
+from ..utils.colors import error_prefix, warning_prefix, clear_lines
 from ..utils.logger import setup_logging
 from ..utils.snapshots import find_safety_snapshots
 from ..orchestration.checkpoint import CheckpointManager
@@ -56,6 +56,7 @@ def handle_restore(args: argparse.Namespace) -> int:
     # back on their own), like repair --quiet (#212).
     checkpoint = None
     resuming = False
+    local_ssds = []
     checkpoint_mgr = CheckpointManager(compute, project, args.zone, args.instance_name)
     checkpoint = checkpoint_mgr.detect_incomplete()
     checkpoint_ui._warn_ignored_checkpoint(checkpoint_mgr, args.instance_name)
@@ -97,6 +98,17 @@ def handle_restore(args: argparse.Namespace) -> int:
             print(f"{error_prefix()} {error_msg}", file=sys.stderr)
             return 1
 
+        # Local SSD safety gate (shared with rescue and repair): stopping the
+        # VM discards Local SSD data written during the rescue. In --quiet
+        # mode require --force; the interactive plan warns below.
+        local_ssds, ssd_err = preflight.check_local_ssd_quiet_gate(
+            vm_info, args.instance_name, args.zone, 'restore',
+            args.quiet, args.force, project,
+        )
+        if ssd_err:
+            print(f"{error_prefix()} {ssd_err}", file=sys.stderr)
+            return 1
+
     # Interactive confirmation (unless --quiet or resuming)
     if not args.quiet and not resuming:
         lines_printed = 0
@@ -121,6 +133,10 @@ def handle_restore(args: argparse.Namespace) -> int:
         else:
             print(" - Delete the rescue disk.")
         lines_printed += 1
+        if local_ssds:
+            print(f" - {warning_prefix()} Data on Local SSDs"
+                  f" ({', '.join(local_ssds)}) will be permanently lost.")
+            lines_printed += 1
         print("")
         lines_printed += 1
         response = input("Do you want to continue (y/N)? ").strip().lower()
