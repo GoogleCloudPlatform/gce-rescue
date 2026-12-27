@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `repair`: packaged Windows Safe Mode & SAC/Boot-EMS fix script (`--fix-script=windows_safe_mode_fix.ps1`); backs up the BCD store to `BCD.gce-safe-mode-backup`, sets `safeboot network`, `bootems Yes`, and `ems Yes` offline, flushes the boot partition cache before releasing any temporary drive letter, refuses BitLocker-locked volumes, and prints the `bcdedit /deletevalue {default} safeboot` exit hint (#231)
 
 ### Fixed
+- `repair`: when the machine type change after an out-of-memory kill is interrupted, the next `repair` finishes it and starts the VM. Before, the VM stayed stopped (#265)
 - `rescue` / `repair`: a disk with a name of more than 41 characters now gets a safety snapshot too. When there is no usable snapshot, both say so and why; before, nothing was shown, or a failed snapshot was named as the backup. `restore` no longer takes the snapshot of a disk with a similar name, such as `web-data` for `web`, for the safety snapshot (#317)
 - `restore` / `repair`: when a `rescue` was interrupted before the original disk was attached again, nothing is changed and the saved progress is kept; the message says to run `rescue` and choose Continue or Rollback. Before, `restore` could take another data disk for the original disk and delete the progress (#297)
 - `restore` / `rescue`: an error while saving the progress no longer rolls back a step that worked. Before, it could stop a VM that was already restored and detach its boot disk. Once the VM runs from its original disk, `restore` never rolls back (#296)
@@ -47,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `repair`: a VM with Local SSD, a bare metal VM or an accelerator-optimized VM is no longer stopped for a machine type change after an out-of-memory kill, because Compute Engine does not support the change in place; such machine types are also not proposed or accepted (#291)
 - `repair`: an API error while preparing the machine type change, such as a missing `compute.machineTypes.list` permission, no longer stops the other repairs (#294)
 - `diagnose`: a console full of `A start job is running for ...` lines of a VM that waits for a LUKS passphrase is analysed in seconds instead of minutes (#330)
+- `repair`: `Failed to mount /mnt/data` now names the fstab entry to repair, and `mnt-my\x2ddata.mount` is read as `/mnt/my-data` instead of `/mnt/my/data`; before, the failed entry stayed in fstab (#311)
 
 ## [2.7.1] - 2026-11-23
 
