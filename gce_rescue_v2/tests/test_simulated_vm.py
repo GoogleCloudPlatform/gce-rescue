@@ -46,7 +46,6 @@ OUT_OF_MEMORY = (
     'oom-kill:constraint=CONSTRAINT_NONE,global_oom,task=java,pid=812\n'
     'Out of memory: Killed process 812 (java) total-vm:4096000kB\n')
 
-RESTORE_AFTER_FINISH = '#296: a finished restore is rolled back'
 RESTORE_OVER_RESCUE = '#297: restore ignores an unfinished rescue'
 MACHINE_TYPE_INTERRUPTED = '#265: the VM stays stopped'
 
@@ -414,13 +413,69 @@ def test_interrupted_restore_with_large_metadata(position, choice):
         assert_restored(gce, before, output)
 
 
-@known_failure(RESTORE_AFTER_FINISH)
-def test_finished_restore_is_not_rolled_back(rescued):
+@pytest.mark.parametrize('reads', range(4))
+def test_finished_restore_is_not_rolled_back(rescued, reads):
     """The VM cannot be read while the last step is saved."""
-    rescued.outage(after='delete rescue-disk', reads=1)
-    rescued.run('restore', '--quiet')
+    rescued.outage(after='delete rescue-disk', reads=reads)
+    assert rescued.run('restore', '--quiet') == 0
     assert rescued.vm['status'] == 'RUNNING'
     assert rescued.attached() == [(BOOT_DISK, True)]
+
+
+def saves(calls):
+    """Positions of the requests that only save progress."""
+    return [n for n, call in enumerate(calls, 1) if call == 'setMetadata'
+            and calls[n - 2:n - 1] != ['setMetadata']]
+
+
+@pytest.mark.parametrize('position', cases(
+    RESCUE_CALLS, only=saves(RESCUE_CALLS)))
+def test_rescue_goes_on_when_progress_is_not_saved(gce, position):
+    before = gce.vm_state()
+    for attempt in range(3):
+        gce.fail(position + attempt)
+    assert gce.run('rescue', '--quiet') == 0
+    assert 'Failed to save' in gce.output
+    assert gce.in_rescue_mode()
+    assert gce.run('restore', '--quiet') == 0
+    assert_restored(gce, before)
+
+
+@pytest.mark.parametrize('position', cases(
+    RESTORE_CALLS, only=saves(RESTORE_CALLS)))
+def test_restore_goes_on_when_progress_is_not_saved(rescued, position):
+    for attempt in range(3):
+        rescued.fail(position + attempt)
+    assert rescued.run('restore', '--quiet') == 0
+    assert 'Failed to save' in rescued.output
+    assert_restored(rescued, rescued.original)
+
+
+@pytest.mark.parametrize('call', [
+    'insert', 'attach rescue-disk', 'start', 'attach boot-disk'])
+def test_unsaved_step_is_saved_with_the_next_one(gce, call):
+    """Later steps fail, so the missing step is needed for the rollback."""
+    before = gce.vm_state()
+    for attempt in range(3):
+        gce.fail(5 + attempt)  # saving "Detach Boot Disk"
+    gce.interrupt(call)
+    gce.run('rescue', '--quiet')
+    assert gce.run('rescue', choice='2') == 0
+    assert_restored(gce, before)
+
+
+@pytest.mark.parametrize('reads', range(4))
+@pytest.mark.parametrize('call', [
+    'stop', 'detach rescue-disk', 'detach boot-disk', 'attach boot-disk',
+    'start'])
+def test_restore_during_an_outage_can_be_finished(rescued, call, reads):
+    rescued.outage(after=call, reads=reads)
+    code = rescued.run('restore', '--quiet')
+    output = rescued.output
+    if code != 0 or 'choose Continue to remove it' in output:
+        assert rescued.run('restore', choice='1') == 0
+        output += rescued.output
+    assert_restored(rescued, rescued.original, output)
 
 
 @pytest.mark.parametrize('call', [
