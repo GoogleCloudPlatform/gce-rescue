@@ -294,7 +294,9 @@ class CreateSnapshotOperation(BaseOperation):
                 self._log_debug("The snapshot was never created")
                 return True
             self._log_error(f"Failed to delete snapshot: {str(e)}")
-            self._log_error(f"You can delete it manually: gcloud compute snapshots delete {snapshot_name}")
+            self._log_error(
+                f"You can delete it manually: gcloud compute snapshots delete "
+                f"{snapshot_name} --project={self.project}")
             # Report failure properly - don't mask errors!
             # The RollbackHandler will continue with other operations
             # but will report that rollback had errors

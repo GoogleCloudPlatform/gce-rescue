@@ -12,7 +12,7 @@ Coordinates the rescue workflow:
 import secrets
 import time
 import uuid
-from typing import Optional
+from typing import List, Optional
 
 from ..core.config import RescueConfig, OS_TYPE_WINDOWS, OS_TYPE_LINUX, build_user_agent
 from .compose import (
@@ -107,7 +107,8 @@ class RescueOrchestrator:
                  config: RescueConfig = None, logger=None, log_file: str = None,
                  startup_script_override: str = None, suppress_progress: bool = False,
                  progress_callback=None, session_id: str = None, mode: str = None,
-                 fix_label: Optional[str] = None):
+                 fix_label: Optional[str] = None,
+                 interrupt_hint: Optional[List[str]] = None):
         """
         Initialize rescue orchestrator.
 
@@ -126,6 +127,8 @@ class RescueOrchestrator:
             mode: Execution mode ('interactive' or 'auto')
             fix_label: Fix set of the repair run this rescue belongs to
                 (fix/ in the User-Agent); None outside repair.
+            interrupt_hint: Lines printed after Ctrl+C, saying how to go on.
+                Set by repair, whose own run cannot resume this one.
         """
         self.compute = compute
         self.project = project
@@ -147,6 +150,9 @@ class RescueOrchestrator:
         self.session_id = session_id
         self.mode = mode
         self.fix_label = fix_label
+        self.interrupt_hint = interrupt_hint or [
+            "Run the same command again to resume or rollback."
+        ]
 
         # State tracking
         self.state_tracker = StateTracker()
@@ -1150,9 +1156,8 @@ class RescueOrchestrator:
             self._log_error(
                 "\nOperation interrupted. Progress has been saved."
             )
-            self._log_error(
-                "Run the same command again to resume or rollback."
-            )
+            for line in self.interrupt_hint:
+                self._log_error(line)
             raise
         except Exception as e:
             self._finish_progress(False)
@@ -1549,9 +1554,15 @@ fi
             self._log_error("Manual intervention is required!")
             self._log_error("")
             self._log_error("Check the following:")
-            self._log_error(f"  1. VM state: gcloud compute instances describe {self.vm_name} --zone={self.zone}")
-            self._log_error(f"  2. Attached disks: gcloud compute disks list --filter='users:{self.vm_name}'")
-            self._log_error(f"  3. Rescue disk: gcloud compute disks list --filter='name~rescue-disk'")
+            self._log_error(
+                f"  1. VM state: gcloud compute instances describe {self.vm_name} "
+                f"--zone={self.zone} --project={self.project}")
+            self._log_error(
+                f"  2. Attached disks: gcloud compute disks list --project={self.project}"
+                f" --filter='users:{self.vm_name}'")
+            self._log_error(
+                f"  3. Rescue disk: gcloud compute disks list --project={self.project}"
+                f" --filter='name~rescue-disk'")
             self._log_error("")
             self._log_error("You may need to manually:")
             self._log_error("  - Detach/attach disks")

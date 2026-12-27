@@ -795,7 +795,7 @@ def _extract_context_lines(
 
 def analyze_serial_output(
     serial_output: str, vm_name: str, zone: str, vm_status: str,
-    os_type: str = 'unknown'
+    os_type: str = 'unknown', project: str = ''
 ) -> DiagnosisResult:
     """Analyze serial console output for boot errors.
 
@@ -808,6 +808,7 @@ def analyze_serial_output(
             Patterns scoped to a specific OS only run when it matches;
             'unknown' (detection failed or unavailable) runs every
             pattern, matching pre-OS-scoping behavior.
+        project: Project of the VM, for the commands in the recommendations
 
     Returns:
         DiagnosisResult with detected errors and recommendations
@@ -1084,7 +1085,9 @@ def analyze_serial_output(
         diagnosis_status = "boot_errors_detected"
         recommendations = [
             f"Found {len(detected_errors)} boot error(s) in serial console output",
-            f"Use 'gce-rescue rescue {vm_name} --zone={zone}' to enter rescue mode",
+            f"Use 'gce-rescue rescue {vm_name} --zone={zone}"
+            + (f" --project={project}" if project else "")
+            + "' to enter rescue mode",
             "Review the suggested fixes above for each detected error"
         ]
     else:
