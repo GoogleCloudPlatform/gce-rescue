@@ -907,6 +907,138 @@ def test_commands_of_diagnose_name_the_project(gce, fault):
     assert_commands_name_the_project(gce.output)
 
 
+# --- failures inside the rescue VM ------------------------------------------
+
+FIX_FAILED = ('startup-script: GCE-REPAIR-RESULT:FAILED:exit code 3\r\n'
+              '=== Repair fixes completed ===\r\nGCE-RESCUE-COMPLETE\r\n')
+
+
+def use_windows(gce):
+    gce.vm['disks'][0]['guestOsFeatures'] = [{'type': 'WINDOWS'}]
+    for item in gce.vm['metadata']['items']:
+        if item['key'] == 'startup-script':
+            item['key'] = 'windows-startup-script-ps1'
+
+
+@pytest.fixture
+def fix_script(tmp_path):
+    def flag(name='fix.sh'):
+        (tmp_path / name).write_text('echo fix\n')
+        return f'--fix-script={tmp_path / name}'
+    return flag
+
+
+@pytest.mark.parametrize('windows, script, reason', [
+    (False, 'fix.sh', 'All mount attempts failed'),
+    (True, 'fix.ps1', 'Affected disk not found after 60 attempts'),
+])
+def test_rescue_with_a_failed_mount_fails(gce, fix_script, windows, script,
+                                          reason):
+    if windows:
+        use_windows(gce)
+    before = gce.vm_state()
+    gce.startup_output = f'startup-script: ERROR: {reason}\r\nmore\r\n'
+    assert gce.run('rescue', '--quiet', '--format=json',
+                   fix_script(script)) == 1
+    assert 'Attaching affected disk] FAILED.' in gce.output
+    assert f'disk was not mounted: {reason}\n' in gce.output
+    assert 'mounted at' not in gce.output
+    assert 'Custom fix script did not run' in gce.output
+    assert '"success": false' in gce.output
+    assert_commands_name_the_project(gce.output)
+
+    # The disk can still be checked by hand, and the VM can be restored.
+    assert gce.in_rescue_mode()
+    assert gce.run('restore', '--quiet') == 0
+    assert_restored(gce, before)
+
+
+def test_repair_with_a_failed_mount_names_the_reason(gce, fix_script):
+    gce.startup_output = 'ERROR: All mount attempts failed\n'
+    assert gce.run('repair', '--quiet', fix_script()) == 1
+    assert 'disk was not mounted: All mount attempts failed' in gce.output
+    assert 'may still be executing' not in gce.output
+    assert gce.in_rescue_mode()
+
+
+def test_rescue_that_times_out_does_not_claim_a_mount(gce, fix_script):
+    gce.startup_output = ''
+    assert gce.run('rescue', '--quiet', '--format=json', fix_script()) == 0
+    assert ('timed out after 300s; disk mount or custom fix script may still'
+            ' be in progress' in gce.output)
+    assert 'mount not confirmed' in gce.output
+    assert 'disk mounted at' not in gce.output
+    assert 'is mounted at' not in gce.output
+    assert '"success": true' in gce.output
+    assert_commands_name_the_project(gce.output)
+
+
+@pytest.mark.parametrize('command, message', [
+    ('rescue', 'Custom fix script failed'),
+    ('repair', 'Fix script reported a problem'),
+])
+def test_failed_fix_script_fails_the_command(gce, fix_script, command,
+                                             message):
+    gce.startup_output = FIX_FAILED
+    assert gce.run(command, '--quiet', '--format=json', fix_script()) == 1
+    assert message in gce.output
+    assert 'exit code 3' in gce.output
+    assert 'fix script completed' not in gce.output
+    if command == 'rescue':
+        assert_commands_name_the_project(gce.output)
+        assert '"success": false' in gce.output
+        assert gce.in_rescue_mode()
+
+
+def test_continued_rescue_still_reports_a_failed_fix(gce, fix_script,
+                                                     monkeypatch):
+    def interrupted(self):
+        raise KeyboardInterrupt
+
+    gce.startup_output = FIX_FAILED
+    with monkeypatch.context() as patch:
+        patch.setattr('gce_rescue_v2.orchestration.rescue.RescueOrchestrator'
+                      '._read_fix_script_result', interrupted)
+        assert gce.run('rescue', '--quiet', fix_script()) == 130
+    assert gce.run('rescue', fix_script(), choice='1') == 1
+    assert 'Custom fix script failed' in gce.output
+
+
+@pytest.mark.parametrize('console, message', [
+    (None, 'Custom fix script completed'),
+    ('GCE-RESCUE-COMPLETE\n', 'Could not confirm the result'),
+])
+def test_rescue_only_claims_a_fix_it_has_seen(gce, fix_script, console,
+                                              message):
+    gce.startup_output = console
+    assert gce.run('rescue', '--quiet', fix_script()) == 0
+    assert message in gce.output
+
+
+@pytest.mark.parametrize('command', ['rescue', 'repair'])
+@pytest.mark.parametrize('windows, script', [
+    (False, 'fix.ps1'), (True, 'fix.SH')])
+def test_fix_script_for_the_other_os_is_refused(gce, fix_script, command,
+                                                windows, script):
+    if windows:
+        use_windows(gce)
+    before = gce.vm_state()
+    assert gce.run(command, fix_script(script)) == 1
+    assert '--fix-script OS mismatch' in gce.output
+    assert gce.calls == gce.questions == []
+    assert gce.vm_state() == before
+
+
+def test_fix_script_does_not_block_a_rollback(gce, fix_script):
+    """The OS of a VM without its boot disk is not known."""
+    use_windows(gce)
+    before = gce.vm_state()
+    gce.interrupt('detach boot-disk')
+    assert gce.run('rescue', '--quiet') == 130
+    assert gce.run('repair', fix_script('fix.ps1')) == 0
+    assert_restored(gce, before)
+
+
 # --- permissions ------------------------------------------------------------
 
 # The run goes on without these.

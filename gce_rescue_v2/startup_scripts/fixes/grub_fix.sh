@@ -211,5 +211,5 @@ fi
 fi # end sysroot guard
 
 # Copy full log to affected disk so it survives restore
-cp "$LOGFILE" "$SYSROOT/var/log/gce-repair.log" 2>/dev/null
+cp "$LOGFILE" "$SYSROOT/var/log/gce-repair.log" 2>/dev/null || true
 

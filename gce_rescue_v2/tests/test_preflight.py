@@ -2,6 +2,8 @@
 
 from unittest.mock import Mock
 
+import pytest
+
 from gce_rescue_v2.cli import preflight
 
 
@@ -15,6 +17,20 @@ def _vm(os_type='linux', arch='x86_64'):
     if arch == 'arm64':
         vm['disks'][0]['architecture'] = 'ARM64'
     return vm
+
+
+@pytest.mark.parametrize('script, linux, windows', [
+    ('fix.sh', True, False),
+    ('dir.ps1/FIX.SH', True, False),
+    ('fix.ps1', False, True),
+    ('fix', True, True),
+    ('fix.txt', True, True),
+    (None, True, True),
+])
+def test_fix_script_must_match_the_os(script, linux, windows):
+    assert (preflight.check_fix_script_os(_vm(), script) is None) == linux
+    assert (preflight.check_fix_script_os(_vm('windows'), script)
+            is None) == windows
 
 
 class TestResolveRescueImageProject:

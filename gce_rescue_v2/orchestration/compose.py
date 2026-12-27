@@ -10,6 +10,7 @@ orchestrator (custom fix scripts via --fix-script).
 """
 
 import re
+import shlex
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -22,6 +23,12 @@ _SAFE_SELINUX_FINDING_RE = re.compile(r'selinux_[a-z0-9_]{1,64}')
 
 # Completion marker emitted by the base mount script to the serial console
 RESCUE_COMPLETE_MARKER = 'GCE-RESCUE-COMPLETE'
+
+# Result line of a fix script: SUCCESS:<count>, NO_ISSUES:0 or FAILED:<reason>
+REPAIR_RESULT_MARKER = 'GCE-REPAIR-RESULT:'
+
+# Logged when the last fix script has ended, whatever the results were
+FIXES_ENDED_MARKER = '=== Repair fixes completed ==='
 
 # OS flavor values come from license / disk names returned by the Compute
 # API (debian-12-bookworm, rhel-9-server, ...). Anything outside this shape
@@ -141,6 +148,23 @@ def strip_shebang(script: str) -> str:
     return script
 
 
+def isolate_custom_fix(script: str) -> str:
+    """Wrap a custom bash fix script so that it cannot end the startup script.
+
+    The subshell limits `exit` to the script itself, and `eval` turns a
+    syntax error into a failure of the script. It still sees the functions
+    and variables of the startup script. An exit code other than 0 is
+    reported like the failure of a built-in fix.
+    """
+    return (
+        f'( eval {shlex.quote(script)} )\n'
+        'fix_status=$?\n'
+        'if [ $fix_status -ne 0 ]; then\n'
+        f'    log "{REPAIR_RESULT_MARKER}FAILED:exit code $fix_status"\n'
+        'fi'
+    )
+
+
 # Shared shell libraries for fix scripts (startup_scripts/fixes/lib/<name>.sh).
 # A fix script asks for one or more with a comment line
 #     # gce-rescue-requires: chroot
@@ -220,7 +244,8 @@ def compose_startup_script(base_script: str, fix_scripts: List[str],
                            root_device: Optional[str] = None,
                            os_flavor: Optional[str] = None,
                            boot_mode: Optional[str] = None,
-                           selinux_findings: Optional[List[str]] = None) -> str:
+                           selinux_findings: Optional[List[str]] = None,
+                           custom: bool = False) -> str:
     """Combine the base mount script with fix script(s) into one startup script.
 
     The base script's GCE-RESCUE-COMPLETE marker is relocated to the very end
@@ -285,6 +310,8 @@ def compose_startup_script(base_script: str, fix_scripts: List[str],
             load failure). Pass a list (possibly empty) to inject
             GCE_SELINUX_FINDINGS; names that are not plain selinux_* rule
             names are dropped. None omits the variable.
+        custom: The fix scripts are custom ones (--fix-script), which may
+            call `exit`: run each of them as isolate_custom_fix() says.
 
     Returns:
         The combined startup script.
@@ -430,9 +457,11 @@ def compose_startup_script(base_script: str, fix_scripts: List[str],
         combined += f'# === End of Fix Library: {name} ===\n\n'
 
     for fix_body in fix_bodies:
+        if custom:
+            fix_body = isolate_custom_fix(fix_body)
         combined += fix_body + '\n\n'
 
-    combined += 'log "=== Repair fixes completed ==="\n'
+    combined += f'log "{FIXES_ENDED_MARKER}"\n'
     combined += 'signal_complete\n'
     combined += 'log "=== Startup script completed successfully ==="\n'
 
@@ -467,7 +496,7 @@ def compose_startup_script_windows(base_script: str,
         ' | ForEach-Object { Write-VolumeCache -DriveLetter $_.DriveLetter'
         ' -ErrorAction SilentlyContinue }\n'
     )
-    fix_block += 'Write-Log "=== Repair fixes completed ==="\n\n'
+    fix_block += f'Write-Log "{FIXES_ENDED_MARKER}"\n\n'
 
     if marker_line in base_script:
         return base_script.replace(marker_line, fix_block + marker_line, 1)

@@ -1,7 +1,13 @@
 """Tests for the startup-script composer (orchestration/compose.py)."""
 
+import re
+import shutil
+import subprocess
+import sys
+
 import pytest
 
+from gce_rescue_v2.cli import BUNDLED_FIXES_DIR
 from gce_rescue_v2.orchestration.compose import (
     PREMOUNT_ANCHOR,
     PREMOUNT_BEGIN_MARKER,
@@ -316,6 +322,69 @@ class TestComposePremountInjection:
         )
         assert script.rindex('signal_complete') > script.index('post body')
         assert script.count('signal_complete') == 1
+
+
+class TestCustomFixScript:
+    """A custom --fix-script cannot end the startup script (#321)."""
+
+    BASE = (
+        'log() { echo "$1"; }\n'
+        'signal_complete() {\n'
+        '    echo "GCE-RESCUE-COMPLETE"\n'
+        '}\n'
+        'disk=boot-disk\n'
+        'signal_complete\n'
+    )
+
+    def _run(self, fix):
+        """Run `fix` in a startup script; return what it printed."""
+        script = compose_startup_script(self.BASE, [fix], custom=True)
+        proc = subprocess.run(['bash', '-c', script], capture_output=True,
+                              text=True, timeout=60, check=False)
+        output = proc.stdout.partition('=== Starting repair fixes ===\n')[2]
+        output, _, rest = output.partition('=== Repair fixes completed ===\n')
+        assert rest.startswith('GCE-RESCUE-COMPLETE\n'), proc.stderr
+        return output
+
+    @pytest.mark.skipif(
+        sys.platform == 'win32' or shutil.which('bash') is None,
+        reason='runs the startup script under bash',
+    )
+    @pytest.mark.parametrize('fix, printed, exit_code', [
+        ('log "fix $disk"', 'fix boot-disk\n', None),
+        ("cat <<'EOF'\nit's $5 \\ )\nEOF\n# end", "it's $5 \\ )\n", None),
+        ('echo a\nexit 0\necho b', 'a\n', None),
+        ('echo a\nexit 3\necho b', 'a\n', '3'),
+        ('set -e\necho a\nfalse\necho b', 'a\n', '1'),
+        ('trap "echo cleanup" EXIT\nexit 4', 'cleanup\n', '4'),
+        ('echo a\nif true; then', 'a\n', r'\d+'),
+    ], ids=['ok', 'quotes', 'exit-0', 'exit-3', 'set-e', 'trap', 'syntax'])
+    def test_exit_code_is_reported(self, fix, printed, exit_code):
+        expected = re.escape(printed)
+        if exit_code:
+            expected += f'GCE-REPAIR-RESULT:FAILED:exit code {exit_code}\n'
+        assert re.fullmatch(expected, self._run(fix))
+
+    def test_premount_block_and_library_are_still_found(self):
+        fix = ('# gce-rescue-requires: chroot\n'
+               f'{PREMOUNT_BEGIN_MARKER}\n'
+               "echo 'early'\n"
+               f'{PREMOUNT_END_MARKER}\n'
+               'exit 1')
+        base = f'{PREMOUNT_ANCHOR}\n{self.BASE}'
+        script = compose_startup_script(base, [fix], custom=True)
+        assert script.index("\necho 'early'\n") < script.index(PREMOUNT_ANCHOR)
+        assert '\nchroot_enter() {\n' in script
+
+    def test_built_in_fixes_are_not_wrapped(self):
+        fix = "echo 'fix'\n"
+        assert fix in compose_startup_script(self.BASE, [fix])
+
+    @pytest.mark.parametrize(
+        'path', sorted(BUNDLED_FIXES_DIR.glob('*.sh')), ids=lambda p: p.name)
+    def test_built_in_fix_ends_with_success(self, path):
+        """Its exit code counts when it is used as --fix-script."""
+        assert path.read_text(encoding='utf-8').rstrip().endswith('|| true')
 
 
 # Minimal stand-in for rescue_mount_windows.ps1: mount + marker + trailing
