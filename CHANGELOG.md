@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `diagnose`: Windows Boot Manager failures now show the `gce-rescue repair` command first, as the other repairable categories do; before, only the manual steps were listed (#282)
 - `repair`: a VM with Local SSD, a bare metal VM or an accelerator-optimized VM is no longer stopped for a machine type change after an out-of-memory kill, because Compute Engine does not support the change in place; such machine types are also not proposed or accepted (#291)
 - `repair`: an API error while preparing the machine type change, such as a missing `compute.machineTypes.list` permission, no longer stops the other repairs (#294)
+- `diagnose`: a console full of `A start job is running for ...` lines of a VM that waits for a LUKS passphrase is analysed in seconds instead of minutes (#330)
 
 ## [2.7.1] - 2026-11-23
 
