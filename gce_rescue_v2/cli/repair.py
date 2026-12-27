@@ -934,67 +934,70 @@ def handle_repair(args: argparse.Namespace) -> int:
         # Check for incomplete rescue checkpoint (from interrupted repair).
         # Detection also runs in --quiet mode: starting a fresh rescue over a
         # half-finished one would orphan its disks. Quiet runs only report it.
-        if not in_rescue:
-            checkpoint_mgr = CheckpointManager(
-                compute, project, args.zone, args.instance_name, logger
+        # 'rescue-mode' is set before the original disk is attached again, so
+        # a VM that has it can still be in the middle of a rescue.
+        checkpoint_mgr = CheckpointManager(
+            compute, project, args.zone, args.instance_name, logger
+        )
+        checkpoint = checkpoint_mgr.detect_incomplete(
+            operation_type='rescue'
+        )
+        _warn_ignored_checkpoint(checkpoint_mgr, args.instance_name)
+        if checkpoint and in_rescue and not checkpoint.is_partial_rescue():
+            checkpoint = None
+        if checkpoint and args.quiet:
+            logger.warning(
+                "Incomplete %s checkpoint found (step %s of %s, started "
+                "%s); not resuming or rolling back in --quiet mode",
+                checkpoint.operation, checkpoint.current_step,
+                checkpoint.total_steps, checkpoint.started_at,
             )
-            checkpoint = checkpoint_mgr.detect_incomplete(
-                operation_type='rescue'
+            _print_quiet_checkpoint_block(
+                checkpoint, 'repair', args.instance_name, args.zone,
+                project,
             )
-            _warn_ignored_checkpoint(checkpoint_mgr, args.instance_name)
-            if checkpoint and args.quiet:
-                logger.warning(
-                    "Incomplete %s checkpoint found (step %s of %s, started "
-                    "%s); not resuming or rolling back in --quiet mode",
-                    checkpoint.operation, checkpoint.current_step,
-                    checkpoint.total_steps, checkpoint.started_at,
-                )
-                _print_quiet_checkpoint_block(
-                    checkpoint, 'repair', args.instance_name, args.zone,
-                    project,
-                )
-                return 1
-            if checkpoint:
-                print(f"\n{warning_prefix()} An incomplete rescue operation was "
-                      f"detected for instance [{args.instance_name}].")
-                print("")
-                print(f"  Started:    {checkpoint.started_at[:19].replace('T', ' ')} "
-                      f"({checkpoint.get_age_display()})")
-                print(f"  Progress:   {checkpoint.current_step} of "
-                      f"{checkpoint.total_steps} steps completed")
-                last_step = checkpoint.get_last_completed_operation() or "None"
-                print(f"  Last step:  {last_step}")
-                print("")
-                print("This must be resolved before repair can proceed.")
-                print("")
-                print("  [1] Rollback  Undo completed steps and restore original state")
-                print("  [2] Abort     Do nothing and exit")
-                print("")
+            return 1
+        if checkpoint:
+            print(f"\n{warning_prefix()} An incomplete rescue operation was "
+                  f"detected for instance [{args.instance_name}].")
+            print("")
+            print(f"  Started:    {checkpoint.started_at[:19].replace('T', ' ')} "
+                  f"({checkpoint.get_age_display()})")
+            print(f"  Progress:   {checkpoint.current_step} of "
+                  f"{checkpoint.total_steps} steps completed")
+            last_step = checkpoint.get_last_completed_operation() or "None"
+            print(f"  Last step:  {last_step}")
+            print("")
+            print("This must be resolved before repair can proceed.")
+            print("")
+            print("  [1] Rollback  Undo completed steps and restore original state")
+            print("  [2] Abort     Do nothing and exit")
+            print("")
 
-                while True:
-                    try:
-                        response = input("Enter your choice (1/2): ").strip()
-                        if response == '1':
-                            success = _handle_checkpoint_rollback(
-                                compute, project, args.zone,
-                                args.instance_name, checkpoint, logger
+            while True:
+                try:
+                    response = input("Enter your choice (1/2): ").strip()
+                    if response == '1':
+                        success = _handle_checkpoint_rollback(
+                            compute, project, args.zone,
+                            args.instance_name, checkpoint, logger
+                        )
+                        if success:
+                            print("")
+                            print("Run repair again to fix boot issues:")
+                            print(
+                                f"  $ gce-rescue repair "
+                                f"{args.instance_name} --zone={args.zone} "
+                                f"--project={project}"
                             )
-                            if success:
-                                print("")
-                                print("Run repair again to fix boot issues:")
-                                print(
-                                    f"  $ gce-rescue repair "
-                                    f"{args.instance_name} --zone={args.zone} "
-                                    f"--project={project}"
-                                )
-                            return 0 if success else 1
-                        elif response == '2':
-                            return 0
-                        else:
-                            print("Please enter 1 or 2.")
-                    except (KeyboardInterrupt, EOFError):
-                        print("\nAborted.")
+                        return 0 if success else 1
+                    elif response == '2':
                         return 0
+                    else:
+                        print("Please enter 1 or 2.")
+                except (KeyboardInterrupt, EOFError):
+                    print("\nAborted.")
+                    return 0
 
         # If not in rescue mode, must be RUNNING
         if not in_rescue and vm_status != 'RUNNING':
