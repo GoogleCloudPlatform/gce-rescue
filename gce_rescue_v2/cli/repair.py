@@ -858,6 +858,30 @@ def _run_oom_after_repair(result: Dict[str, Any], args: argparse.Namespace,
     return code
 
 
+def _org_policy_blocks_rescue(args: argparse.Namespace, compute, vm,
+                              project: str) -> bool:
+    """Pre-flight: print the error and return True if the rescue image is blocked.
+
+    Catches constraints/compute.trustedImageProjects BEFORE stopping the VM
+    (zero downtime). Fails open if the policy can't be read. Issue #122.
+    Only called on paths that need a rescue disk; skipped without VM info.
+    """
+    if not vm:
+        return False
+    from . import preflight as _preflight
+    image_project = _preflight.resolve_rescue_image_project(
+        vm, rescue_image_url=getattr(args, 'rescue_image', None)
+    )
+    policy_err = _preflight.check_image_org_policy(
+        compute, project, image_project, command='repair',
+        instance_name=args.instance_name, zone=args.zone,
+    )
+    if policy_err:
+        print(f"{error_prefix()} {policy_err}", file=sys.stderr)
+        return True
+    return False
+
+
 def handle_repair(args: argparse.Namespace) -> int:
     """Handle repair command."""
     from ..core.auth import AuthManager
@@ -955,20 +979,6 @@ def handle_repair(args: argparse.Namespace) -> int:
                 print(f"{error_prefix()} {err}", file=sys.stderr)
                 return 1
             orchestrator.config.custom_rescue_image_size_gb = size_gb
-
-        # Pre-flight: is the rescue image's project allowed by org policy?
-        # Catches constraints/compute.trustedImageProjects BEFORE stopping the VM
-        # (zero downtime). Fails open if the policy can't be read. Issue #122.
-        image_project = _preflight.resolve_rescue_image_project(
-            vm, rescue_image_url=getattr(args, 'rescue_image', None)
-        )
-        policy_err = _preflight.check_image_org_policy(
-            compute, project, image_project, command='repair',
-            instance_name=args.instance_name,
-        )
-        if policy_err:
-            print(f"{error_prefix()} {policy_err}", file=sys.stderr)
-            return 1
 
         # Local SSD safety gate (shared with rescue). In --quiet mode require
         # --force; otherwise proceed but make the data loss explicit and ensure
@@ -1127,6 +1137,8 @@ def handle_repair(args: argparse.Namespace) -> int:
 
     # Custom fix script (--fix-script): skip diagnosis, run the supplied fix
     if config.fix_script:
+        if _org_policy_blocks_rescue(args, compute, vm, project):
+            return 1
         return _run_custom_fix_script(args, orchestrator, project,
                                       config.fix_script, local_ssds=local_ssds)
 
@@ -1156,6 +1168,8 @@ def handle_repair(args: argparse.Namespace) -> int:
         return 0
 
     if fixable and not orchestrator.validate_rescue_permissions():
+        return 1
+    if fixable and _org_policy_blocks_rescue(args, compute, vm, project):
         return 1
 
     oom, oom_exit = _prepare_oom_repair(
