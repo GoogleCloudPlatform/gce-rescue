@@ -175,6 +175,9 @@ class RestoreOrchestrator:
         # A resumed run failed: undo it from the saved progress, which also
         # has the steps of the runs before it.
         self.rollback_from_checkpoint = False
+        # The VM runs from its original disk again. From here on nothing is
+        # rolled back: only cleaning up is left.
+        self._vm_restored = False
 
     def _init_progress(self):
         """Initialize spinner with phases display."""
@@ -710,6 +713,8 @@ class RestoreOrchestrator:
             else:
                 self._log_debug("Skipping Step 6 (Start VM) - already completed")
 
+            self._vm_restored = True
+
             # Step 7: Delete rescue disk (only if config allows)
             if self.config.delete_rescue_disk and not self._should_skip_step(7):
                 # Idempotency check: skip if rescue disk doesn't exist
@@ -740,7 +745,11 @@ class RestoreOrchestrator:
                 self._log_debug("Skipping Step 7 (Delete Rescue Disk) - already completed")
 
             # Success! Clear checkpoint
-            self.checkpoint_manager.clear_checkpoint()
+            if self.checkpoint_manager.clear_checkpoint() is False:
+                self._log_error(
+                    "The instance is restored, but the saved progress is still "
+                    "in its metadata. Run the same command again and choose "
+                    "Continue to remove it.")
             self._finish_progress(True)
             return True
 
@@ -754,6 +763,12 @@ class RestoreOrchestrator:
             )
             raise
         except Exception as e:
+            if self._vm_restored:
+                self._finish_progress(True)
+                self._log_error(
+                    f"Warning: the instance is restored, but cleaning up "
+                    f"failed: {e}")
+                return True
             self._finish_progress(False)
             self._log_error(f"Unexpected error during restore: {str(e)}")
             self._rollback()
