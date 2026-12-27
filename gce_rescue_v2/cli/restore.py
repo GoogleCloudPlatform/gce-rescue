@@ -6,8 +6,9 @@ import uuid
 from datetime import datetime
 from ..core.config import RestoreConfig, OS_TYPE_WINDOWS, build_user_agent
 from ..core.error_messages import get_error_suggestion
-from ..utils.colors import error_prefix, clear_lines
+from ..utils.colors import error_prefix, warning_prefix, clear_lines
 from ..utils.logger import setup_logging
+from ..utils.snapshots import find_safety_snapshots
 from ..orchestration.checkpoint import CheckpointManager
 from ..orchestration import RestoreOrchestrator
 from .output import OutputFormatter
@@ -55,9 +56,16 @@ def handle_restore(args: argparse.Namespace) -> int:
     # back on their own), like repair --quiet (#212).
     checkpoint = None
     resuming = False
+    local_ssds = []
     checkpoint_mgr = CheckpointManager(compute, project, args.zone, args.instance_name)
-    checkpoint = checkpoint_mgr.detect_incomplete(operation_type='restore')
+    checkpoint = checkpoint_mgr.detect_incomplete()
     checkpoint_ui._warn_ignored_checkpoint(checkpoint_mgr, args.instance_name)
+    if checkpoint and checkpoint.is_partial_rescue():
+        checkpoint_ui._print_partial_rescue(
+            checkpoint, args.instance_name, args.zone, project)
+        return 1
+    if checkpoint and checkpoint.operation != 'restore':
+        checkpoint = None  # in rescue mode, only its last check is missing
     if checkpoint and args.quiet:
         checkpoint_ui._print_quiet_checkpoint_block(
             checkpoint, 'restore', args.instance_name, args.zone, project,
@@ -90,6 +98,17 @@ def handle_restore(args: argparse.Namespace) -> int:
             print(f"{error_prefix()} {error_msg}", file=sys.stderr)
             return 1
 
+        # Local SSD safety gate (shared with rescue and repair): stopping the
+        # VM discards Local SSD data written during the rescue. In --quiet
+        # mode require --force; the interactive plan warns below.
+        local_ssds, ssd_err = preflight.check_local_ssd_quiet_gate(
+            vm_info, args.instance_name, args.zone, 'restore',
+            args.quiet, args.force, project,
+        )
+        if ssd_err:
+            print(f"{error_prefix()} {ssd_err}", file=sys.stderr)
+            return 1
+
     # Interactive confirmation (unless --quiet or resuming)
     if not args.quiet and not resuming:
         lines_printed = 0
@@ -114,6 +133,10 @@ def handle_restore(args: argparse.Namespace) -> int:
         else:
             print(" - Delete the rescue disk.")
         lines_printed += 1
+        if local_ssds:
+            print(f" - {warning_prefix()} Data on Local SSDs"
+                  f" ({', '.join(local_ssds)}) will be permanently lost.")
+            lines_printed += 1
         print("")
         lines_printed += 1
         response = input("Do you want to continue (y/N)? ").strip().lower()
@@ -181,20 +204,11 @@ def handle_restore(args: argparse.Namespace) -> int:
             return 1
 
         # Look up safety snapshot from rescue phase
-        snapshot_name = None
+        snapshots = []
         if orchestrator.original_disk_name:
             try:
-                snap_resp = compute.snapshots().list(
-                    project=project,
-                    filter=f'name:pre-rescue-{orchestrator.original_disk_name}-*'
-                ).execute()
-                snap_items = snap_resp.get('items', [])
-                if snap_items:
-                    snap_items.sort(
-                        key=lambda s: s.get('creationTimestamp', ''),
-                        reverse=True
-                    )
-                    snapshot_name = snap_items[0].get('name')
+                snapshots = find_safety_snapshots(
+                    compute, project, zone, orchestrator.original_disk_name)
             except Exception:
                 pass
 
@@ -256,9 +270,14 @@ def handle_restore(args: argparse.Namespace) -> int:
                         f"/zones/{zone}/instances/{vm_name}"
                         f"?authuser=0&hl=en_US&useAdminProxy=true")
 
-        if snapshot_name:
-            logger.info(f"Safety snapshot still exists: {snapshot_name}")
-            logger.info(f"  Delete when no longer needed:")
+        if snapshots:
+            snapshot_name = snapshots[0].get('name')
+            if snapshots[0].get('status') == 'FAILED':
+                logger.info(f"Failed snapshot still exists: {snapshot_name}")
+                logger.info("  It is not a backup. Delete it:")
+            else:
+                logger.info(f"Safety snapshot still exists: {snapshot_name}")
+                logger.info("  Delete when no longer needed:")
             logger.info(f"  $ gcloud compute snapshots delete {snapshot_name}"
                         f" --project={project}")
 

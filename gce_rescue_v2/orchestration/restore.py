@@ -19,6 +19,7 @@ from googleapiclient.errors import HttpError
 
 from ..core.config import RestoreConfig, build_user_agent
 from ..utils.os_detection import detect_os_type, detect_architecture, detect_os_flavor
+from ..utils.snapshots import find_safety_snapshots
 from ..validators import (
     ValidationRunner,
     CredentialsValidator,
@@ -178,6 +179,9 @@ class RestoreOrchestrator:
         # The VM runs from its original disk again. From here on nothing is
         # rolled back: only cleaning up is left.
         self._vm_restored = False
+        # Only a checkpoint of this restore is removed, never one that an
+        # interrupted rescue left (#297).
+        self._has_checkpoint = False
 
     def _init_progress(self):
         """Initialize spinner with phases display."""
@@ -487,6 +491,7 @@ class RestoreOrchestrator:
                     total_steps=total_checkpoint_steps,
                     context=self._get_checkpoint_context()
                 )
+                self._has_checkpoint = True
 
             # Create operations
             stop_vm = StopVMOperation(self.compute, self.project, self.zone, self.logger)
@@ -1026,7 +1031,8 @@ class RestoreOrchestrator:
         """Get metadata with rescue items removed and backed up items restored.
 
         This method:
-        1. Removes all rescue-related keys (rescue-mode, rescue-*, startup-script)
+        1. Removes all rescue-related keys (rescue-mode, rescue-*, and the
+           startup script key this rescue set)
         2. Restores backed up keys (rescue-backup-* -> original key name)
         3. Removes keys rescue added that did not exist before (e.g.
            enable-guest-attributes, #146), as recorded at rescue time
@@ -1050,7 +1056,7 @@ class RestoreOrchestrator:
         """Check if safety snapshot was created successfully during rescue.
 
         Snapshots are named after the ORIGINAL DISK, not the VM
-        (`pre-rescue-{disk_name}-{timestamp}`, see CreateSnapshotOperation),
+        (`pre-rescue-{disk_name}-{timestamp}`, see utils.snapshots),
         so the lookup has to use the disk name read from rescue metadata.
         Filtering on the VM name only matched VMs whose boot disk happened to
         share their name and printed a false "No safety snapshot" warning for
@@ -1061,12 +1067,10 @@ class RestoreOrchestrator:
             return
 
         try:
-            snapshots = self.compute.snapshots().list(
-                project=self.project,
-                filter=f'name:pre-rescue-{self.original_disk_name}-*'
-            ).execute()
+            snapshots = find_safety_snapshots(
+                self.compute, self.project, self.zone, self.original_disk_name)
 
-            if not snapshots.get('items'):
+            if not snapshots:
                 self._log_info("")
                 self._log_info("  " + "=" * 56)
                 self._log_info("  WARNING: No safety snapshot found!")
@@ -1077,14 +1081,7 @@ class RestoreOrchestrator:
                 self._log_info("")
                 return
 
-            # Get the most recent snapshot (sorted by creation time)
-            snapshot_items = snapshots.get('items', [])
-            most_recent = sorted(
-                snapshot_items,
-                key=lambda x: x.get('creationTimestamp', ''),
-                reverse=True
-            )[0]
-
+            most_recent = snapshots[0]
             snapshot_name = most_recent.get('name')
             status = most_recent.get('status', 'UNKNOWN')
 
@@ -1134,7 +1131,8 @@ class RestoreOrchestrator:
         # After a failed rollback the saved progress is what the next run
         # needs to finish it.
         if rollback_success:
-            self.checkpoint_manager.clear_checkpoint()
+            if self._has_checkpoint:
+                self.checkpoint_manager.clear_checkpoint()
         else:
             self._log_error("")
             self._log_error("=" * 60)

@@ -308,6 +308,13 @@ class TestShowRepairResults:
         captured = capsys.readouterr()
         assert 'already valid' in captured.out.lower()
 
+    @pytest.mark.parametrize('status', ['success', 'no_issues'])
+    def test_boot_errors_after_repair(self, status, capsys):
+        result = {'status': status, 'boot_verified': False,
+                  'boot_errors_after': ['kernel: panic']}
+        assert cli._show_repair_results(result, 'my-vm') == 1
+        assert 'kernel: panic' in capsys.readouterr().out
+
     def test_show_repair_results_no_fix_available(self, capsys):
         """no_fix status should indicate no automated fix."""
         result = {
@@ -319,7 +326,7 @@ class TestShowRepairResults:
             'duration_seconds': 0,
         }
         exit_code = cli._show_repair_results(result, 'my-vm')
-        assert exit_code == 0
+        assert exit_code == 1
         captured = capsys.readouterr()
         assert 'No automated fix' in captured.out
 
@@ -367,6 +374,24 @@ class TestShowRepairResults:
         assert exit_code == 1
         captured = capsys.readouterr()
         assert 'restore' in captured.err.lower()
+
+    @pytest.mark.parametrize('status', [
+        'success', 'no_issues', 'failed', 'mount_failed', 'rescue_failed',
+        'restore_failed', 'unknown'])
+    def test_only_a_usable_snapshot_is_called_a_backup(self, capsys, status):
+        """Every result names the backup, or says why there is none."""
+        result = {'status': status, 'error': 'boom', 'snapshot_name': 'snap-1'}
+        cli._show_repair_results(result, 'my-vm')
+        captured = capsys.readouterr()
+        assert 'Backup snapshot: snap-1' in captured.out + captured.err
+
+        result['snapshot_warning'] = 'Could not confirm snap-1'
+        cli._show_repair_results(result, 'my-vm')
+        captured = capsys.readouterr()
+        output = captured.out + captured.err
+        assert 'WARNING: Could not confirm snap-1' in output
+        assert 'Backup snapshot' not in output
+        assert 'To revert' not in output
 
     def test_show_repair_results_includes_duration(self, capsys):
         """Results should include formatted duration."""
@@ -787,7 +812,7 @@ class TestHandleRescue:
 class TestHandleRestore:
     """Tests for handle_restore CLI handler."""
 
-    def _setup_restore(self, monkeypatch, validate=True, execute=True):
+    def _setup_restore(self, monkeypatch, validate=True, execute=True, disks=None):
         """Common setup for restore handler tests."""
         from gce_rescue_v2.cli import preflight
         monkeypatch.setattr(preflight, "get_gcloud_config", lambda key: "test-proj")
@@ -796,7 +821,9 @@ class TestHandleRestore:
 
         monkeypatch.setattr(
             preflight, "_validate_vm_for_restore",
-            lambda c, p, z, vm, user_agent=None: (True, {"disks": [], "metadata": {"items": [{"key": "rescue-mode", "value": "1"}]}}, None),
+            lambda c, p, z, vm, user_agent=None: (True, {
+                "disks": disks or [],
+                "metadata": {"items": [{"key": "rescue-mode", "value": "1"}]}}, None),
         )
 
         class FakeOrchestrator:
@@ -839,6 +866,131 @@ class TestHandleRestore:
         args = _parse_args("restore")
         exit_code = cli.handle_restore(args)
         assert exit_code == 1
+
+    # --- Local SSD pre-flight (issue #325) ---
+
+    @staticmethod
+    def _scratch_disks(*names):
+        """Boot disk plus real SCRATCH (Local SSD) disks, as the API returns."""
+        disks = [{"boot": True, "type": "PERSISTENT", "deviceName": "sda"}]
+        for name in names:
+            disk = {"boot": False, "type": "SCRATCH", "interface": "NVME"}
+            if name is not None:
+                disk["deviceName"] = name
+            disks.append(disk)
+        return disks
+
+    @staticmethod
+    def _interactive_args():
+        """restore args without --quiet (the plan and prompt are shown)."""
+        return cli.create_parser().parse_args(
+            ["restore", "vm-1", "--zone", "us-central1-a",
+             "--project", "test-proj", "--format", "disable"]
+        )
+
+    @staticmethod
+    def _track_orchestrator(monkeypatch):
+        """Replace the orchestrator class with a counting stand-in."""
+        built = []
+
+        class Counting:
+            def __init__(self, **kwargs):
+                built.append(kwargs)
+                self.original_disk_name = "orig-disk"
+
+            def validate(self):
+                return True
+
+            def execute(self):
+                return True
+
+        monkeypatch.setattr("gce_rescue_v2.cli.restore.RestoreOrchestrator", Counting)
+        return built
+
+    def test_handle_restore_local_ssd_quiet_requires_force(self, monkeypatch, capsys):
+        """restore --quiet on a Local SSD VM fails fast asking for --force."""
+        self._setup_restore(monkeypatch, disks=self._scratch_disks("local-ssd-0"))
+        built = self._track_orchestrator(monkeypatch)
+
+        args = _parse_args("restore")  # --quiet, no --force
+        exit_code = cli.handle_restore(args)
+
+        assert exit_code == 1
+        err = capsys.readouterr().err
+        assert "local-ssd-0" in err
+        assert "--force" in err
+        assert ("gce-rescue restore vm-1 --zone=us-central1-a"
+                " --project=test-proj --quiet --force") in err
+        assert built == []
+
+    def test_handle_restore_local_ssd_quiet_force_proceeds(self, monkeypatch, capsys):
+        """restore --quiet --force on a Local SSD VM runs the restore."""
+        self._setup_restore(monkeypatch, disks=self._scratch_disks("local-ssd-0"))
+        built = self._track_orchestrator(monkeypatch)
+
+        args = _parse_args("restore", extra=["--force"])
+        exit_code = cli.handle_restore(args)
+
+        assert exit_code == 0
+        assert len(built) == 1
+        assert "--force" not in capsys.readouterr().err
+
+    def test_handle_restore_local_ssd_plan_warns(self, monkeypatch, capsys):
+        """Interactive plan names every Local SSD and says its data is lost."""
+        self._setup_restore(
+            monkeypatch, disks=self._scratch_disks("local-ssd-0", "local-ssd-1")
+        )
+        built = self._track_orchestrator(monkeypatch)
+        monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+
+        exit_code = cli.handle_restore(self._interactive_args())
+
+        assert exit_code == 0
+        assert len(built) == 1
+        out = capsys.readouterr().out
+        assert "Data on Local SSDs (local-ssd-0, local-ssd-1) will be permanently lost." in out
+
+    def test_handle_restore_local_ssd_plan_declined_does_nothing(self, monkeypatch, capsys):
+        """Answering "n" after the Local SSD warning leaves the VM alone."""
+        self._setup_restore(monkeypatch, disks=self._scratch_disks("local-ssd-0"))
+        built = self._track_orchestrator(monkeypatch)
+        monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+
+        exit_code = cli.handle_restore(self._interactive_args())
+
+        assert exit_code == 0
+        assert built == []
+        out = capsys.readouterr().out
+        assert "local-ssd-0" in out
+        assert "permanently lost" in out
+        assert "Aborted by user." in out
+
+    def test_handle_restore_local_ssd_without_device_name(self, monkeypatch, capsys):
+        """A SCRATCH disk without deviceName is still reported (as "unknown")."""
+        self._setup_restore(monkeypatch, disks=self._scratch_disks(None))
+        built = self._track_orchestrator(monkeypatch)
+
+        exit_code = cli.handle_restore(_parse_args("restore"))
+
+        assert exit_code == 1
+        assert "unknown" in capsys.readouterr().err
+        assert built == []
+
+    def test_handle_restore_no_local_ssd_no_warning(self, monkeypatch, capsys):
+        """Without Local SSDs: no warning, and --quiet works without --force."""
+        self._setup_restore(monkeypatch, disks=self._scratch_disks())
+        built = self._track_orchestrator(monkeypatch)
+
+        assert cli.handle_restore(_parse_args("restore")) == 0
+        assert len(built) == 1
+        captured = capsys.readouterr()
+        assert "Local SSD" not in captured.out + captured.err
+
+        monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+        assert cli.handle_restore(self._interactive_args()) == 0
+        captured = capsys.readouterr()
+        assert "Local SSD" not in captured.out + captured.err
+        assert "Do you want to continue" not in captured.err
 
 
 class TestHandleRepair:
@@ -927,6 +1079,18 @@ class TestHandleRepair:
         exit_code = cli.handle_repair(args)
         assert exit_code == 0
 
+    def test_skipped_disk_repair_with_another_fix(self, monkeypatch):
+        self._setup_repair_base(monkeypatch)
+        fake = self._make_fake_repair_orch(
+            boot_errors=[{"category": "disk_full", "description": "Disk full"},
+                         {"category": "grub", "description": "GRUB rescue prompt"}],
+            fixable=["disk_full", "grub"],
+        )
+        monkeypatch.setattr(
+            "gce_rescue_v2.orchestration.repair.RepairOrchestrator", fake
+        )
+        assert cli.handle_repair(_parse_args("repair")) == 1
+
     def test_handle_repair_no_issues(self, monkeypatch):
         """No boot errors exits cleanly with message."""
         self._setup_repair_base(monkeypatch)
@@ -941,7 +1105,7 @@ class TestHandleRepair:
         assert exit_code == 0
 
     def test_handle_repair_no_fix_available(self, monkeypatch, capsys):
-        """Unfixable issues suggests rescue mode, returns 0."""
+        """A fault without an automatic fix needs manual repair."""
         self._setup_repair_base(monkeypatch)
 
         Fake = self._make_fake_repair_orch(
@@ -955,7 +1119,7 @@ class TestHandleRepair:
 
         args = _parse_args("repair")
         exit_code = cli.handle_repair(args)
-        assert exit_code == 0
+        assert exit_code == 1
         captured = capsys.readouterr()
         assert "rescue" in captured.out.lower()
 
@@ -996,7 +1160,7 @@ class TestHandleRepair:
             "gce_rescue_v2.orchestration.repair.RepairOrchestrator", Fake
         )
 
-        assert cli.handle_repair(_parse_args("repair")) == 0
+        assert cli.handle_repair(_parse_args("repair")) == 1
         out = capsys.readouterr().out
         assert "A relabel is in progress" in out
         assert "[KERNEL] issue but automated fix is not yet available" in out
@@ -1526,6 +1690,9 @@ class TestRepairIncompleteCheckpoint:
 class TestRescueRestoreQuietCheckpoint:
     """Interrupted-run detection in rescue and restore, including --quiet (#212)."""
 
+    # Restore looks for every operation: it must also find an unfinished rescue.
+    DETECTED = {'rescue': 'rescue', 'restore': None}
+
     @staticmethod
     def _checkpoint(operation):
         from gce_rescue_v2.orchestration.checkpoint import (
@@ -1634,7 +1801,7 @@ class TestRescueRestoreQuietCheckpoint:
         exit_code = self._handler(command)(_parse_args(command))
 
         assert exit_code == 1
-        assert calls['detect'] == [command]
+        assert calls['detect'] == [self.DETECTED[command]]
         assert calls['preflight'] == 0
         assert calls['rollback'] == 0
         assert calls['validate'] == 0
@@ -1664,7 +1831,7 @@ class TestRescueRestoreQuietCheckpoint:
         exit_code = self._handler(command)(_parse_args(command))
 
         assert exit_code == 0
-        assert calls['detect'] == [command]
+        assert calls['detect'] == [self.DETECTED[command]]
         assert calls['preflight'] == 1
         assert calls['validate'] == 1
         assert calls['execute'] == 1
@@ -1815,18 +1982,19 @@ class TestFixScriptRepairPath:
         assert Fake.call_log["execute_custom"] == 1
         assert Fake.call_log["diagnose"] == 0
 
-    def test_confirmation_abort_does_not_execute(self, monkeypatch, tmp_path):
-        """Answering 'n' at the confirmation never touches the VM."""
+    @pytest.mark.parametrize("answer,expected", [("n", 0), (EOFError, 1)])
+    def test_confirmation_abort_does_not_execute(self, monkeypatch, answer, expected):
+        """Closed stdin is not an explicit 'n'. Neither runs the script."""
         from gce_rescue_v2.cli.repair import _run_custom_fix_script
 
         orch = Mock()
         args = _parse_args("repair", extra=["--fix-script", "/tmp/fix.sh"])
         args.quiet = False
-        monkeypatch.setattr("builtins.input", lambda *a: "n")
+        monkeypatch.setattr("builtins.input", Mock(side_effect=[answer]))
 
         exit_code = _run_custom_fix_script(args, orch, "test-proj",
                                            "echo fix\n")
-        assert exit_code == 0
+        assert exit_code == expected
         orch.execute_custom.assert_not_called()
 
     def test_confirmation_yes_executes(self, monkeypatch, tmp_path):
@@ -1860,6 +2028,7 @@ class TestLocalSsdQuietGate:
         ssds, err = preflight.check_local_ssd_quiet_gate(
             self._vm(with_ssd=False), "vm-1", "us-central1-a", "rescue",
             quiet=True, force=False,
+            project="proj",
         )
         assert ssds == []
         assert err is None
@@ -1868,6 +2037,7 @@ class TestLocalSsdQuietGate:
         from gce_rescue_v2.cli import preflight
         ssds, err = preflight.check_local_ssd_quiet_gate(
             self._vm(), "vm-1", "us-central1-a", "repair", quiet=True, force=False,
+            project="proj",
         )
         assert ssds == ["local-ssd-0"]
         assert err is not None
@@ -1878,6 +2048,7 @@ class TestLocalSsdQuietGate:
         from gce_rescue_v2.cli import preflight
         ssds, err = preflight.check_local_ssd_quiet_gate(
             self._vm(), "vm-1", "us-central1-a", "rescue", quiet=True, force=True,
+            project="proj",
         )
         assert ssds == ["local-ssd-0"]
         assert err is None  # force opts in
@@ -1887,6 +2058,7 @@ class TestLocalSsdQuietGate:
         from gce_rescue_v2.cli import preflight
         ssds, err = preflight.check_local_ssd_quiet_gate(
             self._vm(), "vm-1", "us-central1-a", "rescue", quiet=False, force=False,
+            project="proj",
         )
         assert ssds == ["local-ssd-0"]
         assert err is None
@@ -1895,5 +2067,6 @@ class TestLocalSsdQuietGate:
         from gce_rescue_v2.cli import preflight
         _, err = preflight.check_local_ssd_quiet_gate(
             self._vm(), "vm-1", "us-central1-a", "rescue", quiet=True, force=False,
+            project="proj",
         )
-        assert "gce-rescue rescue vm-1" in err
+        assert "gce-rescue rescue vm-1 --zone=us-central1-a --project=proj" in err

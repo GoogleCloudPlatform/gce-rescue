@@ -257,6 +257,11 @@ def _validate_rollback_data(name: str, data: Any) -> Dict[str, Any]:
         if data.get('original_metadata') is not None:
             clean['original_metadata'] = _validate_metadata_body(
                 data['original_metadata'], f"{field}: original_metadata")
+        if data.get('changed_keys') is not None:
+            _require_type(data['changed_keys'], list, f"{field}: changed_keys")
+            for key in data['changed_keys']:
+                _check_name(key, f"{field}: changed_keys[]", _METADATA_KEY)
+            clean['changed_keys'] = list(data['changed_keys'])
     return clean
 
 

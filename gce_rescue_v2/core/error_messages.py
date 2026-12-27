@@ -321,7 +321,7 @@ SNAPSHOT_TIMEOUT = ErrorSuggestion(
         "Use --no-snapshot for faster rescue (riskier)",
     ],
     commands=[
-        "gcloud compute snapshots list --filter='name~pre-rescue-{vm_name}'",
+        "gcloud compute snapshots list --filter='sourceDisk~{disk_name}'",
         "gcloud compute operations list --filter='targetLink~{vm_name}' --limit=5",
     ]
 )

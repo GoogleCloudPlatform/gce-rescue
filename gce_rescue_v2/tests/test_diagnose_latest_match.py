@@ -7,6 +7,7 @@ import pytest
 
 from gce_rescue_v2.core.diagnosis import _fstab_subject, analyze_serial_output
 from gce_rescue_v2.orchestration.repair import RepairOrchestrator
+from gce_rescue_v2.utils.report_formatter import _extract_identifier
 
 _UUID_A = '6c78e5d3-3672-4c05-8f65-fe4b9c1233a7'
 _UUID_B = '0a1b2c3d-1111-2222-3333-444455556666'
@@ -271,3 +272,24 @@ class TestFstabDependencyAndMountFailures:
 ])
 def test_fstab_subject(line, subject):
     assert _fstab_subject(line) == subject
+
+
+@pytest.mark.parametrize('line, targets', [
+    ('[FAILED] Failed to mount /mnt/data.', ['/mnt/data']),
+    ('[FAILED] Failed to mount mnt-data.mount - /mnt/data.', ['/mnt/data']),
+    ('systemd[1]: Failed to mount mnt-my\\x2ddata.mount.', ['/mnt/my-data']),
+    ('systemd[1]: Dependency failed for mnt-my\\x2ddata.mount.',
+     ['/mnt/my-data']),
+    ('[FAILED] Failed to mount /mnt/a,b.mount.', ['/mnt/a,b.mount']),
+    ('systemd[1]: Failed to mount Data Disk.', []),
+    ('[FAILED] Failed to mount /mnt/caf\u00e9.', []),
+    ('[FAILED] Failed to mount /.', []),
+    ('[FAILED] Failed to mount -.mount - Root Mount.', []),
+    ('[FAILED] Failed to mount dev-hugepages.mount - Huge Pages.', []),
+])
+def test_failed_mount_names_the_repair_target(line, targets):
+    result = _analyze(_PAD + line + '\n')
+    assert _targets(result) == targets
+    # The repair plan shows the same path.
+    shown = _extract_identifier(result.boot_errors[0].detected_pattern)
+    assert shown == (targets[0] if targets else None)

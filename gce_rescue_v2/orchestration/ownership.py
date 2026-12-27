@@ -31,6 +31,8 @@ the command the user can run after checking the resource themselves.
 import re
 from typing import Any, Callable, Dict, List, Optional, Set
 
+from ..utils.snapshots import find_safety_snapshots
+
 # Rescue disks are named rescue-disk-<unix time> (see RescueOrchestrator).
 # \Z, not $: $ would also accept a trailing newline.
 RESCUE_DISK_NAME = re.compile(r'^rescue-disk-[0-9]+\Z')
@@ -294,9 +296,8 @@ class OwnershipChecker:
     def _snapshots_of(self, disk: str) -> List[str]:
         """Names of pre-rescue snapshots of `disk` (by gce-rescue naming)."""
         result = self._fetch(f"snapshots of {disk}",
-                             lambda: self.compute.snapshots().list(
-                                 project=self.project,
-                                 filter=f'name:pre-rescue-{disk}-*').execute())
+                             lambda: {'items': find_safety_snapshots(
+                                 self.compute, self.project, self.zone, disk)})
         items = (result or {}).get('items') or []
         return [i['name'] for i in items
                 if isinstance(i, dict) and isinstance(i.get('name'), str)]

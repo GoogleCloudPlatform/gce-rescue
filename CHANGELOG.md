@@ -14,18 +14,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `diagnose`: detect newer Linux kernel Oops and general protection fault message formats (#327)
+- `repair`: when the machine type change after an out-of-memory kill is interrupted, the next `repair` finishes it and starts the VM. Before, the VM stayed stopped (#265)
+- `rescue` / `repair`: a disk with a name of more than 41 characters now gets a safety snapshot too. When there is no usable snapshot, both say so and why; before, nothing was shown, or a failed snapshot was named as the backup. `restore` no longer takes the snapshot of a disk with a similar name, such as `web-data` for `web`, for the safety snapshot (#317)
+- `restore` / `repair`: when a `rescue` was interrupted before the original disk was attached again, nothing is changed and the saved progress is kept; the message says to run `rescue` and choose Continue or Rollback. Before, `restore` could take another data disk for the original disk and delete the progress (#297)
+- `restore`: the plan warns that data on Local SSDs will be permanently lost, and `--quiet` now requires `--force` for a VM with Local SSDs, like `rescue` and `repair`; before, the restore stopped the VM and discarded that data without a word (#325)
 - `restore` / `rescue`: an error while saving the progress no longer rolls back a step that worked. Before, it could stop a VM that was already restored and detach its boot disk. Once the VM runs from its original disk, `restore` never rolls back (#296)
 - `rescue` / `restore`: when a continued run fails, all completed steps are rolled back, not only those of the last run; before, the VM could be left without a boot disk. If a rollback fails or is interrupted, the progress is kept, so it can be repeated. A rollback no longer deletes the rescue disk when the original disk could not be detached, and reports a rescue disk it could not delete (#295)
 - `rescue` / `restore`: Rollback also undoes a step that ran but was not saved because the run was interrupted, and reports success only when the VM is back on the right boot disk (#336)
 - `restore`: continuing after an interruption no longer removes the original `startup-script`. The metadata change and the progress are now saved in one request (#337)
 - `rescue` / `repair` / `restore`: check `compute.disks.use`, and `compute.disks.resize` when a resize is planned, before the VM is stopped (#298)
+- `diagnose` / `repair`: A Windows VM that booted successfully is no longer reported as broken because of a Windows Boot Manager error from an earlier boot on serial port 2 (#316)
 - `diagnose` / `repair`: when several fstab entries fail in the same boot, every one is reported once and repaired, not only the last (entries of an earlier boot are left alone). For other findings the newest matching line wins over every expression of the rule, so an old "no space left" line no longer hides a current one (#303)
 - `diagnose`: a kernel log that rsyslog prints a second time (lines with a syslog prefix) is no longer taken for a reboot, so a disk-full or out-of-memory error before it is still reported. A boot with firmware lines starts at the firmware, not at `Linux version` (#301)
 - `repair`: the fstab repair keeps the last line of a file that has no final newline; before, that entry was removed, even when it was the root entry. If the repaired file cannot be written, the original is put back (#292)
 - `repair`: the fstab repair only comments out entries whose whole identifier matches the failed device; before, `LABEL=db` also disabled `UUID=C3DB-11F2`, and `sdb1` also disabled `sdb10` (#293)
+- `repair`: exit with code 1 for remaining boot errors, manual-only faults, skipped disk repairs and unanswered prompts. In rescue mode, `--quiet` prints the recovery commands without prompting (#319)
+- `rescue` / `restore`: metadata of the user is no longer lost. `restore` keeps the startup script key of the other OS (`windows-startup-script-ps1` on a Linux VM, `startup-script` on a Windows VM), which `rescue` never set. A rollback puts back only the keys that the run changed, so a key added since then, such as a new SSH key, stays (#324)
 - `restore`: recognize original disks with names such as `my-rescue-disk-test` instead of reporting "Original disk not found" (#299)
 - `diagnose`: label out-of-memory kills from an earlier boot and no longer suggest resizing the VM for them (#283)
 - `repair`: the larger machine type for out-of-memory kills is only proposed when the VM ran out of memory in its latest boot. Kills stay in the serial buffer across reboots, so a kill from an earlier boot used to trigger the proposal even though the check after the change only reads the latest boot; `repair` now says the kill is from an earlier boot and leaves the machine type alone. The memory cgroup check also reads only the latest boot (#266)
+- `rescue` / `repair`: the trusted image policy check no longer blocks a `--rescue-image` from the VM's own project, which the policy does not restrict; the hint it prints now includes `--zone` and `--project`; and `repair` runs the check only when a rescue disk is needed, so an out-of-memory repair, which needs no rescue image, is not stopped by it (#326)
 - Tests: construct `YAML_PATH` in `test_windows_bugcheck.py` using `Path(__file__).parent.parent` without `.resolve()`, matching all other rule and test files (#240)
 - `rescue` / `repair`: increased default `disk_create_timeout` from 300s to 600s so creating large rescue disks (such as 50 GB Windows Server images) does not time out under load (#241)
 - `rescue` / `restore` / `repair`: retry transient Compute Engine API HTTP 5xx, 429 rate-limit, socket timeout, and SSL EOF errors with exponential backoff (`RetryingHttpRequest`, default 3 retries), and catch transient exceptions during `BaseOperation._wait_for_status` polling instead of aborting immediately (#242)
@@ -42,6 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `diagnose`: Windows Boot Manager failures now show the `gce-rescue repair` command first, as the other repairable categories do; before, only the manual steps were listed (#282)
 - `repair`: a VM with Local SSD, a bare metal VM or an accelerator-optimized VM is no longer stopped for a machine type change after an out-of-memory kill, because Compute Engine does not support the change in place; such machine types are also not proposed or accepted (#291)
 - `repair`: an API error while preparing the machine type change, such as a missing `compute.machineTypes.list` permission, no longer stops the other repairs (#294)
+- `diagnose`: a console full of `A start job is running for ...` lines of a VM that waits for a LUKS passphrase is analysed in seconds instead of minutes (#330)
+- `repair`: `Failed to mount /mnt/data` now names the fstab entry to repair, and `mnt-my\x2ddata.mount` is read as `/mnt/my-data` instead of `/mnt/my/data`; before, the failed entry stayed in fstab (#311)
 
 ## [2.7.1] - 2026-11-23
 

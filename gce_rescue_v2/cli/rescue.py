@@ -2,12 +2,14 @@
 
 import argparse
 import sys
+import time
 import uuid
 from datetime import datetime
 from ..core.config import RescueConfig, OS_TYPE_WINDOWS, build_user_agent
 from ..core.error_messages import get_error_suggestion
 from ..utils.colors import error_prefix, warning_prefix, note_prefix, clear_lines
 from ..utils.logger import setup_logging
+from ..utils.snapshots import safety_snapshot_prefix
 from ..orchestration.checkpoint import CheckpointManager
 from ..orchestration import RescueOrchestrator
 from .output import OutputFormatter
@@ -97,7 +99,7 @@ def handle_rescue(args: argparse.Namespace) -> int:
         # --force; the interactive path warns + confirms below.
         local_ssds, ssd_err = preflight.check_local_ssd_quiet_gate(
             vm_info, args.instance_name, args.zone, 'rescue',
-            args.quiet, args.force,
+            args.quiet, args.force, project,
         )
         has_local_ssd = bool(local_ssds)
         if ssd_err:
@@ -126,7 +128,7 @@ def handle_rescue(args: argparse.Namespace) -> int:
         )
         policy_err = preflight.check_image_org_policy(
             compute, project, image_project, command='rescue',
-            instance_name=args.instance_name,
+            instance_name=args.instance_name, zone=args.zone,
         )
         if policy_err:
             print(f"{error_prefix()} {policy_err}", file=sys.stderr)
@@ -249,8 +251,27 @@ def handle_rescue(args: argparse.Namespace) -> int:
         logger.info(f"Affected disk mounted at: {mount_path}")
         if config.fix_script and orchestrator.verification_succeeded:
             logger.info(f"Custom fix script completed: {args.fix_script}")
-        if orchestrator.snapshot_name:
-            logger.info(f"Backup snapshot: {orchestrator.snapshot_name}")
+        snapshot_name = orchestrator.snapshot_name
+        snapshot_warning = getattr(orchestrator, 'snapshot_warning', None)
+        if snapshot_warning:
+            logger.info(f"{warning_prefix()} {snapshot_warning}")
+            if snapshot_name:
+                logger.info("         Check that it is READY before you"
+                            " change the disk:")
+                logger.info(f"         $ gcloud compute snapshots describe"
+                            f" {snapshot_name} --project={project}"
+                            f" --format='value(status)'")
+            else:
+                # Named like ours, so that `restore` finds it.
+                disk_name = orchestrator.original_disk_name
+                prefix = safety_snapshot_prefix(disk_name)
+                logger.info("         Create one before you change the disk:")
+                logger.info(f"         $ gcloud compute snapshots create"
+                            f" {prefix}{int(time.time())}"
+                            f" --source-disk={disk_name}"
+                            f" --source-disk-zone={zone} --project={project}")
+        elif snapshot_name:
+            logger.info(f"Backup snapshot: {snapshot_name}")
         logger.info("")
 
         if not orchestrator.verification_succeeded:
