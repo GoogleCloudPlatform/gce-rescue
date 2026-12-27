@@ -308,6 +308,13 @@ class TestShowRepairResults:
         captured = capsys.readouterr()
         assert 'already valid' in captured.out.lower()
 
+    @pytest.mark.parametrize('status', ['success', 'no_issues'])
+    def test_boot_errors_after_repair(self, status, capsys):
+        result = {'status': status, 'boot_verified': False,
+                  'boot_errors_after': ['kernel: panic']}
+        assert cli._show_repair_results(result, 'my-vm') == 1
+        assert 'kernel: panic' in capsys.readouterr().out
+
     def test_show_repair_results_no_fix_available(self, capsys):
         """no_fix status should indicate no automated fix."""
         result = {
@@ -319,7 +326,7 @@ class TestShowRepairResults:
             'duration_seconds': 0,
         }
         exit_code = cli._show_repair_results(result, 'my-vm')
-        assert exit_code == 0
+        assert exit_code == 1
         captured = capsys.readouterr()
         assert 'No automated fix' in captured.out
 
@@ -945,6 +952,18 @@ class TestHandleRepair:
         exit_code = cli.handle_repair(args)
         assert exit_code == 0
 
+    def test_skipped_disk_repair_with_another_fix(self, monkeypatch):
+        self._setup_repair_base(monkeypatch)
+        fake = self._make_fake_repair_orch(
+            boot_errors=[{"category": "disk_full", "description": "Disk full"},
+                         {"category": "grub", "description": "GRUB rescue prompt"}],
+            fixable=["disk_full", "grub"],
+        )
+        monkeypatch.setattr(
+            "gce_rescue_v2.orchestration.repair.RepairOrchestrator", fake
+        )
+        assert cli.handle_repair(_parse_args("repair")) == 1
+
     def test_handle_repair_no_issues(self, monkeypatch):
         """No boot errors exits cleanly with message."""
         self._setup_repair_base(monkeypatch)
@@ -959,7 +978,7 @@ class TestHandleRepair:
         assert exit_code == 0
 
     def test_handle_repair_no_fix_available(self, monkeypatch, capsys):
-        """Unfixable issues suggests rescue mode, returns 0."""
+        """A fault without an automatic fix needs manual repair."""
         self._setup_repair_base(monkeypatch)
 
         Fake = self._make_fake_repair_orch(
@@ -973,7 +992,7 @@ class TestHandleRepair:
 
         args = _parse_args("repair")
         exit_code = cli.handle_repair(args)
-        assert exit_code == 0
+        assert exit_code == 1
         captured = capsys.readouterr()
         assert "rescue" in captured.out.lower()
 
@@ -1014,7 +1033,7 @@ class TestHandleRepair:
             "gce_rescue_v2.orchestration.repair.RepairOrchestrator", Fake
         )
 
-        assert cli.handle_repair(_parse_args("repair")) == 0
+        assert cli.handle_repair(_parse_args("repair")) == 1
         out = capsys.readouterr().out
         assert "A relabel is in progress" in out
         assert "[KERNEL] issue but automated fix is not yet available" in out
@@ -1836,18 +1855,19 @@ class TestFixScriptRepairPath:
         assert Fake.call_log["execute_custom"] == 1
         assert Fake.call_log["diagnose"] == 0
 
-    def test_confirmation_abort_does_not_execute(self, monkeypatch, tmp_path):
-        """Answering 'n' at the confirmation never touches the VM."""
+    @pytest.mark.parametrize("answer,expected", [("n", 0), (EOFError, 1)])
+    def test_confirmation_abort_does_not_execute(self, monkeypatch, answer, expected):
+        """Closed stdin is not an explicit 'n'. Neither runs the script."""
         from gce_rescue_v2.cli.repair import _run_custom_fix_script
 
         orch = Mock()
         args = _parse_args("repair", extra=["--fix-script", "/tmp/fix.sh"])
         args.quiet = False
-        monkeypatch.setattr("builtins.input", lambda *a: "n")
+        monkeypatch.setattr("builtins.input", Mock(side_effect=[answer]))
 
         exit_code = _run_custom_fix_script(args, orch, "test-proj",
                                            "echo fix\n")
-        assert exit_code == 0
+        assert exit_code == expected
         orch.execute_custom.assert_not_called()
 
     def test_confirmation_yes_executes(self, monkeypatch, tmp_path):

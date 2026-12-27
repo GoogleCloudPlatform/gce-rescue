@@ -122,6 +122,17 @@ pip install .
 All operations create a snapshot before changes, roll back automatically on
 failure, and can resume if interrupted.
 
+### Repair exit codes
+
+`repair` exits with **0** if no fault needs repair or the repair completes
+without detecting further boot errors. An inconclusive boot check alone
+doesn't count as a failure. Declining the confirmation also exits with **0**.
+
+It exits with **1** if a repair fails, a fault needs manual repair, a disk
+resize is skipped, or a prompt cannot be answered. With `--quiet`, a VM
+already in rescue mode is left untouched. The command prints how to continue
+or restore the VM and exits with **1**.
+
 <details>
 <summary><b>Sample output: diagnose</b></summary>
 

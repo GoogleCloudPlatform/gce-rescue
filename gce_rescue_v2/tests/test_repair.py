@@ -3031,7 +3031,7 @@ class TestDiskFullRepair:
                    return_value=fake_orch):
             rc = handle_repair(args)
 
-        assert rc == 0
+        assert rc == 1
         fake_orch.execute.assert_not_called()
         out = capsys.readouterr().out
         assert 'requires explicit --resize-disk-gb' in out

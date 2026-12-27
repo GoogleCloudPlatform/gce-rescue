@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `diagnose`: a kernel log that rsyslog prints a second time (lines with a syslog prefix) is no longer taken for a reboot, so a disk-full or out-of-memory error before it is still reported. A boot with firmware lines starts at the firmware, not at `Linux version` (#301)
 - `repair`: the fstab repair keeps the last line of a file that has no final newline; before, that entry was removed, even when it was the root entry. If the repaired file cannot be written, the original is put back (#292)
 - `repair`: the fstab repair only comments out entries whose whole identifier matches the failed device; before, `LABEL=db` also disabled `UUID=C3DB-11F2`, and `sdb1` also disabled `sdb10` (#293)
+- `repair`: exit with code 1 for remaining boot errors, manual-only faults, skipped disk repairs and unanswered prompts. In rescue mode, `--quiet` prints the recovery commands without prompting (#319)
 - `restore`: recognize original disks with names such as `my-rescue-disk-test` instead of reporting "Original disk not found" (#299)
 - `diagnose`: label out-of-memory kills from an earlier boot and no longer suggest resizing the VM for them (#283)
 - `repair`: the larger machine type for out-of-memory kills is only proposed when the VM ran out of memory in its latest boot. Kills stay in the serial buffer across reboots, so a kill from an earlier boot used to trigger the proposal even though the check after the change only reads the latest boot; `repair` now says the kill is from an earlier boot and leaves the machine type alone. The memory cgroup check also reads only the latest boot (#266)
@@ -44,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `diagnose`: Windows Boot Manager failures now show the `gce-rescue repair` command first, as the other repairable categories do; before, only the manual steps were listed (#282)
 - `repair`: a VM with Local SSD, a bare metal VM or an accelerator-optimized VM is no longer stopped for a machine type change after an out-of-memory kill, because Compute Engine does not support the change in place; such machine types are also not proposed or accepted (#291)
 - `repair`: an API error while preparing the machine type change, such as a missing `compute.machineTypes.list` permission, no longer stops the other repairs (#294)
+- `diagnose`: a console full of `A start job is running for ...` lines of a VM that waits for a LUKS passphrase is analysed in seconds instead of minutes (#330)
 
 ## [2.7.1] - 2026-11-23
 
