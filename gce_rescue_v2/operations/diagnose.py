@@ -289,7 +289,8 @@ class DiagnoseOperation(BaseOperation):
             vm_name=vm_name,
             zone=self.zone,
             vm_status=vm_status,
-            os_type=os_type
+            os_type=os_type,
+            project=self.project
         )
 
         return {
@@ -401,9 +402,11 @@ class DiagnoseOperation(BaseOperation):
                                 "Enable on VM: gcloud compute instances "
                                 "add-metadata "
                                 f"{vm_name} --zone={self.zone} "
+                                f"--project={self.project} "
                                 "--metadata serial-port-enable=TRUE",
                                 "Enable on project: gcloud compute project-info "
-                                "add-metadata --metadata serial-port-enable=TRUE",
+                                f"add-metadata --project={self.project} "
+                                "--metadata serial-port-enable=TRUE",
                                 "Then wait a few minutes for logs to accumulate "
                                 "and try again"
                             ]

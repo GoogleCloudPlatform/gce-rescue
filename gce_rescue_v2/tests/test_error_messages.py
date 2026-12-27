@@ -1,6 +1,8 @@
 """Tests for error-message suggestion mapping (core/error_messages.py)."""
 
+from gce_rescue_v2.core import error_messages
 from gce_rescue_v2.core.error_messages import (
+    ErrorSuggestion,
     get_error_suggestion,
     TRUSTED_IMAGE_BLOCKED,
     PERMISSION_DENIED,
@@ -62,3 +64,13 @@ class TestMachineTypeChangeMapping:
     def test_other_operations_unaffected(self):
         err = "Quota 'CPUS' exceeded. Limit: 24.0 in region us-central1."
         assert get_error_suggestion(err, operation='create_disk') is DISK_CREATE_FAILED
+
+
+def test_every_command_names_the_project():
+    """Without --project, gcloud would use the project of its own config."""
+    commands = [command for value in vars(error_messages).values()
+                if isinstance(value, ErrorSuggestion)
+                for command in value.commands
+                if command.startswith(('gcloud compute', 'gce-rescue'))]
+    assert commands
+    assert [c for c in commands if '--project={project}' not in c] == []
