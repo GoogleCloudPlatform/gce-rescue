@@ -182,15 +182,18 @@ class CreateDiskOperation(BaseOperation):
             self._log_info(f"  Deleting disk {disk_name}...")
 
             compute = self._rollback_client(tracking_label)
-            compute.disks().delete(
+            operation = compute.disks().delete(
                 requestId=str(uuid4()),
                 project=self.project,
                 zone=self.zone,
                 disk=disk_name
             ).execute()
 
-            # Wait a bit for deletion to complete
-            time.sleep(3)
+            # Wait for operation to complete; a failed operation must not
+            # be reported as rolled back.
+            if not self._wait_for_operation(operation):
+                self._log_error(f"Rollback failed: disk {disk_name} was not deleted")
+                return False
 
             self._log_info(f"  [OK] Disk deleted")
             return True

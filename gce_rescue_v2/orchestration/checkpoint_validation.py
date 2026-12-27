@@ -62,7 +62,7 @@ _DISK_INTERFACES = ('SCSI', 'NVME')
 _CONTEXT_NAMES = ('vm_name', 'original_disk_name', 'rescue_disk_name',
                   'snapshot_name')
 _CONTEXT_DEVICES = ('original_device_name', 'rescue_device_name')
-_CONTEXT_WORDS = ('os_type', 'architecture')
+_CONTEXT_WORDS = ('os_type', 'architecture', 'original_status')
 _CONTEXT_SIZES = ('original_disk_size_gb', 'previous_size_gb')
 
 # Never taken from metadata: a local file path on the operator's machine,
