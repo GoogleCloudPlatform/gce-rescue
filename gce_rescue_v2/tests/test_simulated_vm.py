@@ -180,7 +180,7 @@ def test_quiet_repair_in_rescue_mode(rescued):
 # --- metadata of the user (#324) ---------------------------------------------
 
 def add_ssh_key(gce):
-    """The user adds a key to the VM's metadata, as `gcloud compute ssh` does."""
+    """The user adds an SSH key to the VM's metadata."""
     gce.vm['metadata']['items'].append(
         {'key': 'ssh-keys', 'value': 'me:ssh-ed25519 AAAA'})
     gce.vm['metadata']['fingerprint'] += '-ssh'
