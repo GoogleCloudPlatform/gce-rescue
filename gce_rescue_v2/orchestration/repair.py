@@ -1048,7 +1048,13 @@ class RepairOrchestrator:
                     "Rescue", RESCUE_SUBSTEP_LABELS
                 ),
                 session_id=self.session_id, mode=self.mode,
-                fix_label=self._fix_label
+                fix_label=self._fix_label,
+                interrupt_hint=[
+                    "To roll back, or to continue if the VM is already in "
+                    "rescue mode, run:",
+                    f"  $ gce-rescue repair {self.vm_name} "
+                    f"--zone={self.zone} --project={self.project}",
+                ]
             )
             # Skip validation (already done)
             if not rescue.execute():
@@ -1171,7 +1177,8 @@ class RepairOrchestrator:
                     "Restore", RESTORE_SUBSTEP_LABELS
                 ),
                 session_id=self.session_id, mode=self.mode,
-                fix_label=self._fix_label
+                fix_label=self._fix_label,
+                interrupt_hint=self._restore_interrupt_hint()
             )
             if not restore.execute():
                 self._finish_progress(False)
@@ -1204,6 +1211,9 @@ class RepairOrchestrator:
             repair_results['boot_errors_after'] = boot_check.get('errors', [])
             return repair_results
 
+        except KeyboardInterrupt:
+            self._stop_interrupted_progress()
+            raise
         except Exception as e:
             self._finish_progress(False)
             self._log_error(f"Unexpected error during repair: {e}")
@@ -1333,6 +1343,28 @@ class RepairOrchestrator:
 
         return False
 
+    def _stop_interrupted_progress(self):
+        """End the progress display after Ctrl+C.
+
+        Its thread would write over the messages that follow, and can crash
+        Python while it exits. In the final boot check the display has
+        already ended, with a restored VM, so nothing is reported as failed.
+        """
+        if not self._spinner_stop:
+            self._finish_progress(False)
+
+    def _restore_interrupt_hint(self) -> List[str]:
+        """What to do after Ctrl+C in the restore phase.
+
+        Only restore knows how to finish an interrupted restore; another
+        repair would start over on a VM with its disks half exchanged.
+        """
+        return [
+            "To finish restoring the VM, run:",
+            f"  $ gce-rescue restore {self.vm_name} "
+            f"--zone={self.zone} --project={self.project}",
+        ]
+
     def resume(self) -> Dict[str, Any]:
         """Resume an interrupted repair: parse results from serial console + restore.
 
@@ -1415,7 +1447,8 @@ class RepairOrchestrator:
                     "Restore", RESTORE_SUBSTEP_LABELS
                 ),
                 session_id=self.session_id, mode=self.mode,
-                fix_label=self._fix_label
+                fix_label=self._fix_label,
+                interrupt_hint=self._restore_interrupt_hint()
             )
             if not restore.execute():
                 self._finish_progress(False)
@@ -1446,6 +1479,9 @@ class RepairOrchestrator:
             repair_results['boot_errors_after'] = boot_check.get('errors', [])
             return repair_results
 
+        except KeyboardInterrupt:
+            self._stop_interrupted_progress()
+            raise
         except Exception as e:
             self._finish_progress(False)
             self._log_error(f"Unexpected error during resume: {e}")

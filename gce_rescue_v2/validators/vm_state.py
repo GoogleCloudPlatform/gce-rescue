@@ -145,7 +145,8 @@ class VMStateValidator(BaseValidator):
                         "fix": (
                             "Alternatives for Confidential VMs:\n"
                             f"  1. Use serial console: gcloud compute instances "
-                            f"get-serial-port-output {self.vm_name} --zone={self.zone}\n"
+                            f"get-serial-port-output {self.vm_name} --zone={self.zone}"
+                            f" --project={self.project}\n"
                             "  2. Create a snapshot and new VM for data recovery\n"
                             "  3. Contact Google Cloud Support for assistance"
                         )

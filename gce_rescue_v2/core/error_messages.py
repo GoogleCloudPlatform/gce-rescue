@@ -84,8 +84,8 @@ VM_NOT_FOUND = ErrorSuggestion(
         "Check if you're using the correct project",
     ],
     commands=[
-        "gcloud compute instances list --filter='name={vm_name}'",
-        "gcloud compute instances describe {vm_name} --zone={zone}",
+        "gcloud compute instances list --project={project} --filter='name={vm_name}'",
+        "gcloud compute instances describe {vm_name} --zone={zone} --project={project}",
     ]
 )
 
@@ -102,8 +102,8 @@ VM_STOP_TIMEOUT = ErrorSuggestion(
         "Check if there are long-running processes in the VM",
     ],
     commands=[
-        "gcloud compute instances describe {vm_name} --zone={zone} --format='value(status)'",
-        "gcloud compute instances stop {vm_name} --zone={zone}",
+        "gcloud compute instances describe {vm_name} --zone={zone} --project={project} --format='value(status)'",
+        "gcloud compute instances stop {vm_name} --zone={zone} --project={project}",
     ]
 )
 
@@ -121,9 +121,9 @@ VM_START_TIMEOUT = ErrorSuggestion(
         "Check project quotas",
     ],
     commands=[
-        "gcloud compute instances describe {vm_name} --zone={zone} --format='value(status)'",
-        "gcloud compute instances get-serial-port-output {vm_name} --zone={zone}",
-        "gcloud compute project-info describe --format='value(quotas)'",
+        "gcloud compute instances describe {vm_name} --zone={zone} --project={project} --format='value(status)'",
+        "gcloud compute instances get-serial-port-output {vm_name} --zone={zone} --project={project}",
+        "gcloud compute project-info describe --project={project} --format='value(quotas)'",
     ]
 )
 
@@ -153,7 +153,7 @@ VM_NOT_IN_RESCUE = ErrorSuggestion(
         "Run rescue command first if needed",
     ],
     commands=[
-        "gcloud compute instances describe {vm_name} --zone={zone} --format='value(metadata.items)'",
+        "gcloud compute instances describe {vm_name} --zone={zone} --project={project} --format='value(metadata.items)'",
     ]
 )
 
@@ -175,8 +175,8 @@ DISK_ATTACH_FAILED = ErrorSuggestion(
         "Check if VM has reached disk attachment limit (typically 128)",
     ],
     commands=[
-        "gcloud compute disks describe {disk_name} --zone={zone} --format='value(users)'",
-        "gcloud compute instances describe {vm_name} --zone={zone} --format='table(disks[].source)'",
+        "gcloud compute disks describe {disk_name} --zone={zone} --project={project} --format='value(users)'",
+        "gcloud compute instances describe {vm_name} --zone={zone} --project={project} --format='table(disks[].source)'",
     ]
 )
 
@@ -192,7 +192,7 @@ DISK_DETACH_FAILED = ErrorSuggestion(
         "Verify the disk is actually attached to this VM",
     ],
     commands=[
-        "gcloud compute instances describe {vm_name} --zone={zone} --format='table(disks[].source,disks[].boot)'",
+        "gcloud compute instances describe {vm_name} --zone={zone} --project={project} --format='table(disks[].source,disks[].boot)'",
     ]
 )
 
@@ -210,9 +210,9 @@ DISK_CREATE_FAILED = ErrorSuggestion(
         "Verify the source image exists",
     ],
     commands=[
-        "gcloud compute disks list --filter='name~rescue'",
-        "gcloud compute project-info describe --format='value(quotas)'",
-        "gcloud compute images list --filter='family=debian-12'",
+        "gcloud compute disks list --project={project} --filter='name~rescue'",
+        "gcloud compute project-info describe --project={project} --format='value(quotas)'",
+        "gcloud compute images list --project={project} --filter='family=debian-12'",
     ]
 )
 
@@ -228,8 +228,8 @@ MACHINE_TYPE_CHANGE_FAILED = ErrorSuggestion(
         "Pick another machine type available in the zone with --machine-type",
     ],
     commands=[
-        "gcloud compute machine-types list --zones={zone}",
-        "gcloud compute project-info describe --format='value(quotas)'",
+        "gcloud compute machine-types list --zones={zone} --project={project}",
+        "gcloud compute project-info describe --project={project} --format='value(quotas)'",
     ]
 )
 
@@ -265,7 +265,7 @@ DISK_DELETE_FAILED = ErrorSuggestion(
         "Wait for any pending snapshots to complete",
     ],
     commands=[
-        "gcloud compute disks describe {disk_name} --zone={zone} --format='value(users)'",
+        "gcloud compute disks describe {disk_name} --zone={zone} --project={project} --format='value(users)'",
     ]
 )
 
@@ -280,8 +280,8 @@ DISK_RESIZE_RATE_LIMITED = ErrorSuggestion(
         "Or wait for the disk resize cooldown window to expire and re-run 'gce-rescue repair'",
     ],
     commands=[
-        "gce-rescue rescue {vm_name} --zone={zone}",
-        "gcloud compute disks describe {disk_name} --zone={zone} --format='table(name,sizeGb,type)'",
+        "gce-rescue rescue {vm_name} --zone={zone} --project={project}",
+        "gcloud compute disks describe {disk_name} --zone={zone} --project={project} --format='table(name,sizeGb,type)'",
     ]
 )
 
@@ -303,8 +303,8 @@ SNAPSHOT_CREATE_FAILED = ErrorSuggestion(
         "Use --no-snapshot to skip snapshot creation",
     ],
     commands=[
-        "gcloud compute snapshots list --filter='sourceDisk~{disk_name}'",
-        "gcloud compute project-info describe --format='value(quotas)'",
+        "gcloud compute snapshots list --project={project} --filter='sourceDisk~{disk_name}'",
+        "gcloud compute project-info describe --project={project} --format='value(quotas)'",
     ]
 )
 
@@ -321,8 +321,8 @@ SNAPSHOT_TIMEOUT = ErrorSuggestion(
         "Use --no-snapshot for faster rescue (riskier)",
     ],
     commands=[
-        "gcloud compute snapshots list --filter='sourceDisk~{disk_name}'",
-        "gcloud compute operations list --filter='targetLink~{vm_name}' --limit=5",
+        "gcloud compute snapshots list --project={project} --filter='sourceDisk~{disk_name}'",
+        "gcloud compute operations list --project={project} --filter='targetLink~{vm_name}' --limit=5",
     ]
 )
 
@@ -391,7 +391,7 @@ METADATA_SET_FAILED = ErrorSuggestion(
         "Retry the operation",
     ],
     commands=[
-        "gcloud compute instances describe {vm_name} --zone={zone} --format='value(metadata)'",
+        "gcloud compute instances describe {vm_name} --zone={zone} --project={project} --format='value(metadata)'",
     ]
 )
 
@@ -414,8 +414,8 @@ STARTUP_VERIFICATION_TIMEOUT = ErrorSuggestion(
         "Use --skip-startup-verification to bypass (not recommended)",
     ],
     commands=[
-        "gcloud compute instances get-serial-port-output {vm_name} --zone={zone}",
-        "gcloud compute instances describe {vm_name} --zone={zone}",
+        "gcloud compute instances get-serial-port-output {vm_name} --zone={zone} --project={project}",
+        "gcloud compute instances describe {vm_name} --zone={zone} --project={project}",
         "Check /var/log/gce-rescue.log (Linux) or C:\\gce-rescue.log (Windows) via SSH/RDP",
     ]
 )

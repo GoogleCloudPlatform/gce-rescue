@@ -809,9 +809,23 @@ def _print_support_footer(exit_code: int):
               f" gce-rescue-dev@google.com", file=sys.stderr)
 
 
+def _replace_unprintable_characters() -> None:
+    """Print '?' for a character the output cannot show, instead of failing.
+
+    Serial console text can hold any character, but a file, a pipe or an old
+    console on Windows often uses a code page without it. A stream that has
+    its own replacement already (stderr, PYTHONIOENCODING) keeps it.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if getattr(stream, 'errors', None) in ('strict', 'surrogateescape') \
+                and hasattr(stream, 'reconfigure'):
+            stream.reconfigure(errors='replace')
+
+
 def main():
     """Main CLI entry point (gcloud-compatible)."""
 
+    _replace_unprintable_characters()
     exit_code = 0
     try:
         # Parse arguments

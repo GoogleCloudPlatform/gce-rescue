@@ -291,7 +291,8 @@ def _parse_api_error(e: Exception, vm_name: str, zone: str, project: str = None)
             f"Invalid zone '{zone}'.",
             "",
             "To see available zones, run:",
-            "  $ gcloud compute zones list",
+            "  $ gcloud compute zones list"
+            + (f" --project={project}" if project else ""),
             ""
         ]
         return "\n".join(lines)
