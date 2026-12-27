@@ -28,6 +28,7 @@ from gce_rescue_v2.orchestration.rescue import RescueOrchestrator
 from gce_rescue_v2.orchestration.restore import RestoreOrchestrator
 from gce_rescue_v2.orchestration.rollback import RollbackHandler
 from gce_rescue_v2.orchestration.state import StateTracker
+from gce_rescue_v2.utils.snapshots import safety_snapshot_prefix
 from gce_rescue_v2.tests import test_rescue, test_restore
 from gce_rescue_v2.tests.test_rescue import stub_rescue  # noqa: F401 (fixture)
 from gce_rescue_v2.tests.test_restore import stub_restore  # noqa: F401 (fixture)
@@ -167,6 +168,15 @@ class TestOwnershipChecker:
         assert checker.snapshots_taken_from('orig', 'pre-rescue-orig-1') == [
             'pre-rescue-orig-1']
         assert checker.snapshots_taken_from('victim-disk', 'pre-rescue-orig-1') == []
+
+    def test_snapshot_of_a_disk_with_a_long_name_is_listed(self):
+        disk = 'd' * 63
+        prefix = safety_snapshot_prefix(disk)
+        checker = _checker(snapshots={f'{prefix}1': _own_snapshot(disk)})
+        assert checker.snapshots_taken_from(disk) == [f'{prefix}1']
+        listing = checker.compute.snapshots.return_value.list
+        listing.assert_called_once_with(
+            project=PROJECT, filter=f'name:{prefix}*')
 
     def test_foreign_snapshot_is_not_listed(self):
         snapshots = {'pre-rescue-victim-disk-1': {

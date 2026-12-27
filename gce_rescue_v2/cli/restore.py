@@ -8,6 +8,7 @@ from ..core.config import RestoreConfig, OS_TYPE_WINDOWS, build_user_agent
 from ..core.error_messages import get_error_suggestion
 from ..utils.colors import error_prefix, clear_lines
 from ..utils.logger import setup_logging
+from ..utils.snapshots import find_safety_snapshots
 from ..orchestration.checkpoint import CheckpointManager
 from ..orchestration import RestoreOrchestrator
 from .output import OutputFormatter
@@ -181,20 +182,11 @@ def handle_restore(args: argparse.Namespace) -> int:
             return 1
 
         # Look up safety snapshot from rescue phase
-        snapshot_name = None
+        snapshots = []
         if orchestrator.original_disk_name:
             try:
-                snap_resp = compute.snapshots().list(
-                    project=project,
-                    filter=f'name:pre-rescue-{orchestrator.original_disk_name}-*'
-                ).execute()
-                snap_items = snap_resp.get('items', [])
-                if snap_items:
-                    snap_items.sort(
-                        key=lambda s: s.get('creationTimestamp', ''),
-                        reverse=True
-                    )
-                    snapshot_name = snap_items[0].get('name')
+                snapshots = find_safety_snapshots(
+                    compute, project, zone, orchestrator.original_disk_name)
             except Exception:
                 pass
 
@@ -256,9 +248,14 @@ def handle_restore(args: argparse.Namespace) -> int:
                         f"/zones/{zone}/instances/{vm_name}"
                         f"?authuser=0&hl=en_US&useAdminProxy=true")
 
-        if snapshot_name:
-            logger.info(f"Safety snapshot still exists: {snapshot_name}")
-            logger.info(f"  Delete when no longer needed:")
+        if snapshots:
+            snapshot_name = snapshots[0].get('name')
+            if snapshots[0].get('status') == 'FAILED':
+                logger.info(f"Failed snapshot still exists: {snapshot_name}")
+                logger.info("  It is not a backup. Delete it:")
+            else:
+                logger.info(f"Safety snapshot still exists: {snapshot_name}")
+                logger.info("  Delete when no longer needed:")
             logger.info(f"  $ gcloud compute snapshots delete {snapshot_name}"
                         f" --project={project}")
 

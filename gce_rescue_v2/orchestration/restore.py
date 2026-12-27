@@ -19,6 +19,7 @@ from googleapiclient.errors import HttpError
 
 from ..core.config import RestoreConfig, build_user_agent
 from ..utils.os_detection import detect_os_type, detect_architecture, detect_os_flavor
+from ..utils.snapshots import find_safety_snapshots
 from ..validators import (
     ValidationRunner,
     CredentialsValidator,
@@ -1050,7 +1051,7 @@ class RestoreOrchestrator:
         """Check if safety snapshot was created successfully during rescue.
 
         Snapshots are named after the ORIGINAL DISK, not the VM
-        (`pre-rescue-{disk_name}-{timestamp}`, see CreateSnapshotOperation),
+        (`pre-rescue-{disk_name}-{timestamp}`, see utils.snapshots),
         so the lookup has to use the disk name read from rescue metadata.
         Filtering on the VM name only matched VMs whose boot disk happened to
         share their name and printed a false "No safety snapshot" warning for
@@ -1061,12 +1062,10 @@ class RestoreOrchestrator:
             return
 
         try:
-            snapshots = self.compute.snapshots().list(
-                project=self.project,
-                filter=f'name:pre-rescue-{self.original_disk_name}-*'
-            ).execute()
+            snapshots = find_safety_snapshots(
+                self.compute, self.project, self.zone, self.original_disk_name)
 
-            if not snapshots.get('items'):
+            if not snapshots:
                 self._log_info("")
                 self._log_info("  " + "=" * 56)
                 self._log_info("  WARNING: No safety snapshot found!")
@@ -1077,14 +1076,7 @@ class RestoreOrchestrator:
                 self._log_info("")
                 return
 
-            # Get the most recent snapshot (sorted by creation time)
-            snapshot_items = snapshots.get('items', [])
-            most_recent = sorted(
-                snapshot_items,
-                key=lambda x: x.get('creationTimestamp', ''),
-                reverse=True
-            )[0]
-
+            most_recent = snapshots[0]
             snapshot_name = most_recent.get('name')
             status = most_recent.get('status', 'UNKNOWN')
 
