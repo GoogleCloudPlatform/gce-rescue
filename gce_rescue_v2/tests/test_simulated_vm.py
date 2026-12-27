@@ -164,10 +164,18 @@ def test_repair_out_of_memory(gce):
     expected = dict(gce.vm_state(), machineType='e2-medium')
     gce.console_fault = OUT_OF_MEMORY
     gce.reboot()
-    # The model keeps printing the fault, so the result is not checked.
-    gce.run('repair', '--quiet', '--machine-type=e2-medium')
+    # The machine type changed but the model still reports the fault.
+    assert gce.run('repair', '--quiet', '--machine-type=e2-medium') == 1
     assert gce.calls == ['stop', 'setMachineType', 'start']
     assert gce.vm_state() == expected
+
+
+def test_quiet_repair_in_rescue_mode(rescued):
+    assert rescued.run('repair', '--quiet') == 1
+    assert rescued.questions == []
+    assert rescued.calls == []
+    assert 'gce-rescue repair vm-1 --zone=us-central1-a --project=test-project' in rescued.output
+    assert 'gce-rescue restore vm-1 --zone=us-central1-a --project=test-project' in rescued.output
 
 
 # --- interrupted rescue -----------------------------------------------------

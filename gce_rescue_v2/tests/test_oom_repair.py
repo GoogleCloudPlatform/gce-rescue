@@ -375,9 +375,9 @@ class TestVerifyLatestBootOnly:
         result = self._verify(self.OLD_BOOT + self.NEW_BOOT, latest_boot_only=True)
         assert result['verified'] is True
 
-    def test_whole_buffer_still_reports_it(self):
+    def test_earlier_kill_does_not_fail_post_repair_check(self):
         result = self._verify(self.OLD_BOOT + self.NEW_BOOT, latest_boot_only=False)
-        assert result['verified'] is False
+        assert result['verified'] is True
 
     def test_kill_in_latest_boot_is_reported(self):
         result = self._verify(self.NEW_BOOT + GLOBAL_KILL, latest_boot_only=True)
@@ -636,6 +636,12 @@ class TestRepairCliOom:
         assert rc == 0
         orch.execute_machine_type_change.assert_not_called()
 
+    @pytest.mark.parametrize('inputs', [[EOFError], ['y', EOFError]])
+    def test_closed_stdin_does_not_change_machine_type(self, inputs):
+        rc, orch = self._run(_cli_args(), inputs=inputs)
+        assert rc == 1
+        orch.execute_machine_type_change.assert_not_called()
+
     def test_prompt_suggests_a_restart_first(self, capsys):
         self._run(_cli_args(), inputs=['n'])
 
@@ -712,11 +718,17 @@ class TestRepairCliOom:
                              blocker='every kill hit a memory cgroup limit')
 
         out = capsys.readouterr().out
-        assert rc == 0
+        assert rc == 1
         assert 'memory cgroup limit' in out
         assert 'not yet available' not in out
         assert 'gce-rescue rescue' not in out
         orch.execute.assert_not_called()
+
+    def test_earlier_oom_is_not_an_unrepaired_fault(self):
+        rc, _ = self._run(_cli_args(quiet=True),
+                          boot_errors=[dict(OOM_ERROR, earlier_boot=True)],
+                          blocker='the kill is from an earlier boot')
+        assert rc == 0
 
     def test_blocked_oom_with_other_repair_is_not_listed_as_manual(self, capsys):
         rc, orch = self._run(_cli_args(quiet=True),
@@ -735,7 +747,7 @@ class TestRepairCliOom:
                              blocker='every kill hit a memory cgroup limit')
 
         out = capsys.readouterr().out
-        assert rc == 0
+        assert rc == 1
         assert 'Detected [GRUB] issue but automated fix is not yet available' in out
         assert 'Detected [OOM]' not in out
         assert 'gce-rescue rescue' in out
@@ -758,9 +770,19 @@ class TestRepairCliOom:
         orch.execute.assert_not_called()
         orch.execute_machine_type_change.assert_not_called()
 
+    def test_machine_type_change_does_not_clear_skipped_disk_repair(self):
+        args = _cli_args(quiet=True, machine_type='e2-medium')
+        args.resize_disk_gb = 0
+        disk = {'category': 'disk_full', 'description': 'Disk full'}
+        rc, orch = self._run(args, boot_errors=[OOM_ERROR, disk])
+        orch.execute_machine_type_change.assert_called_once_with('e2-medium')
+        assert rc == 1
+
     def test_with_other_repair_runs_it_first(self):
         rc, orch = self._run(_cli_args(quiet=True, machine_type='e2-medium'),
-                             boot_errors=[GRUB_ERROR, OOM_ERROR], fixable=['grub'])
+                             boot_errors=[GRUB_ERROR, OOM_ERROR], fixable=['grub'],
+                             repair_result=dict(SUCCESS, boot_verified=False,
+                                                boot_errors_after=['oom: killed']))
 
         assert rc == 0
         calls = [c[0] for c in orch.mock_calls
@@ -811,7 +833,7 @@ class TestShowMachineTypeResults:
 
     def test_oom_still_present(self, capsys):
         assert self._show(status='success', boot_verified=False,
-                          boot_errors_after=['oom: killed']) == 0
+                          boot_errors_after=['oom: killed']) == 1
         assert 'Run repair again' in capsys.readouterr().out
 
     def test_type_not_changed(self, capsys):
