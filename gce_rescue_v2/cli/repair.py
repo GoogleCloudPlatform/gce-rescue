@@ -924,7 +924,7 @@ def handle_repair(args: argparse.Namespace) -> int:
         # the stop discards Local SSDs (force) so it doesn't fail mid-operation.
         local_ssds, ssd_err = check_local_ssd_quiet_gate(
             vm, args.instance_name, args.zone, 'repair',
-            args.quiet, getattr(args, 'force', False),
+            args.quiet, getattr(args, 'force', False), project,
         )
         if ssd_err:
             print(f"{error_prefix()} {ssd_err}", file=sys.stderr)

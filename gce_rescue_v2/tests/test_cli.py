@@ -821,7 +821,9 @@ class TestHandleRestore:
 
         monkeypatch.setattr(
             preflight, "_validate_vm_for_restore",
-            lambda c, p, z, vm, user_agent=None: (True, {"disks": disks or [], "metadata": {"items": [{"key": "rescue-mode", "value": "1"}]}}, None),
+            lambda c, p, z, vm, user_agent=None: (True, {
+                "disks": disks or [],
+                "metadata": {"items": [{"key": "rescue-mode", "value": "1"}]}}, None),
         )
 
         class FakeOrchestrator:
@@ -917,7 +919,8 @@ class TestHandleRestore:
         err = capsys.readouterr().err
         assert "local-ssd-0" in err
         assert "--force" in err
-        assert "gce-rescue restore vm-1 --zone=us-central1-a" in err
+        assert ("gce-rescue restore vm-1 --zone=us-central1-a"
+                " --project=test-proj --quiet --force") in err
         assert built == []
 
     def test_handle_restore_local_ssd_quiet_force_proceeds(self, monkeypatch, capsys):
@@ -2025,6 +2028,7 @@ class TestLocalSsdQuietGate:
         ssds, err = preflight.check_local_ssd_quiet_gate(
             self._vm(with_ssd=False), "vm-1", "us-central1-a", "rescue",
             quiet=True, force=False,
+            project="proj",
         )
         assert ssds == []
         assert err is None
@@ -2033,6 +2037,7 @@ class TestLocalSsdQuietGate:
         from gce_rescue_v2.cli import preflight
         ssds, err = preflight.check_local_ssd_quiet_gate(
             self._vm(), "vm-1", "us-central1-a", "repair", quiet=True, force=False,
+            project="proj",
         )
         assert ssds == ["local-ssd-0"]
         assert err is not None
@@ -2043,6 +2048,7 @@ class TestLocalSsdQuietGate:
         from gce_rescue_v2.cli import preflight
         ssds, err = preflight.check_local_ssd_quiet_gate(
             self._vm(), "vm-1", "us-central1-a", "rescue", quiet=True, force=True,
+            project="proj",
         )
         assert ssds == ["local-ssd-0"]
         assert err is None  # force opts in
@@ -2052,6 +2058,7 @@ class TestLocalSsdQuietGate:
         from gce_rescue_v2.cli import preflight
         ssds, err = preflight.check_local_ssd_quiet_gate(
             self._vm(), "vm-1", "us-central1-a", "rescue", quiet=False, force=False,
+            project="proj",
         )
         assert ssds == ["local-ssd-0"]
         assert err is None
@@ -2060,5 +2067,6 @@ class TestLocalSsdQuietGate:
         from gce_rescue_v2.cli import preflight
         _, err = preflight.check_local_ssd_quiet_gate(
             self._vm(), "vm-1", "us-central1-a", "rescue", quiet=True, force=False,
+            project="proj",
         )
-        assert "gce-rescue rescue vm-1" in err
+        assert "gce-rescue rescue vm-1 --zone=us-central1-a --project=proj" in err
