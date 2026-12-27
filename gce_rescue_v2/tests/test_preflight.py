@@ -72,3 +72,31 @@ class TestCheckImageOrgPolicy:
 
     def test_empty_image_project_skips(self):
         assert preflight.check_image_org_policy(Mock(), 'gokulr', '') is None
+
+    def test_own_project_not_blocked_by_allowed_values(self, monkeypatch):
+        # The policy does not restrict images in the VM's own project, so an
+        # allowed list that names another project must not block it.
+        self._patch_policy(monkeypatch, {'listPolicy': {'allowedValues': ['projects/other']}})
+        assert preflight.check_image_org_policy(Mock(), 'gokulr', 'gokulr') is None
+
+    def test_own_project_not_blocked_by_all_values_deny(self, monkeypatch):
+        self._patch_policy(monkeypatch, {'listPolicy': {'allValues': 'DENY'}})
+        assert preflight.check_image_org_policy(Mock(), 'gokulr', 'gokulr') is None
+
+    def test_own_project_skips_policy_read(self, monkeypatch):
+        def _fail(compute, project):
+            raise AssertionError('policy must not be read for the own project')
+        monkeypatch.setattr(preflight, '_fetch_trusted_image_policy', _fail)
+        assert preflight.check_image_org_policy(Mock(), 'gokulr', 'gokulr') is None
+
+    def test_other_project_still_blocked_by_all_values_deny(self, monkeypatch):
+        self._patch_policy(monkeypatch, {'listPolicy': {'allValues': 'DENY'}})
+        assert preflight.check_image_org_policy(Mock(), 'gokulr', 'other-proj') is not None
+
+    def test_hint_includes_zone(self, monkeypatch):
+        self._patch_policy(monkeypatch, {'listPolicy': {'allowedValues': ['projects/my-approved']}})
+        err = preflight.check_image_org_policy(
+            Mock(), 'gokulr', 'debian-cloud', command='repair',
+            instance_name='vm-1', zone='us-central1-a')
+        assert ('gce-rescue repair vm-1 --zone=us-central1-a --project=gokulr '
+                '--rescue-image=projects/my-approved/global/images/IMAGE') in err

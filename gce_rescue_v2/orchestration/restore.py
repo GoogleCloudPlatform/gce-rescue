@@ -1040,7 +1040,8 @@ class RestoreOrchestrator:
         """Get metadata with rescue items removed and backed up items restored.
 
         This method:
-        1. Removes all rescue-related keys (rescue-mode, rescue-*, startup-script)
+        1. Removes all rescue-related keys (rescue-mode, rescue-*, and the
+           startup script key this rescue set)
         2. Restores backed up keys (rescue-backup-* -> original key name)
         3. Removes keys rescue added that did not exist before (e.g.
            enable-guest-attributes, #146), as recorded at rescue time

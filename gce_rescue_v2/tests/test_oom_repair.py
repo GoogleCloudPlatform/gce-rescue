@@ -424,7 +424,7 @@ class TestRepairCliOom:
     def _run(self, args, boot_errors=(OOM_ERROR,), fixable=(), inputs=(),
              blocker=None, proposed=MEDIUM, repair_result=SUCCESS,
              missing_permission=None, external_ip=None, rescue_allowed=True,
-             api_error=None):
+             api_error=None, policy_err=None):
         from gce_rescue_v2.cli.repair import handle_repair
         from gce_rescue_v2.core.config import RescueConfig
 
@@ -475,13 +475,62 @@ class TestRepairCliOom:
                 patch('gce_rescue_v2.cli.repair._create_tracked_client',
                       return_value=compute), \
                 patch('gce_rescue_v2.cli.preflight.check_image_org_policy',
-                      return_value=None), \
+                      return_value=policy_err) as self.policy_check, \
                 patch('gce_rescue_v2.orchestration.repair.RepairOrchestrator',
                       return_value=orch), \
                 patch('gce_rescue_v2.cli.repair._Spinner'), \
                 patch('builtins.input', self.input):
             rc = handle_repair(args)
         return rc, orch
+
+    def test_org_policy_not_checked_for_oom_only_repair(self):
+        # An out-of-memory repair needs no rescue image, so a blocking policy
+        # must not stop it.
+        rc, orch = self._run(_cli_args(), inputs=['y', 'y'],
+                             policy_err='BLOCKED BY POLICY')
+
+        assert rc == 0
+        self.policy_check.assert_not_called()
+        orch.execute_machine_type_change.assert_called_once_with('e2-medium')
+
+    def test_org_policy_blocks_fixable_repair_before_prompt(self, capsys):
+        fstab = {'category': 'fstab', 'severity': 'critical',
+                 'name': 'fstab_mount_failed', 'description': 'fstab',
+                 'detected_pattern': 'x', 'suggested_fixes': []}
+        rc, orch = self._run(_cli_args(), boot_errors=(fstab,),
+                             fixable=('fstab',), policy_err='BLOCKED BY POLICY')
+
+        assert rc == 1
+        assert 'BLOCKED BY POLICY' in capsys.readouterr().err
+        self.input.assert_not_called()
+        orch.execute.assert_not_called()
+        orch.execute_machine_type_change.assert_not_called()
+        assert self.policy_check.call_args.kwargs['zone'] == 'us-central1-a'
+
+    def test_org_policy_blocks_oom_with_other_fixable_finding(self, capsys):
+        fstab = {'category': 'fstab', 'severity': 'critical',
+                 'name': 'fstab_mount_failed', 'description': 'fstab',
+                 'detected_pattern': 'x', 'suggested_fixes': []}
+        rc, orch = self._run(_cli_args(), boot_errors=(OOM_ERROR, fstab),
+                             fixable=('fstab',), policy_err='BLOCKED BY POLICY')
+
+        assert rc == 1
+        self.input.assert_not_called()
+        orch.execute.assert_not_called()
+        orch.execute_machine_type_change.assert_not_called()
+
+    def test_org_policy_blocks_fix_script_before_prompt(self, tmp_path, capsys):
+        script = tmp_path / 'fix.sh'
+        script.write_text('echo hi\n')
+        args = _cli_args()
+        args.fix_script = str(script)
+        rc, orch = self._run(args, policy_err='BLOCKED BY POLICY')
+
+        assert rc == 1
+        assert 'BLOCKED BY POLICY' in capsys.readouterr().err
+        self.input.assert_not_called()
+        orch.execute.assert_not_called()
+        orch.diagnose.assert_not_called()
 
     def test_flag_parsed_into_config(self):
         from gce_rescue_v2.cli import args_to_rescue_config, create_parser

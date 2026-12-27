@@ -148,7 +148,7 @@ class TestRestoreOrchestratorWindows:
     """Tests for Windows handling in restore orchestrator."""
 
     def test_clean_metadata_removes_windows_keys(self):
-        """Restore should clean both Linux and Windows startup script keys."""
+        """Restore removes the script key a Windows rescue sets, not the other one."""
         from gce_rescue_v2.orchestration.restore import RestoreOrchestrator
 
         mock_compute = Mock()
@@ -157,7 +157,7 @@ class TestRestoreOrchestratorWindows:
                 'items': [
                     {'key': 'rescue-mode', 'value': '123456'},
                     {'key': 'windows-startup-script-ps1', 'value': '# script'},
-                    {'key': 'startup-script', 'value': '#!/bin/bash'},
+                    {'key': 'startup-script', 'value': 'set by the user'},
                     {'key': 'rescue-original-disk', 'value': 'my-disk'},
                     {'key': 'rescue-os-type', 'value': 'windows'},
                     {'key': 'user-data', 'value': 'keep-this'}
@@ -181,7 +181,7 @@ class TestRestoreOrchestratorWindows:
         assert 'user-data' in keys
         assert 'rescue-mode' not in keys
         assert 'windows-startup-script-ps1' not in keys
-        assert 'startup-script' not in keys
+        assert 'startup-script' in keys
         assert 'rescue-original-disk' not in keys
         assert 'rescue-os-type' not in keys
 

@@ -99,7 +99,7 @@ def handle_rescue(args: argparse.Namespace) -> int:
         # --force; the interactive path warns + confirms below.
         local_ssds, ssd_err = preflight.check_local_ssd_quiet_gate(
             vm_info, args.instance_name, args.zone, 'rescue',
-            args.quiet, args.force,
+            args.quiet, args.force, project,
         )
         has_local_ssd = bool(local_ssds)
         if ssd_err:
@@ -128,7 +128,7 @@ def handle_rescue(args: argparse.Namespace) -> int:
         )
         policy_err = preflight.check_image_org_policy(
             compute, project, image_project, command='rescue',
-            instance_name=args.instance_name,
+            instance_name=args.instance_name, zone=args.zone,
         )
         if policy_err:
             print(f"{error_prefix()} {policy_err}", file=sys.stderr)
