@@ -25,7 +25,8 @@ from ..utils.safe_text import safe_text
 from ..orchestration.checkpoint import CheckpointManager
 from .output import _Spinner, _format_duration
 from .preflight import (
-    get_gcloud_config, _create_tracked_client, check_local_ssd_quiet_gate,
+    get_gcloud_config, _create_tracked_client, _parse_api_error,
+    check_local_ssd_quiet_gate,
 )
 from .checkpoint_ui import (
     _handle_checkpoint_rollback, _print_quiet_checkpoint_block,
@@ -129,7 +130,7 @@ def _prompt_disk_resize_gb(
 
 def _show_boot_verification(boot_verified: Optional[bool],
                             boot_errors: List[str],
-                            vm_name: str, zone: str) -> None:
+                            vm_name: str, zone: str, project: str) -> None:
     """Display boot verification result after repair."""
     if boot_verified is True:
         print(green("Boot verification: VM is booting normally."))
@@ -140,7 +141,8 @@ def _show_boot_verification(boot_verified: Optional[bool],
             print(f"  - {safe_text(err)}")
         print("")
         print("Consider using rescue mode for manual investigation:")
-        print(f"  $ gce-rescue rescue {vm_name} --zone={zone}")
+        print(f"  $ gce-rescue rescue {vm_name} --zone={zone}"
+              f" --project={project}")
     # If None, skip silently (couldn't verify)
 
 
@@ -230,7 +232,8 @@ def _show_repair_results(result: Dict[str, Any], vm_name: str,
         if duration_str:
             completion += f" ({duration_str})"
         print(completion)
-        _show_boot_verification(boot_verified, boot_errors_after, vm_name, zone)
+        _show_boot_verification(boot_verified, boot_errors_after, vm_name,
+                                zone, project)
         return 1 if boot_verified is False else 0
 
     elif status == 'no_issues':
@@ -243,7 +246,8 @@ def _show_repair_results(result: Dict[str, Any], vm_name: str,
         if duration_str:
             completion += f" ({duration_str})"
         print(completion)
-        _show_boot_verification(boot_verified, boot_errors_after, vm_name, zone)
+        _show_boot_verification(boot_verified, boot_errors_after, vm_name,
+                                zone, project)
         return 1 if boot_verified is False else 0
 
     elif status == 'no_fix':
@@ -360,7 +364,8 @@ def _show_repair_results(result: Dict[str, Any], vm_name: str,
             completion += f" ({duration_str})"
         print(completion)
         _show_backup_snapshot(result)
-        _show_boot_verification(boot_verified, boot_errors_after, vm_name, zone)
+        _show_boot_verification(boot_verified, boot_errors_after, vm_name,
+                                zone, project)
         # Unconfirmed fix + post-restore boot STILL failing = the repair did
         # not work; automation must see a non-zero exit (a VM was observed
         # restored still kernel-panicking with exit 0 here). boot_verified
@@ -465,8 +470,8 @@ def _memory_gb(machine_type: Optional[Dict[str, Any]]) -> str:
     return f"{memory_mb / 1024:g} GB" if memory_mb else "unknown memory"
 
 
-def _check_machine_type(oom: Dict[str, Any], machine_type: str,
-                        zone: str) -> Tuple[Optional[str], Optional[str]]:
+def _check_machine_type(oom: Dict[str, Any], machine_type: str, zone: str,
+                        project: str) -> Tuple[Optional[str], Optional[str]]:
     """Validate a requested machine type against the zone's types.
 
     Returns:
@@ -479,7 +484,7 @@ def _check_machine_type(oom: Dict[str, Any], machine_type: str,
     if target is None:
         return (f"Machine type {machine_type} is not available in zone "
                 f"{zone}. List the available types with: gcloud compute "
-                f"machine-types list --zones={zone}"), None
+                f"machine-types list --zones={zone} --project={project}"), None
     unsupported = in_place_change_blocker(target)
     if unsupported:
         return (f"{unsupported}; Compute Engine cannot change a VM to it in "
@@ -546,7 +551,7 @@ def _prepare_oom_repair(args: argparse.Namespace, orchestrator,
 
     if config.machine_type:
         error, warning = _check_machine_type(oom, config.machine_type,
-                                             args.zone)
+                                             args.zone, project)
         if error:
             print(f"{error_prefix()} {error}", file=sys.stderr)
             return None, 1
@@ -571,13 +576,14 @@ def _prepare_oom_repair(args: argparse.Namespace, orchestrator,
     return oom, None
 
 
-def _prompt_machine_type(oom: Dict[str, Any], zone: str,
+def _prompt_machine_type(oom: Dict[str, Any], zone: str, project: str,
                          advice: List[str]) -> Tuple[Optional[str], int]:
     """Prompt for the machine type of the oom repair.
 
     Args:
         oom: The machine type repair from _prepare_oom_repair().
         zone: Zone of the VM.
+        project: Project of the VM.
         advice: Lines shown before the question, for a one-time event.
 
     Returns:
@@ -622,7 +628,7 @@ def _prompt_machine_type(oom: Dict[str, Any], zone: str,
             print("  Please enter a machine type, or 'n' to skip.")
             lines_printed += 1
             continue
-        error, warning = _check_machine_type(oom, raw, zone)
+        error, warning = _check_machine_type(oom, raw, zone, project)
         if error:
             print(f"  {error}")
             lines_printed += 1
@@ -656,7 +662,7 @@ def _show_machine_type_results(result: Dict[str, Any], vm_name: str,
                   f"{new_type}. Run repair again to move to a larger type.")
         else:
             _show_boot_verification(result.get('boot_verified'), boot_errors,
-                                    vm_name, zone)
+                                    vm_name, zone, project)
         return 1 if result.get('boot_verified') is False else 0
 
     print("", file=sys.stderr)
@@ -718,7 +724,7 @@ def _run_oom_only_repair(args: argparse.Namespace, orchestrator,
             print(line)
         total_printed_lines = len(intro_block)
         if oom['target'] is None:
-            target, prompt_lines = _prompt_machine_type(oom, args.zone, [
+            target, prompt_lines = _prompt_machine_type(oom, args.zone, project, [
                 "  If this happened only once, answer 'n' and try a restart "
                 "first:",
                 f"    $ gcloud compute instances reset {args.instance_name} "
@@ -885,7 +891,11 @@ def handle_repair(args: argparse.Namespace) -> int:
         if not debug:
             spinner.stop()
         logger.debug(f"Could not fetch VM info: {e}")
-        vm = None
+        # Nothing below can be decided without the VM: not its saved
+        # progress, its Local SSDs or whether it is in rescue mode.
+        print(f"{error_prefix()} " + _parse_api_error(
+            e, args.instance_name, args.zone, project), file=sys.stderr)
+        return 1
 
     if not debug:
         spinner.stop()
@@ -1288,7 +1298,7 @@ def handle_repair(args: argparse.Namespace) -> int:
                     print(line)
                 total_printed_lines += len(intro_block)
                 plan_block = ["", "  Repair plan:"]
-            target, prompt_lines = _prompt_machine_type(oom, args.zone, [
+            target, prompt_lines = _prompt_machine_type(oom, args.zone, project, [
                 "  If this happened only once, answer 'n': this repair "
                 "restarts the VM anyway.",
             ])

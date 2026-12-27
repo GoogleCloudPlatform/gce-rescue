@@ -144,11 +144,16 @@ class SimulatedGCE:
         self.needed = set()
         self.calls: List[str] = []
         self.output = ''
+        # Code page of the file or console that the commands print to. None
+        # stands for one that can show every character.
+        self.encoding: Optional[str] = None
         self.answers: Dict[str, str] = {}
         self.questions: List[str] = []
         # Console text of a fault on the boot disk, printed on every boot
         # until a repair script has run against the disk.
         self.console_fault = ''
+        # What the repair script reports once it has run.
+        self.fix_line = '[FIXED] fstab: entry'
         self.serial = ''
         self.snapshots: Dict[str, Dict[str, Any]] = {}
         self.snapshot_status = 'READY'
@@ -234,14 +239,16 @@ class SimulatedGCE:
         self.questions = []
         argv = ['gce-rescue', command, VM, f'--zone={ZONE}',
                 f'--project={PROJECT}', *flags]
-        output = io.StringIO()
+        output = (io.TextIOWrapper(io.BytesIO(), encoding=self.encoding)
+                  if self.encoding else io.StringIO())
         try:
             with mock.patch.object(sys, 'argv', argv), \
                     contextlib.redirect_stdout(output), \
                     contextlib.redirect_stderr(output):
                 code = main()
         finally:
-            self.output = output.getvalue()
+            output.seek(0)
+            self.output = output.read()
             print(self.output)  # shown by pytest when the test fails
             if self._unsupported:
                 # Raised here because the commands handle most exceptions.
@@ -453,7 +460,7 @@ class SimulatedGCE:
         self._script_done = True
         if self.console_fault and 'GCE-REPAIR-RESULT' in script:
             self.console_fault = ''
-            self.serial += ('GCE-REPAIR-LINE:[FIXED] fstab: entry\n'
+            self.serial += (f'GCE-REPAIR-LINE:{self.fix_line}\n'
                             'GCE-REPAIR-RESULT:SUCCESS:1\n')
         self.serial += 'GCE-RESCUE-COMPLETE\n'
 
