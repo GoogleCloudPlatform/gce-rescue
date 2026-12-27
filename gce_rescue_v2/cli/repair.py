@@ -888,6 +888,38 @@ def _org_policy_blocks_rescue(args: argparse.Namespace, compute, vm,
     return False
 
 
+def _latest_boot_unknown(diagnosis: Dict[str, Any]) -> bool:
+    """Whether the latest boot shows no error but has not finished either."""
+    return (diagnosis.get('latest_boot') == 'not_completed'
+            and all(e.get('earlier_boot') for e in diagnosis['boot_errors']))
+
+
+def _show_earlier_errors(diagnosis: Dict[str, Any], stream=None) -> None:
+    """List the errors that only earlier boots show."""
+    earlier = diagnosis.get('earlier_boot_errors')
+    if not earlier:
+        return
+    print("  From an earlier boot (not repaired):", file=stream)
+    for err in earlier:
+        print(f"    [{err['category'].upper()}] {err['description']}",
+              file=stream)
+
+
+def _show_unknown_boot(diagnosis: Dict[str, Any], args: argparse.Namespace,
+                       project: str) -> None:
+    """Say that the latest boot neither finished nor failed in time."""
+    location = f"{args.instance_name} --zone={args.zone} --project={project}"
+    print(f"{error_prefix()} The latest boot of instance "
+          f"[{args.instance_name}] neither finished nor showed an error. "
+          "Nothing was changed.", file=sys.stderr)
+    _show_earlier_errors(diagnosis, sys.stderr)
+    print("", file=sys.stderr)
+    print("Run repair again in a few minutes:", file=sys.stderr)
+    print(f"  $ gce-rescue repair {location}", file=sys.stderr)
+    print("Or look at the disk in rescue mode:", file=sys.stderr)
+    print(f"  $ gce-rescue rescue {location}", file=sys.stderr)
+
+
 def handle_repair(args: argparse.Namespace) -> int:
     """Handle repair command."""
     from ..core.auth import AuthManager
@@ -938,7 +970,8 @@ def handle_repair(args: argparse.Namespace) -> int:
     # Create repair orchestrator. Custom-image resolved size (if any) is
     # mutated onto orchestrator.config after the pre-flight check below.
     from ..orchestration.repair import (
-        RepairOrchestrator, interrupted_machine_type_change,
+        LATEST_BOOT_WAIT_SECONDS, RepairOrchestrator,
+        interrupted_machine_type_change,
     )
     from . import args_to_rescue_config
     config = args_to_rescue_config(args)
@@ -1162,6 +1195,23 @@ def handle_repair(args: argparse.Namespace) -> int:
     if diagnosis is None:
         return 1
 
+    # Errors stay on the console after a restart. Only those of the latest
+    # boot are repaired, so an unfinished one has to show its result first.
+    if _latest_boot_unknown(diagnosis):
+        print("The latest boot has not finished yet. Waiting up to "
+              f"{LATEST_BOOT_WAIT_SECONDS} seconds for it...")
+        spinner = _Spinner("Waiting for the latest boot")
+        if not debug:
+            spinner.start()
+        diagnosis = orchestrator.diagnose_when_booted()
+        if not debug:
+            spinner.stop()
+        if diagnosis is None:
+            return 1
+        if _latest_boot_unknown(diagnosis):
+            _show_unknown_boot(diagnosis, args, project)
+            return 1
+
     # Analyze diagnosis results
     diagnosis['project'] = project
     boot_errors = diagnosis.get('boot_errors', [])
@@ -1174,6 +1224,7 @@ def handle_repair(args: argparse.Namespace) -> int:
         print(f"Repair: {args.instance_name} ({args.zone})")
         print("")
         print("  No boot issues found. Nothing to repair.")
+        _show_earlier_errors(diagnosis)
         print("  Run 'diagnose' for details.")
         return 0
 

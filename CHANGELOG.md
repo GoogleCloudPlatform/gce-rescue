@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `diagnose`: detect newer Linux kernel Oops and general protection fault message formats (#327)
+- `repair`: only errors of the latest boot are repaired. The serial console keeps the errors of earlier boots, and one that was already fixed could change the disk again while the real error stayed. When the latest boot has only just started, `repair` waits up to 2 minutes for its result, and changes nothing without one. `diagnose` lists errors of earlier boots separately, without fix commands. The crash kernel of kdump no longer counts as a new boot (#302)
 - `repair`: when the machine type change after an out-of-memory kill is interrupted, the next `repair` finishes it and starts the VM. Before, the VM stayed stopped (#265)
 - `rescue` / `repair`: a disk with a name of more than 41 characters now gets a safety snapshot too. When there is no usable snapshot, both say so and why; before, nothing was shown, or a failed snapshot was named as the backup. `restore` no longer takes the snapshot of a disk with a similar name, such as `web-data` for `web`, for the safety snapshot (#317)
 - `restore` / `repair`: when a `rescue` was interrupted before the original disk was attached again, nothing is changed and the saved progress is kept; the message says to run `rescue` and choose Continue or Rollback. Before, `restore` could take another data disk for the original disk and delete the progress (#297)
