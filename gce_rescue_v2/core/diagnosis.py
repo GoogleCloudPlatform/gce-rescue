@@ -234,7 +234,10 @@ KERNEL_VERSION_CATEGORIES = frozenset({'initramfs'})
 # Lines a Linux (or Windows) boot prints only once userspace is up. Used to
 # tell a finished boot from one that is still in progress or hung.
 BOOT_SUCCESS_MARKERS = [
-    r'Startup finished in',
+     # Ignore startup messages from user-session systemd processes.
+    r'(?m)^[ \t]*(?:\[[\d. ]+\][ \t]*)?'
+    r'(?:\[[ \t]*OK[ \t]*\][ \t]*)?'
+    r'(?:systemd\[1\]:[ \t]*)?Startup finished in',
     r'Reached target .*multi-user\.target',
     r'Started .*OpenBSD Secure Shell server',
     r'Started .*Google Compute Engine Startup Scripts',
