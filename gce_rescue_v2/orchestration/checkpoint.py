@@ -237,6 +237,8 @@ class CheckpointManager:
         self.vm_name = vm_name
         self.logger = logger
         self._current_session_id: Optional[str] = None
+        # Completed steps that could not be saved; written with the next one.
+        self._unsaved: List[CompletedOperation] = []
         # Why the last checkpoint found in metadata was not used, if it
         # was rejected; callers show this to the user.
         self.invalid_reason: Optional[str] = None
@@ -400,6 +402,9 @@ class CheckpointManager:
         """
         Update checkpoint after a successful operation step.
 
+        Never raises: the step itself worked, so a failed save must not
+        make the caller roll it back. The step is saved with the next one.
+
         Args:
             step: Step number that just completed (1-indexed)
             operation_name: Name of the completed operation
@@ -411,6 +416,12 @@ class CheckpointManager:
         """
         self._log_debug(f"Updating checkpoint: step={step}, operation={operation_name}")
 
+        self._unsaved.append(CompletedOperation(
+            name=operation_name,
+            step=step,
+            rollback_data=rollback_data or {}
+        ))
+
         # Load current checkpoint
         checkpoint = self.load_checkpoint()
         if not checkpoint:
@@ -421,13 +432,8 @@ class CheckpointManager:
         if checkpoint.session_id != self._current_session_id:
             self._log_error(f"Warning: Session ID mismatch: {checkpoint.session_id} vs {self._current_session_id}")
 
-        # Add completed operation
-        completed_op = CompletedOperation(
-            name=operation_name,
-            step=step,
-            rollback_data=rollback_data or {}
-        )
-        checkpoint.completed_operations.append(completed_op)
+        # Add completed operations
+        checkpoint.completed_operations.extend(self._unsaved)
         checkpoint.current_step = step
         checkpoint.updated_at = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
 
@@ -436,13 +442,18 @@ class CheckpointManager:
             checkpoint.context.update(context_updates)
 
         # Save updated checkpoint
-        metadata_dict, fingerprint = self._get_vm_metadata()
-        metadata_dict[CHECKPOINT_KEY] = checkpoint.to_json()
-
-        if not self._set_vm_metadata(metadata_dict, fingerprint):
+        try:
+            metadata_dict, fingerprint = self._get_vm_metadata()
+            metadata_dict[CHECKPOINT_KEY] = checkpoint.to_json()
+            saved = self._set_vm_metadata(metadata_dict, fingerprint)
+        except Exception as e:  # pylint: disable=broad-except
+            self._log_debug(f"Error saving checkpoint: {e}")
+            saved = False
+        if not saved:
             self._log_error("Warning: Failed to save checkpoint update to metadata")
             return False
 
+        self._unsaved = []
         return True
 
     def completed_step_item(self, step: int, operation_name: str,
@@ -478,6 +489,7 @@ class CheckpointManager:
         except ValueError as e:
             self._log_debug(f"Progress not saved with the step: {e}")
             return []
+        checkpoint.completed_operations.extend(self._unsaved)
         checkpoint.completed_operations.append(CompletedOperation(
             name=operation_name, step=step, rollback_data=rollback_data))
         checkpoint.current_step = step
@@ -532,20 +544,26 @@ class CheckpointManager:
         Returns:
             True if cleared successfully
         """
+        import time
+
         self._log_debug("Clearing checkpoint")
+        self._unsaved = []
 
-        try:
-            metadata_dict, fingerprint = self._get_vm_metadata()
-
-            if CHECKPOINT_KEY in metadata_dict:
+        error = "the metadata could not be written"
+        for attempt in range(self.MAX_RETRIES):
+            if attempt:
+                time.sleep(self.RETRY_DELAY * 2 ** attempt)
+            try:
+                metadata_dict, fingerprint = self._get_vm_metadata()
+                if CHECKPOINT_KEY not in metadata_dict:
+                    return True
                 del metadata_dict[CHECKPOINT_KEY]
-                return self._set_vm_metadata(metadata_dict, fingerprint)
-
-            return True
-
-        except Exception as e:
-            self._log_error(f"Warning: Failed to clear checkpoint: {e}")
-            return False
+                if self._set_vm_metadata(metadata_dict, fingerprint):
+                    return True
+            except Exception as e:  # pylint: disable=broad-except
+                error = str(e)
+        self._log_error(f"Warning: Failed to clear checkpoint: {error}")
+        return False
 
     def detect_incomplete(self, operation_type: str = None) -> Optional[CheckpointData]:
         """
