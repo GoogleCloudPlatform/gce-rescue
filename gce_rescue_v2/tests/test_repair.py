@@ -3128,7 +3128,12 @@ class TestWindowsBootVerificationWait:
         assert result['verified'] is True
         assert result['errors'] == []
 
-    def test_windows_steady_state_guest_agent_boot_ends_wait_early(self):
+    @pytest.mark.parametrize("previous_error", [
+        "", "Windows failed to start. Status: 0xc000000f\n",
+    ])
+    def test_windows_steady_state_guest_agent_boot_ends_wait_early(
+        self, previous_error
+    ):
         from gce_rescue_v2.orchestration.repair import WINDOWS_BOOT_WAIT_SECONDS
 
         compute = _make_compute()
@@ -3160,7 +3165,7 @@ class TestWindowsBootVerificationWait:
         # of port 2 (SAC/EMS). Merging port 2 after port 1 must not fool
         # latest_boot_completed() into treating port 2's BdsDxe header as a
         # subsequent unbooted cycle.
-        port2_sac = (
+        port2_sac = previous_error + (
             'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
             'BdsDxe: starting Boot0003 "Windows Boot Manager"\n'
             'UEFI: Attempting to start image.\n'

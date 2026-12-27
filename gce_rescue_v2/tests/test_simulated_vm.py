@@ -50,7 +50,6 @@ OUT_OF_MEMORY = (
     'oom-kill:constraint=CONSTRAINT_NONE,global_oom,task=java,pid=812\n'
     'Out of memory: Killed process 812 (java) total-vm:4096000kB\n')
 
-RESTORE_OVER_RESCUE = '#297: restore ignores an unfinished rescue'
 MACHINE_TYPE_INTERRUPTED = '#265: the VM stays stopped'
 
 
@@ -215,9 +214,7 @@ def test_interrupted_rescue_then_restore(gce, position):
     assert_restored(gce, before)
 
 
-@pytest.mark.parametrize('position', cases(
-    RESCUE_CALLS, dict.fromkeys(range(12, 15), RESTORE_OVER_RESCUE),
-    only=range(10, 19)))
+@pytest.mark.parametrize('position', cases(RESCUE_CALLS))
 def test_interrupted_rescue_then_restore_with_data_disk(
         gce_with_data_disk, position):
     """The data disk must not be taken for the original boot disk."""
@@ -227,8 +224,25 @@ def test_interrupted_rescue_then_restore_with_data_disk(
     gce.run('rescue', '--quiet')
 
     if gce.run('restore', '--quiet') != 0:
+        assert 'gce-rescue rescue' in gce.output
+        assert gce.calls == []
         assert gce.run('rescue', choice='1') == 0
         assert gce.run('restore', '--quiet') == 0
+    assert_restored(gce, before)
+
+
+@pytest.mark.parametrize('position', cases(RESCUE_CALLS, only=range(3, 16)))
+def test_interrupted_rescue_then_repair(gce_with_data_disk, position):
+    """Repair keeps the saved progress and offers to roll it back."""
+    gce = gce_with_data_disk
+    before = gce.vm_state()
+    gce.interrupt(position)
+    gce.run('rescue', '--quiet')
+    assert gce.run('repair', '--quiet') == 1
+    assert gce.calls == []
+
+    # '1' is Rollback here.
+    assert gce.run('repair', choice='1') == 0
     assert_restored(gce, before)
 
 

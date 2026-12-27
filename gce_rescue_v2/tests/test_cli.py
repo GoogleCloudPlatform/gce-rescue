@@ -1544,6 +1544,9 @@ class TestRepairIncompleteCheckpoint:
 class TestRescueRestoreQuietCheckpoint:
     """Interrupted-run detection in rescue and restore, including --quiet (#212)."""
 
+    # Restore looks for every operation: it must also find an unfinished rescue.
+    DETECTED = {'rescue': 'rescue', 'restore': None}
+
     @staticmethod
     def _checkpoint(operation):
         from gce_rescue_v2.orchestration.checkpoint import (
@@ -1652,7 +1655,7 @@ class TestRescueRestoreQuietCheckpoint:
         exit_code = self._handler(command)(_parse_args(command))
 
         assert exit_code == 1
-        assert calls['detect'] == [command]
+        assert calls['detect'] == [self.DETECTED[command]]
         assert calls['preflight'] == 0
         assert calls['rollback'] == 0
         assert calls['validate'] == 0
@@ -1682,7 +1685,7 @@ class TestRescueRestoreQuietCheckpoint:
         exit_code = self._handler(command)(_parse_args(command))
 
         assert exit_code == 0
-        assert calls['detect'] == [command]
+        assert calls['detect'] == [self.DETECTED[command]]
         assert calls['preflight'] == 1
         assert calls['validate'] == 1
         assert calls['execute'] == 1

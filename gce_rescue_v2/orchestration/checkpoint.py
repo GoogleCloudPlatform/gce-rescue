@@ -23,6 +23,11 @@ CHECKPOINT_KEY = 'gce-rescue-checkpoint'
 # Schema version for future compatibility
 CHECKPOINT_VERSION = 1
 
+# Rescue step that attaches the original disk to the rescue VM. After it the
+# VM is in rescue mode and can be restored; only the check of the disk mount
+# is left.
+RESCUE_ORIGINAL_ATTACHED_STEP = 8
+
 # Compute Engine's limits for one metadata value and for all of it.
 MAX_METADATA_VALUE_BYTES = 256 * 1024
 MAX_METADATA_TOTAL_BYTES = 512 * 1024
@@ -154,6 +159,15 @@ class CheckpointData:
         """Create from JSON string."""
         data = json.loads(json_str)
         return cls.from_dict(data)
+
+    def is_partial_rescue(self) -> bool:
+        """Whether this is a rescue that did not reach rescue mode yet.
+
+        Such a rescue has to be continued or rolled back; restore cannot
+        undo it.
+        """
+        return (self.operation == 'rescue'
+                and self.current_step < RESCUE_ORIGINAL_ATTACHED_STEP)
 
     def get_last_completed_operation(self) -> Optional[str]:
         """Get the name of the last completed operation."""
