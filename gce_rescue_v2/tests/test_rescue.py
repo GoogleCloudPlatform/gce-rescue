@@ -397,6 +397,27 @@ def test_rescue_async_snapshot_failure_required_aborts(stub_rescue, monkeypatch)
     assert orch.execute() is False
 
 
+@pytest.mark.parametrize("status", ["FAILED", "CREATING"])
+def test_rescue_unusable_required_snapshot_aborts(stub_rescue, monkeypatch,
+                                                  capsys, status):
+    """A required snapshot that never gets ready -> abort and say why."""
+    def _snapshot_execute(self, *args, **kwargs):
+        return OperationResult(
+            operation_name=self.name, success=True, message="OK",
+            rollback_data={"snapshot_name": "snap-123",
+                           "created_by_operation": True},
+        )
+    monkeypatch.setattr(CreateSnapshotOperation, "execute", _snapshot_execute)
+    monkeypatch.setattr(FakeSnapshots, "get",
+                        lambda self, **kwargs: _Exec({"status": status}))
+
+    config = RescueConfig(create_snapshot=True, require_snapshot=True,
+                          snapshot_timeout=0)
+    orch = _make_orch(config)
+    assert orch.execute() is False
+    assert "snapshot" in capsys.readouterr().err
+
+
 # ===================================================================
 # Checkpoint cleared after rollback
 # ===================================================================

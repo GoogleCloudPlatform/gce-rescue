@@ -176,8 +176,10 @@ class RescueOrchestrator:
         self.verification_succeeded = None
         self.verification_result = None  # Full OperationResult (timeout details, etc.)
 
-        # Snapshot name (set if snapshot created successfully)
+        # Snapshot name (None if there is no usable snapshot)
         self.snapshot_name = None
+        # Shown to the user when there is no snapshot, or none that is ready
+        self.snapshot_warning = None
 
         # Rescue disk name (set during execution)
         self.rescue_disk_name = None
@@ -417,6 +419,12 @@ class RescueOrchestrator:
                 'original_disk_size_gb',
                 self._resumed_context.get('previous_size_gb')
             )
+            # If saving the snapshot step failed, it was saved with the next
+            # one, but its name is not in the context.
+            for op in checkpoint.completed_operations:
+                if op.name == "Create Snapshot":
+                    self._resumed_context.setdefault(
+                        'snapshot_name', op.rollback_data.get('snapshot_name'))
 
         self._log_debug(f"Resume state set: continuing from step {self._resume_from_step + 1}")
 
@@ -775,6 +783,7 @@ class RescueOrchestrator:
                 self.state_tracker.add_operation("Create Snapshot", result.success, result.message, result.rollback_data, step_number=3)
 
                 if not result.success:
+                    self._no_snapshot(result.message)
                     if self.config.require_snapshot:
                         self._finish_progress(False, error=result.error)
                         self._rollback()
@@ -794,6 +803,9 @@ class RescueOrchestrator:
                 if self._resumed_context:
                     pending_snapshot_name = self._resumed_context.get('snapshot_name')
                     self.snapshot_name = pending_snapshot_name
+                    if self.config.create_snapshot and not self.snapshot_name:
+                        self._no_snapshot(
+                            "The interrupted run did not create one")
 
             # Step 4: Create rescue disk
             if not self._should_skip_step(4):
@@ -1023,45 +1035,19 @@ class RescueOrchestrator:
             # Wait for snapshot completion (if async mode) - not a numbered step
             if pending_snapshot_name and self.config.async_snapshot:
                 self._log_debug("Waiting for async snapshot to complete...")
-                snapshot_start_time = time.time()
-                snapshot_timeout = self.config.snapshot_timeout
-
-                while True:
-                    elapsed = time.time() - snapshot_start_time
-                    if elapsed > snapshot_timeout:
-                        self._log_debug(f"Snapshot timeout after {snapshot_timeout}s")
-                        if self.config.require_snapshot:
-                            self._log_error("Snapshot required but timed out. Aborting.")
-                            self._rollback()
-                            return False
-                        else:
-                            self._log_debug("Continuing without verified snapshot.")
-                            break
-
-                    try:
-                        snapshot = self.compute.snapshots().get(
-                            project=self.project,
-                            snapshot=pending_snapshot_name
-                        ).execute()
-
-                        status = snapshot.get('status', 'UNKNOWN')
-
-                        if status == 'READY':
-                            self._log_debug(f"Snapshot ready: {pending_snapshot_name}")
-                            break
-                        elif status == 'FAILED':
-                            self._log_debug(f"Snapshot failed: {pending_snapshot_name}")
-                            if self.config.require_snapshot:
-                                self._rollback()
-                                return False
-                            break
-                        else:
-                            # Still creating, show progress
-                            self._log_debug(f"Snapshot status: {status} ({elapsed:.0f}s)")
-                    except Exception as e:
-                        self._log_debug(f"Checking snapshot... ({elapsed:.0f}s)")
-
-                    time.sleep(5)
+                result = create_snapshot.wait_until_ready(
+                    pending_snapshot_name, self.original_disk_name,
+                    self.config.snapshot_timeout
+                )
+                if not result.success:
+                    if result.details['timed_out']:
+                        self.snapshot_warning = result.message
+                    else:
+                        self._no_snapshot(result.message)
+                    if self.config.require_snapshot:
+                        self._finish_progress(False, error=result.error)
+                        self._rollback()
+                        return False
 
             # Resize original boot disk if requested (e.g. disk_full repair)
             # Runs after the safety snapshot is ready and before attaching the
@@ -1529,6 +1515,11 @@ else
 fi
 """
 
+    def _no_snapshot(self, reason: str) -> None:
+        """Remember, for the user, that this rescue has no backup."""
+        self.snapshot_name = None
+        self.snapshot_warning = f"No usable backup snapshot. {reason}"
+
     def _rollback(self):
         """Rollback all operations."""
         if self._resume_from_step:
@@ -1542,6 +1533,8 @@ fi
             self.state_tracker, self.operations_map,
             label_for=self._rollback_label
         )
+        if "Create Snapshot" not in self.rollback_handler.failed_rollbacks:
+            self.snapshot_name = None  # deleted by the rollback
 
         # After a failed rollback the saved progress is what the next run
         # needs to finish it.

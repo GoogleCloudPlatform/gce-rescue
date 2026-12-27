@@ -24,6 +24,7 @@ position within the command (1 is its first request):
     gce.fail('start')                            # the operation ends in error
     gce.outage(after='delete rescue-disk')       # the VM cannot be read
     gce.denied.add('compute.disks.use')          # the permission is missing
+    gce.snapshot_status = 'FAILED'               # how new snapshots end
 """
 
 import contextlib
@@ -150,6 +151,7 @@ class SimulatedGCE:
         self.console_fault = ''
         self.serial = ''
         self.snapshots: Dict[str, Dict[str, Any]] = {}
+        self.snapshot_status = 'READY'
         self._faults: List[_Fault] = []
         self._operations: Dict[str, Dict[str, Any]] = {}
         self._request_ids: Dict[str, str] = {}
@@ -211,7 +213,8 @@ class SimulatedGCE:
                 mock.patch('gce_rescue_v2.cli.VersionChecker'):
             yield self
 
-    def run(self, command: str, *flags: str, choice: str = '1') -> int:
+    def run(self, command: str, *flags: str, choice: str = '1',
+            finish: str = 'y') -> int:
         """Run a gce-rescue command and return its exit code.
 
         What it printed is in `output`, the requests it made in `calls` and
@@ -222,12 +225,14 @@ class SimulatedGCE:
             flags: Extra command line flags.
             choice: Answer when saved progress is found: '1' continue,
                 '2' roll back, '3' abort.
+            finish: Answer to finishing an interrupted machine type change.
         """
         from gce_rescue_v2.cli import main
 
         self.answers = {'Enter your choice': choice,
                         'Type the disk name': self.boot_disk,
-                        'continue (y/N)': 'y'}
+                        'continue (y/N)': 'y',
+                        'Finish the change': finish}
         self.calls = []
         self.questions = []
         argv = ['gce-rescue', command, VM, f'--zone={ZONE}',
@@ -479,7 +484,12 @@ class SimulatedGCE:
 
     def _snapshots_list(self, name, query, payload):
         self._need('compute.snapshots.list')
-        return {'items': list(self.snapshots.values())}
+        prefix = re.fullmatch(r'name:([a-z0-9-]+)\*', query.get('filter', ''))
+        if not prefix:
+            self._unsupported = f"snapshot filter {query.get('filter')!r}"
+            raise ApiError(400, 'Invalid filter')
+        return {'items': [snapshot for name, snapshot in self.snapshots.items()
+                          if name.startswith(prefix.group(1))]}
 
     def _snapshots_delete(self, name, query, payload):
         self._need('compute.snapshots.delete')
@@ -537,7 +547,7 @@ class SimulatedGCE:
 
         def effect():
             self.snapshots[payload['name']] = {
-                'name': payload['name'], 'status': 'READY',
+                'name': payload['name'], 'status': self.snapshot_status,
                 'description': payload.get('description', ''),
                 'sourceDisk': disk['selfLink'], 'sourceDiskId': disk['id'],
             }

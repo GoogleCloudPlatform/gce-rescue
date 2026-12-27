@@ -9,7 +9,9 @@ import logging
 
 from googleapiclient.errors import HttpError
 
-from ..core.diagnosis import analyze_serial_output, DiagnosisResult
+from ..core.diagnosis import (
+    analyze_serial_output, DiagnosisResult, merge_windows_serial_output,
+)
 from ..utils.os_detection import (
     detect_os_type, detect_os_flavor, detect_architecture, detect_license_type,
 )
@@ -191,7 +193,8 @@ class DiagnoseOperation(BaseOperation):
             )
 
     def _fetch_serial_output(self, compute, vm_name: str,
-                             os_type: str = 'unknown') -> str:
+                             os_type: str = 'unknown',
+                             vm_status: str = 'UNKNOWN') -> str:
         """Fetch raw serial console output from the VM.
 
         Windows boot-manager / EMS (SAC) error screens surface on serial
@@ -212,6 +215,7 @@ class DiagnoseOperation(BaseOperation):
             vm_name: Name of the VM.
             os_type: Detected OS type; 'windows' or 'unknown' triggers the
                 port-2 merge.
+            vm_status: Only running VMs can clear earlier boot errors.
 
         Returns:
             Raw serial output string (port 1, plus port 2 for Windows /
@@ -249,8 +253,9 @@ class DiagnoseOperation(BaseOperation):
                 self._log_debug(
                     f"Retrieved {len(port2_output)} bytes from port 2"
                 )
-                if port2_output:
-                    serial_output = f"{serial_output}\n{port2_output}"
+                serial_output = merge_windows_serial_output(
+                    serial_output, port2_output, vm_status
+                )
             except Exception as e:
                 # Port 2 may be unavailable or the fetch may fail transiently
                 # (HTTP error, socket timeout, connection reset, SSL/token
@@ -342,7 +347,7 @@ class DiagnoseOperation(BaseOperation):
         """
         try:
             serial_output = self._fetch_serial_output(
-                compute, vm_name, os_type
+                compute, vm_name, os_type, vm_status
             )
         except HttpError as e:
             error_msg = extract_error_message(e)
@@ -473,7 +478,7 @@ class DiagnoseOperation(BaseOperation):
 
         while True:
             serial_output = self._fetch_serial_output(
-                compute, vm_name, os_type
+                compute, vm_name, os_type, vm_status
             )
             diagnosis_dict = self._analyze_serial(
                 serial_output, vm_name, vm_status,

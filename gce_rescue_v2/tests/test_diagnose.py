@@ -1,6 +1,7 @@
 """Tests for DiagnoseOperation: serial console analysis, error handling, edge cases."""
 
 import logging
+import time
 from unittest.mock import Mock, patch, MagicMock
 
 import pytest
@@ -2928,6 +2929,34 @@ class TestCryptDetection:
         names = [e['name'] for e in data['boot_errors']]
         assert 'crypt_unlock_wait' in names
 
+    @pytest.mark.parametrize('last_line, waiting', [
+        ('', True),
+        ('[  OK  ] Finished Cryptography Setup for luks-2f4c8e11.\n', False),
+    ], ids=['waiting', 'finished'])
+    def test_crypt_start_job_large_console(self, last_line, waiting):
+        """A 1 MB console of spinner lines used to take minutes."""
+        spinner = (
+            "[ ***  ] A start job is running for Cryptography Setup for "
+            "luks-2f4c8e11 (1min 30s / no limit)\n"
+        )
+        serial = spinner * (1_000_000 // len(spinner)) + last_line
+        start = time.monotonic()
+        data = _diagnose(serial)
+        assert time.monotonic() - start < 30
+        names = [e['name'] for e in data['boot_errors']]
+        assert ('crypt_unlock_wait' in names) == waiting
+
+    def test_crypt_start_job_after_other_spinner_on_one_line(self):
+        serial = (
+            "[ ***  ] A start job is running for Raise network interfaces "
+            "(5s / 5min)\r"
+            "[  *** ] A start job is running for Cryptography Setup for "
+            "luks-2f4c8e11 (6s / no limit)\n"
+        )
+        data = _diagnose(serial)
+        assert [e['detected_pattern'] for e in data['boot_errors']] == [
+            'A start job is running for Cryptography Setup for luks']
+
     def test_benign_start_job_not_flagged(self):
         """FP guard: 'A start job is running for' is a benign transient on
         every boot -- it must ONLY match when bound to crypt/LUKS wording,
@@ -5257,6 +5286,34 @@ class TestDiagnoseWindowsSerialPort2:
         )
         names = [e['name'] for e in result.rollback_data['boot_errors']]
         assert 'windows_boot_manager_failed_to_start' in names
+
+    @pytest.mark.parametrize("case, expected", [
+        ("recovered", "healthy"),
+        ("still_booting", "boot_errors_detected"),
+        ("failed_again", "boot_errors_detected"),
+        ("stopped", "boot_errors_detected"),
+    ])
+    def test_windows_previous_port2_error(self, case, expected):
+        """Only a completed new boot can clear the old EMS error."""
+        banner = 'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+        ready = "GCEGuestAgent: GCE Agent Started\n"
+        error = "Windows failed to start. Status: 0xc000000f\n"
+        port1 = banner + ready
+        port2 = error + banner + "SAC>\n"
+        if case == "still_booting":
+            port1 += "UEFI: Attempting to start image.\n" + banner
+        if case == "failed_again":
+            port2 += error
+        status = "TERMINATED" if case == "stopped" else "RUNNING"
+        compute = _make_dual_port_compute(
+            dict(_WINDOWS_VM_INFO, status=status), port1=port1, port2=port2
+        )
+        op = DiagnoseOperation(compute, 'proj', 'zone-a', _make_logger())
+
+        data = op.execute('test-vm').rollback_data
+
+        assert data['diagnosis_status'] == expected
+        assert bool(data['boot_errors']) == (case != "recovered")
 
     def test_linux_fetches_port_1_only(self):
         """Linux VM must not request serial port 2 (no regression)."""

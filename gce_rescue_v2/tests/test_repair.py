@@ -2311,6 +2311,7 @@ class TestRepairMountFailure:
         mock_rescue = MagicMock()
         mock_rescue.execute.return_value = True
         mock_rescue.snapshot_name = 'pre-rescue-boot-123'
+        mock_rescue.snapshot_warning = 'Could not confirm it'
         mock_rescue.verification_succeeded = False  # Mount failed
 
         with patch.object(orch, '_init_progress'):
@@ -2322,6 +2323,7 @@ class TestRepairMountFailure:
         assert result['status'] == 'mount_failed'
         assert result['fixed_count'] == 0
         assert result['snapshot_name'] == 'pre-rescue-boot-123'
+        assert result['snapshot_warning'] == 'Could not confirm it'
 
     def test_mount_failed_timeout_message_includes_duration(self):
         """When verification timed out, the error must say so with the
@@ -2467,6 +2469,7 @@ class TestRepairRestoreFailure:
         mock_rescue = MagicMock()
         mock_rescue.execute.return_value = True
         mock_rescue.snapshot_name = 'pre-rescue-boot-123'
+        mock_rescue.snapshot_warning = 'Could not confirm it'
         mock_rescue.verification_succeeded = True
 
         mock_restore = MagicMock()
@@ -2482,6 +2485,7 @@ class TestRepairRestoreFailure:
         assert result['status'] == 'restore_failed'
         assert result['fixed_count'] == 1  # Fix was applied
         assert result['snapshot_name'] == 'pre-rescue-boot-123'
+        assert result['snapshot_warning'] == 'Could not confirm it'
 
 
 # ---------------------------------------------------------------------------
@@ -2609,6 +2613,35 @@ class TestFindRescueSnapshot:
         compute = _make_compute(vm_info=vm_info)
         compute.snapshots.return_value.list.return_value.execute.return_value = {
             'items': []
+        }
+        orch = RepairOrchestrator(
+            compute, 'proj', 'zone-a', 'vm-1', logger=_make_logger()
+        )
+        orch._create_tracked_client = lambda label: compute
+
+        assert orch._find_rescue_snapshot() is None
+
+    def test_failed_snapshot_returns_none(self):
+        """The newest one failed, and an older one is of an earlier rescue."""
+        vm_info = {
+            'status': 'RUNNING',
+            'disks': [],
+            'metadata': {
+                'items': [
+                    {'key': 'rescue-original-disk', 'value': 'boot-disk'},
+                ],
+                'fingerprint': 'abc'
+            },
+        }
+        compute = _make_compute(vm_info=vm_info)
+        listing = compute.snapshots.return_value.list.return_value
+        listing.execute.return_value = {
+            'items': [
+                {'name': 'pre-rescue-boot-disk-1111111111', 'status': 'READY',
+                 'creationTimestamp': '2025-01-01T00:00:00Z'},
+                {'name': 'pre-rescue-boot-disk-2222222222', 'status': 'FAILED',
+                 'creationTimestamp': '2025-01-02T00:00:00Z'},
+            ]
         }
         orch = RepairOrchestrator(
             compute, 'proj', 'zone-a', 'vm-1', logger=_make_logger()
@@ -2998,7 +3031,7 @@ class TestDiskFullRepair:
                    return_value=fake_orch):
             rc = handle_repair(args)
 
-        assert rc == 0
+        assert rc == 1
         fake_orch.execute.assert_not_called()
         out = capsys.readouterr().out
         assert 'requires explicit --resize-disk-gb' in out
@@ -3095,7 +3128,12 @@ class TestWindowsBootVerificationWait:
         assert result['verified'] is True
         assert result['errors'] == []
 
-    def test_windows_steady_state_guest_agent_boot_ends_wait_early(self):
+    @pytest.mark.parametrize("previous_error", [
+        "", "Windows failed to start. Status: 0xc000000f\n",
+    ])
+    def test_windows_steady_state_guest_agent_boot_ends_wait_early(
+        self, previous_error
+    ):
         from gce_rescue_v2.orchestration.repair import WINDOWS_BOOT_WAIT_SECONDS
 
         compute = _make_compute()
@@ -3127,7 +3165,7 @@ class TestWindowsBootVerificationWait:
         # of port 2 (SAC/EMS). Merging port 2 after port 1 must not fool
         # latest_boot_completed() into treating port 2's BdsDxe header as a
         # subsequent unbooted cycle.
-        port2_sac = (
+        port2_sac = previous_error + (
             'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
             'BdsDxe: starting Boot0003 "Windows Boot Manager"\n'
             'UEFI: Attempting to start image.\n'

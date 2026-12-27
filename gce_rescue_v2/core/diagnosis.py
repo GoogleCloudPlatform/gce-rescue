@@ -359,6 +359,30 @@ def _fstab_subject(text: str) -> str:
     return ''
 
 
+# No path after 'Dependency failed for': that rule stores only 'for /d'.
+_FAILED_MOUNT_RE = re.compile(
+    r'Failed to mount (/\S*?)[.:]?(?:\s|$)'
+    r'|(?:Failed to mount|Dependency failed for) ([^\s/]+\.mount)\b',
+    re.IGNORECASE)
+
+
+def failed_mount_point(detected_pattern: str) -> str:
+    """Mount point that the fstab repair can look for, '' if none.
+
+    The root, kernel file systems, snaps and the initrd's /sysroot are not
+    disk entries of fstab. Other characters are refused by the repair script.
+    """
+    match = _FAILED_MOUNT_RE.search(detected_pattern)
+    if not match:
+        return ''
+    path = match.group(1) or _fstab_subject(match.group(2))
+    if (f'{path}/'.startswith(('//', '/dev/', '/proc/', '/snap/', '/sys/',
+                               '/sysroot/'))
+            or not re.fullmatch(r'/[A-Za-z0-9/_.:@+=,-]+', path)):
+        return ''
+    return path
+
+
 def _select_matches(pattern_def, text: str, boot_start: int):
     """Pick the match(es) that represent a pattern definition.
 
@@ -426,6 +450,19 @@ def latest_boot_completed(serial_output: str) -> bool:
     tail = latest_boot_output(serial_output)
     return any(re.search(marker, tail, re.IGNORECASE)
                for marker in BOOT_SUCCESS_MARKERS)
+
+
+def merge_windows_serial_output(port1: str, port2: str, vm_status: str) -> str:
+    """Combine the two console histories without dating EMS errors by port."""
+    if not port2:
+        return port1
+    # Port 2 has its own boot boundaries. Keep all its evidence unless
+    # port 1 confirms the latest boot completed and port 2 shows a new
+    # boot after the error. Without a boundary latest_boot_output keeps
+    # the whole buffer, including a potentially current failure.
+    if vm_status == 'RUNNING' and latest_boot_completed(port1):
+        port2 = latest_boot_output(port2)
+    return f"{port1}\n{port2}"
 
 
 # OOM kill evidence: the kill line ('Memory cgroup out of memory: Killed

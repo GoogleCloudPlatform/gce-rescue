@@ -672,6 +672,110 @@ def test_linux_startup_script_untouched_on_windows_rescue():
 
 
 # ===================================================================
+# Only the keys that this rescue set are removed (#324)
+# ===================================================================
+
+def _merge(before, rescue_items, record_keys=()):
+    op = SetMetadataOperation(FakeCompute(), "p", "z", None)
+    return op._merge_with_backup(before, rescue_items, record_keys)
+
+
+@pytest.mark.parametrize("rescue_items, other_key", [
+    (_RESCUE_ITEMS, "windows-startup-script-ps1"),
+    (_WINDOWS_RESCUE_ITEMS, "startup-script"),
+])
+@pytest.mark.parametrize("attempts", [1, 2])
+def test_script_of_the_other_os_survives_restore(rescue_items, other_key, attempts):
+    items = [{"key": other_key, "value": "user script"}]
+    for _ in range(attempts):  # 2: the rescue was interrupted and continued
+        items = _merge(items, rescue_items)
+
+    assert _clean_metadata(items) == {other_key: "user script"}
+
+
+@pytest.mark.parametrize("os_type", [None, "", "plan9"])
+def test_both_scripts_removed_when_rescued_os_is_unknown(os_type):
+    """rescue's own script must never stay on the restored VM."""
+    items = [
+        {"key": "rescue-mode", "value": "12345"},
+        {"key": "startup-script", "value": "script"},
+        {"key": "windows-startup-script-ps1", "value": "script"},
+        {"key": "ssh-keys", "value": "user:key"},
+    ]
+    if os_type is not None:
+        items.append({"key": "rescue-os-type", "value": os_type})
+
+    assert _clean_metadata(items) == {"ssh-keys": "user:key"}
+
+
+class _MetadataServer:
+    """Compute client that keeps the metadata of one VM."""
+
+    def __init__(self, items):
+        self.items = dict(items)
+
+    def instances(self):
+        return self
+
+    def get(self, **_):
+        return self._request({"metadata": {"fingerprint": "fp", "items": [
+            {"key": k, "value": v} for k, v in self.items.items()]}})
+
+    def setMetadata(self, body, **_):
+        self.items = _as_map(body["items"])
+        return self._request({"name": "op"})
+
+    @staticmethod
+    def _request(result):
+        return type("Request", (), {"execute": lambda self: result})()
+
+
+def _rescue_then_roll_back(before, during, rescue_items=_RESCUE_ITEMS,
+                           record_keys=(), forget_changed_keys=False):
+    """Set the rescue metadata, let the user change it, and roll back."""
+    server = _MetadataServer(before)
+    op = SetMetadataOperation(server, "p", "z", None)
+    op._wait_for_operation = lambda *a, **k: True
+    result = op.execute("vm", rescue_items, record_keys=record_keys)
+    assert result.success
+    if forget_changed_keys:
+        result.rollback_data.pop("changed_keys", None)
+    server.items.update(during)
+    assert op.rollback(result.rollback_data) is True
+    return server.items
+
+
+def test_rollback_restores_only_what_rescue_changed():
+    before = {"startup-script": "user script", "startup-script-url": "gs://b/s.sh",
+              "owner": "me"}
+
+    after = _rescue_then_roll_back(
+        before, during={"ssh-keys": "user:key", "owner": "you"})
+
+    assert after == {**before, "ssh-keys": "user:key", "owner": "you"}
+
+
+@pytest.mark.parametrize("before", [{}, {"windows-keys": "alice"}])
+def test_rollback_removes_the_rescue_admin_key(before):
+    """reset-windows-password changes windows-keys after rescue recorded it."""
+    after = _rescue_then_roll_back(
+        before, during={"windows-keys": "alice, rescue_admin"},
+        rescue_items=_WINDOWS_RESCUE_ITEMS, record_keys=["windows-keys"])
+
+    assert after == before
+
+
+def test_rollback_of_a_run_saved_by_an_older_version():
+    """No changed_keys: the metadata from before the rescue is written back."""
+    before = {"startup-script": "user script", "owner": "me"}
+
+    after = _rescue_then_roll_back(before, during={"ssh-keys": "user:key"},
+                                   forget_changed_keys=True)
+
+    assert after == before
+
+
+# ===================================================================
 # Original boot attachment on restore (#170)
 # ===================================================================
 

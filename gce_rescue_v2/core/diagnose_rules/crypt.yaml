@@ -40,7 +40,11 @@ patterns:
       # would let an early spinner line far from the completion line keep
       # firing on healthy-but-stopped VMs (TERMINATED skips boot-success
       # suppression entirely).
-      - 'A start job is running for [^\n]*(?:crypt|luks)(?![\s\S]*?(?:(?:Started|Finished) [^\n]*Cryptography Setup|Found device [^\n]*(?:crypt|luks|mapper)))'
+      # The lookahead also stops at the next crypt/luks spinner, so only the
+      # last one is checked against the rest of the buffer. Without that, the
+      # time grows with the square of the console size. The same goes for
+      # several spinners on one line, so a match never runs into the next one.
+      - 'A start job is running for (?:(?!A start job)[^\n])*(?:crypt|luks)(?![\s\S]*?(?:A start job is running for (?:(?!A start job)[^\n])*(?:crypt|luks)|(?:Started|Finished) [^\n]*Cryptography Setup|Found device [^\n]*(?:crypt|luks|mapper)))'
     fixes:
       - "The start job is waiting for an encrypted device to be unlocked - connect to the interactive serial console to supply the passphrase: gcloud compute connect-to-serial-port VM_NAME --zone=ZONE"
       - "If the underlying device is gone (deleted disk), remove its /etc/crypttab and /etc/fstab entries via rescue mode (the entries are readable even though the data is not)"
