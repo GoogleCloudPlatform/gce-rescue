@@ -5252,6 +5252,34 @@ class TestDiagnoseWindowsSerialPort2:
         names = [e['name'] for e in result.rollback_data['boot_errors']]
         assert 'windows_boot_manager_failed_to_start' in names
 
+    @pytest.mark.parametrize("case, expected", [
+        ("recovered", "healthy"),
+        ("still_booting", "boot_errors_detected"),
+        ("failed_again", "boot_errors_detected"),
+        ("stopped", "boot_errors_detected"),
+    ])
+    def test_windows_previous_port2_error(self, case, expected):
+        """Only a completed new boot can clear the old EMS error."""
+        banner = 'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+        ready = "GCEGuestAgent: GCE Agent Started\n"
+        error = "Windows failed to start. Status: 0xc000000f\n"
+        port1 = banner + ready
+        port2 = error + banner + "SAC>\n"
+        if case == "still_booting":
+            port1 += "UEFI: Attempting to start image.\n" + banner
+        if case == "failed_again":
+            port2 += error
+        status = "TERMINATED" if case == "stopped" else "RUNNING"
+        compute = _make_dual_port_compute(
+            dict(_WINDOWS_VM_INFO, status=status), port1=port1, port2=port2
+        )
+        op = DiagnoseOperation(compute, 'proj', 'zone-a', _make_logger())
+
+        data = op.execute('test-vm').rollback_data
+
+        assert data['diagnosis_status'] == expected
+        assert bool(data['boot_errors']) == (case != "recovered")
+
     def test_linux_fetches_port_1_only(self):
         """Linux VM must not request serial port 2 (no regression)."""
         serial = (

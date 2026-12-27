@@ -178,6 +178,9 @@ class RestoreOrchestrator:
         # The VM runs from its original disk again. From here on nothing is
         # rolled back: only cleaning up is left.
         self._vm_restored = False
+        # Only a checkpoint of this restore is removed, never one that an
+        # interrupted rescue left (#297).
+        self._has_checkpoint = False
 
     def _init_progress(self):
         """Initialize spinner with phases display."""
@@ -487,6 +490,7 @@ class RestoreOrchestrator:
                     total_steps=total_checkpoint_steps,
                     context=self._get_checkpoint_context()
                 )
+                self._has_checkpoint = True
 
             # Create operations
             stop_vm = StopVMOperation(self.compute, self.project, self.zone, self.logger)
@@ -1134,7 +1138,8 @@ class RestoreOrchestrator:
         # After a failed rollback the saved progress is what the next run
         # needs to finish it.
         if rollback_success:
-            self.checkpoint_manager.clear_checkpoint()
+            if self._has_checkpoint:
+                self.checkpoint_manager.clear_checkpoint()
         else:
             self._log_error("")
             self._log_error("=" * 60)

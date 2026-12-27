@@ -169,6 +169,20 @@ def _print_quiet_checkpoint_block(checkpoint: CheckpointData, command: str,
     print(f"  $ gce-rescue {checkpoint.operation} {vm_name} {flags}", file=file)
 
 
+def _print_partial_rescue(checkpoint: CheckpointData, vm_name: str, zone: str,
+                          project: str) -> None:
+    """Explain that restore cannot undo a rescue that was interrupted."""
+    print(f"{error_prefix()} The rescue of instance [{vm_name}] was interrupted"
+          f" after {safe_text(checkpoint.current_step)} of"
+          f" {safe_text(checkpoint.total_steps)} steps, so there is nothing to"
+          f" restore yet. Nothing was changed.", file=sys.stderr)
+    print("", file=sys.stderr)
+    print("Run rescue and choose Continue to finish it, or Rollback to undo"
+          " it:", file=sys.stderr)
+    print(f"  $ gce-rescue rescue {vm_name} --zone={zone} --project={project}",
+          file=sys.stderr)
+
+
 def _confirm_disk(question: str, details: List[str], name: str) -> bool:
     """Ask the operator about a disk gce-rescue could not confirm.
 
