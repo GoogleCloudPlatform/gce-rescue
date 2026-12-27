@@ -52,6 +52,7 @@ from ..operations import (
     StopVMOperation,
 )
 from ..utils.colors import green, red
+from ..utils.snapshots import find_safety_snapshots
 from ..utils.os_detection import (
     detect_boot_mode, detect_os_flavor, managed_by_mig,
 )
@@ -960,6 +961,7 @@ class RepairOrchestrator:
                 }
 
             snapshot_name = rescue.snapshot_name
+            snapshot_warning = getattr(rescue, 'snapshot_warning', None)
 
             # Phase 2: Parse repair results from serial console
             self._update_progress("Repair")
@@ -1051,6 +1053,7 @@ class RepairOrchestrator:
                     'status': 'mount_failed', 'fixed_count': 0,
                     'fix_lines': [], 'error': 'Disk mount did not complete',
                     'snapshot_name': snapshot_name,
+                    'snapshot_warning': snapshot_warning,
                     'duration_seconds': time.time() - start_time
                 }
 
@@ -1085,6 +1088,7 @@ class RepairOrchestrator:
                     'fix_lines': repair_results.get('fix_lines', []),
                     'error': 'Restore phase failed',
                     'snapshot_name': snapshot_name,
+                    'snapshot_warning': snapshot_warning,
                     'duration_seconds': time.time() - start_time
                 }
 
@@ -1093,6 +1097,7 @@ class RepairOrchestrator:
             # Post-restore boot verification
             boot_check = self._verify_boot_after_repair(categories)
             repair_results['snapshot_name'] = snapshot_name
+            repair_results['snapshot_warning'] = snapshot_warning
             repair_results['duration_seconds'] = time.time() - start_time
             repair_results['boot_verified'] = boot_check.get('verified')
             repair_results['boot_errors_after'] = boot_check.get('errors', [])
@@ -1112,11 +1117,10 @@ class RepairOrchestrator:
         """Find the pre-rescue snapshot name from VM metadata.
 
         During rescue, the original disk name is stored in metadata as
-        'rescue-original-disk'. Snapshots follow the naming pattern
-        'pre-rescue-{disk_name}-{timestamp}'.
+        'rescue-original-disk'; utils.snapshots finds its snapshots.
 
         Returns:
-            Snapshot name if found, None otherwise.
+            Name of the newest snapshot, None if there is none or it failed.
         """
         try:
             compute = self._create_tracked_client(self._ua('snapshot-lookup'))
@@ -1135,20 +1139,16 @@ class RepairOrchestrator:
                 self._log_debug("No rescue-original-disk in metadata")
                 return None
 
-            # Find matching snapshot (most recent first)
-            snapshots = compute.snapshots().list(
-                project=self.project,
-                filter=f'name:pre-rescue-{original_disk}-*'
-            ).execute()
-
-            items = snapshots.get('items', [])
-            if not items:
-                self._log_debug(f"No snapshots found matching pre-rescue-{original_disk}-*")
+            snapshots = find_safety_snapshots(
+                compute, self.project, self.zone, original_disk)
+            if not snapshots:
+                self._log_debug(f"No safety snapshot of {original_disk} found")
                 return None
 
-            # Return the most recent one (highest timestamp suffix)
-            items.sort(key=lambda s: s.get('creationTimestamp', ''), reverse=True)
-            name = items[0].get('name')
+            name = snapshots[0].get('name')
+            if snapshots[0].get('status') == 'FAILED':
+                self._log_debug(f"Rescue snapshot {name} failed")
+                return None
             self._log_debug(f"Found rescue snapshot: {name}")
             return name
 
