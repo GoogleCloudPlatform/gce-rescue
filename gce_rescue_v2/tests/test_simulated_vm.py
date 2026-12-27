@@ -9,6 +9,7 @@ one pass, the suite fails until its entry is removed here.
 
 import copy
 import re
+import time
 
 import pytest
 
@@ -50,7 +51,8 @@ OUT_OF_MEMORY = (
     'oom-kill:constraint=CONSTRAINT_NONE,global_oom,task=java,pid=812\n'
     'Out of memory: Killed process 812 (java) total-vm:4096000kB\n')
 
-MACHINE_TYPE_INTERRUPTED = '#265: the VM stays stopped'
+MACHINE_TYPE_CALLS = ['setMetadata', 'stop', 'setMachineType', 'start',
+                      'setMetadata']
 
 
 def known_failure(reason):
@@ -159,13 +161,22 @@ def test_repair_fstab(gce):
     assert gce.vm_state() == before
 
 
+def test_repair_fstab_without_target_does_not_stop_the_vm(gce):
+    gce.console_fault = 'systemd[1]: Failed to mount Data Disk.\n'
+    gce.reboot()
+
+    assert gce.run('repair', '--quiet') == 1
+    assert gce.calls == []
+    assert 'could not identify specific fstab entries' in gce.output
+
+
 def test_repair_out_of_memory(gce):
     expected = dict(gce.vm_state(), machineType='e2-medium')
     gce.console_fault = OUT_OF_MEMORY
     gce.reboot()
     # The machine type changed but the model still reports the fault.
     assert gce.run('repair', '--quiet', '--machine-type=e2-medium') == 1
-    assert gce.calls == ['stop', 'setMachineType', 'start']
+    assert gce.calls == MACHINE_TYPE_CALLS
     assert gce.vm_state() == expected
 
 
@@ -175,6 +186,72 @@ def test_quiet_repair_in_rescue_mode(rescued):
     assert rescued.calls == []
     assert 'gce-rescue repair vm-1 --zone=us-central1-a --project=test-project' in rescued.output
     assert 'gce-rescue restore vm-1 --zone=us-central1-a --project=test-project' in rescued.output
+
+
+# --- metadata of the user (#324) ---------------------------------------------
+
+def add_ssh_key(gce):
+    """The user adds an SSH key to the VM's metadata."""
+    gce.vm['metadata']['items'].append(
+        {'key': 'ssh-keys', 'value': 'me:ssh-ed25519 AAAA'})
+    gce.vm['metadata']['fingerprint'] += '-ssh'
+
+
+def with_ssh_key(before):
+    return dict(before, metadata=dict(
+        before['metadata'], **{'ssh-keys': 'me:ssh-ed25519 AAAA'}))
+
+
+def test_restore_keeps_the_script_of_the_other_os():
+    gce = SimulatedGCE(metadata=dict(
+        METADATA, **{'windows-startup-script-ps1': 'Write-Host mine'}))
+    with gce.active():
+        before = gce.vm_state()
+        assert gce.run('rescue', '--quiet') == 0
+        assert gce.run('restore', '--quiet') == 0
+        assert gce.vm_state() == before
+
+
+# From the request that sets the rescue metadata on.
+@pytest.mark.parametrize('position', cases(
+    RESCUE_CALLS, only=range(12, 17)))
+def test_rescue_roll_back_keeps_a_key_added_since(gce, position):
+    before = gce.vm_state()
+    gce.interrupt(position)
+    gce.run('rescue', '--quiet')
+    add_ssh_key(gce)
+
+    assert gce.run('rescue', choice='2') == 0
+    assert_restored(gce, with_ssh_key(before))
+
+
+def test_failed_rescue_rolls_back_the_metadata_of_an_earlier_attempt():
+    """Too much metadata to save the progress in the same request."""
+    gce = SimulatedGCE(metadata=dict(METADATA, large='x' * 200_000,
+                                     larger='y' * 200_000))
+    with gce.active():
+        before = gce.vm_state()
+        gce.interrupt(12)  # the rescue metadata is set, but not saved
+        assert gce.run('rescue', '--quiet') == 130
+        assert 'rescue-mode' in gce.metadata()
+
+        gce.fail('start')
+        assert gce.run('rescue', choice='1') == 1
+        assert_restored(gce, before)
+
+
+@pytest.mark.parametrize('position', cases(
+    RESTORE_CALLS, only=range(10, 13)))
+def test_restore_roll_back_keeps_a_key_added_since(rescued, position):
+    rescued.interrupt(position)
+    rescued.run('restore', '--quiet')
+    add_ssh_key(rescued)
+
+    rescued.run('restore', choice='2')
+    if rescued.in_rescue_mode():
+        assert 'ssh-keys' in rescued.metadata()
+        assert rescued.run('restore', '--quiet') == 0
+    assert_restored(rescued, with_ssh_key(rescued.original))
 
 
 # --- interrupted rescue -----------------------------------------------------
@@ -501,19 +578,105 @@ def test_restore_during_an_outage_can_be_finished(rescued, call, reads):
     assert_restored(rescued, rescued.original, output)
 
 
-@pytest.mark.parametrize('call', [
-    pytest.param(call, marks=known_failure(MACHINE_TYPE_INTERRUPTED))
-    for call in ('stop', 'setMachineType')
-])
-def test_interrupted_machine_type_change(gce, call):
-    """The interrupted run or the next one starts the VM again."""
+OOM_REPAIR = ('repair', '--quiet', '--machine-type=e2-medium')
+
+
+@pytest.fixture
+def out_of_memory(gce):
     gce.console_fault = OUT_OF_MEMORY
     gce.reboot()
-    gce.interrupt(call)
-    repair = ('repair', '--quiet', '--machine-type=e2-medium')
-    assert gce.run(*repair) == 130
-    gce.run(*repair)
-    assert gce.vm['status'] == 'RUNNING'
+    return gce
+
+
+@pytest.mark.parametrize('flags', [OOM_REPAIR, ('repair',)],
+                         ids=['quiet', 'prompt'])
+@pytest.mark.parametrize('sent', [True, False])
+@pytest.mark.parametrize('position', cases(MACHINE_TYPE_CALLS))
+def test_interrupted_machine_type_change(out_of_memory, position, sent, flags):
+    """The next run finishes the change and starts the VM."""
+    gce = out_of_memory
+    expected = dict(gce.vm_state(), machineType='e2-medium')
+    gce.interrupt(position, sent=sent)
+    assert gce.run(*OOM_REPAIR) == 130
+    assert 'Run the same repair command again' in gce.output
+    stopped = gce.vm['status'] != 'RUNNING'
+
+    gce.run(*(flags if stopped else OOM_REPAIR))
+    assert gce.vm_state() == expected
+
+
+def test_unfinished_machine_type_change_needs_the_type(out_of_memory):
+    gce = out_of_memory
+    gce.interrupt('stop')
+    gce.run(*OOM_REPAIR)
+    for flags in (('--quiet',), ('--quiet', '--machine-type=e2-standard-2')):
+        assert gce.run('repair', *flags) == 1
+        assert gce.calls == []
+        assert '--quiet --machine-type=e2-medium' in gce.output
+
+
+def test_unfinished_machine_type_change_can_be_declined(out_of_memory):
+    gce = out_of_memory
+    gce.interrupt('stop')
+    gce.run(*OOM_REPAIR)
+    assert gce.run('repair', finish='n') == 1
+    assert gce.calls == []
+    assert 'gcloud compute instances start vm-1' in gce.output
+
+
+def test_unfinished_machine_type_change_without_capacity(out_of_memory):
+    """The original type comes back although an earlier run changed it."""
+    gce = out_of_memory
+    before = gce.vm_state()
+    gce.interrupt('setMachineType')
+    gce.run(*OOM_REPAIR)
+    gce.fail('start')
+    assert gce.run(*OOM_REPAIR) == 1
+    assert gce.vm_state() == before
+
+
+def test_vm_started_by_hand_after_an_interrupted_change(out_of_memory):
+    gce = out_of_memory
+    before = gce.vm_state()
+    gce.interrupt('stop')
+    gce.run(*OOM_REPAIR)
+    gce.finish_operations()
+    gce.vm['status'] = 'RUNNING'
+    gce.console_fault = ''
+    gce.reboot()
+    assert gce.run('repair', '--quiet') == 0
+    assert gce.vm_state() == before
+
+
+def test_repair_while_the_vm_still_starts(out_of_memory, monkeypatch):
+    """The interrupted run sent the start; the next one waits for it."""
+    gce = out_of_memory
+    gce.interrupt('start')
+    gce.run(*OOM_REPAIR)
+    gce.console_fault = ''
+    gce.reboot()
+    gce.vm['status'] = 'STAGING'
+    sleep = time.sleep
+
+    def started(seconds):
+        if seconds >= 5:  # not the spinner
+            gce.vm['status'] = 'RUNNING'
+        sleep(seconds)
+
+    monkeypatch.setattr('time.sleep', started)
+    assert gce.run(*OOM_REPAIR) == 0
+    assert 'STAGING' not in gce.output
+    assert gce.vm['machineType'].endswith('e2-medium')
+
+
+def test_machine_type_change_without_saved_progress(out_of_memory):
+    gce = out_of_memory
+    expected = dict(gce.vm_state(), machineType='e2-medium')
+    for position in range(1, 4):
+        gce.fail(position)
+    gce.run(*OOM_REPAIR)
+    assert 'the progress could not be saved' in gce.output
+    assert gce.vm_state() == expected
 
 
 # --- safety snapshot --------------------------------------------------------

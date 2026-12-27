@@ -99,7 +99,7 @@ def handle_rescue(args: argparse.Namespace) -> int:
         # --force; the interactive path warns + confirms below.
         local_ssds, ssd_err = preflight.check_local_ssd_quiet_gate(
             vm_info, args.instance_name, args.zone, 'rescue',
-            args.quiet, args.force,
+            args.quiet, args.force, project,
         )
         has_local_ssd = bool(local_ssds)
         if ssd_err:

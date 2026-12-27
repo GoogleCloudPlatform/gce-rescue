@@ -409,19 +409,19 @@ def _check_local_ssds(vm_info: dict) -> list:
 
 
 def check_local_ssd_quiet_gate(vm_info, instance_name, zone, command,
-                               quiet, force) -> tuple:
-    """Shared Local SSD safety gate for rescue/repair (quiet mode).
+                               quiet, force, project) -> tuple:
+    """Shared Local SSD safety gate for rescue/repair/restore (quiet mode).
 
     Stopping a VM with Local SSDs permanently destroys their data. In --quiet
     mode there's no prompt, so require --force to opt into the loss explicitly
     (otherwise the stop fails mid-operation with a raw discard-local-ssd API
-    error). Used by both handle_rescue and handle_repair so the gate stays
-    identical across subcommands.
+    error). Used by handle_rescue, handle_repair and handle_restore so the gate
+    stays identical across subcommands.
 
     Args:
         vm_info: VM resource dict (from _validate_vm_exists).
-        instance_name, zone: for the actionable --force command hint.
-        command: 'rescue' or 'repair' (used in the hint).
+        instance_name, zone, project: for the actionable --force command hint.
+        command: 'rescue', 'repair' or 'restore' (used in the hint).
         quiet: whether --quiet was given.
         force: whether --force was given.
 
@@ -439,7 +439,7 @@ def check_local_ssd_quiet_gate(vm_info, instance_name, zone, command,
             " Local SSDs!\n\n"
             "To proceed in quiet mode, use --force flag:\n"
             f"  $ gce-rescue {command} {instance_name} --zone={zone}"
-            f" --quiet --force"
+            f" --project={project} --quiet --force"
         )
         return local_ssds, msg
     return local_ssds, None
