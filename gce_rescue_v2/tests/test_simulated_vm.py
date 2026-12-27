@@ -50,7 +50,6 @@ FAILS_AFTER_RESUME = '#295: a failure after resuming loses the boot disk'
 RESTORE_AFTER_FINISH = '#296: a finished restore is rolled back'
 RESTORE_OVER_RESCUE = '#297: restore ignores an unfinished rescue'
 MACHINE_TYPE_INTERRUPTED = '#265: the VM stays stopped'
-DISKS_USE = '#298: compute.disks.use is not checked'
 UNSAVED_STEP = '#336: rollback does not undo a step that ran but was not saved'
 LOST_SCRIPT = '#337: continuing restore removes the original startup-script'
 
@@ -375,11 +374,6 @@ RESTORE_PERMISSIONS = [
 ]
 
 
-def permission_cases(permissions):
-    return [pytest.param(p, marks=known_failure(DISKS_USE))
-            if p == 'compute.disks.use' else p for p in permissions]
-
-
 def test_permission_lists_are_complete(gce):
     gce.run('rescue', '--quiet')
     assert gce.needed - OPTIONAL_PERMISSIONS == set(RESCUE_PERMISSIONS)
@@ -388,7 +382,7 @@ def test_permission_lists_are_complete(gce):
     assert gce.needed - OPTIONAL_PERMISSIONS == set(RESTORE_PERMISSIONS)
 
 
-@pytest.mark.parametrize('permission', permission_cases(RESCUE_PERMISSIONS))
+@pytest.mark.parametrize('permission', RESCUE_PERMISSIONS)
 def test_rescue_without_permission_changes_nothing(gce, permission):
     before = gce.vm_state()
     gce.denied.add(permission)
@@ -397,7 +391,7 @@ def test_rescue_without_permission_changes_nothing(gce, permission):
     assert gce.vm_state() == before
 
 
-@pytest.mark.parametrize('permission', permission_cases(RESTORE_PERMISSIONS))
+@pytest.mark.parametrize('permission', RESTORE_PERMISSIONS)
 def test_restore_without_permission_changes_nothing(rescued, permission):
     before = rescued.vm_state()
     rescued.denied.add(permission)
