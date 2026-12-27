@@ -10,7 +10,7 @@ import json
 import re
 import logging
 import time
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 
 from .base import BaseOperation, OperationResult, extract_error_message
 from ..core.error_messages import get_error_suggestion, METADATA_SET_FAILED
@@ -265,7 +265,9 @@ class SetMetadataOperation(BaseOperation):
 
     def execute(self, vm_name: str, metadata_items: list, preserve_existing: bool = True,
                 tracking_label: str = None,
-                record_keys: Iterable[str] = ()) -> OperationResult:
+                record_keys: Iterable[str] = (),
+                saved_with: Optional[Callable[[dict], List[Dict[str, str]]]] = None
+                ) -> OperationResult:
         """
         Set metadata on the specified VM instance, preserving existing metadata.
 
@@ -283,6 +285,11 @@ class SetMetadataOperation(BaseOperation):
             tracking_label (str): Tracking label for usage analytics.
                 Format: '{operation_type}-{action_group}-{action_detail}'
                 Example: 'rescue-meta-set-rescue-keys'
+            record_keys (iterable): Keys whose current state is recorded so
+                restore puts it back.
+            saved_with (callable, optional): Called with the rollback data
+                before the request is made; the items it returns are written
+                in the same request.
 
         Returns:
             OperationResult: Result including `rollback_data` with `vm_name`
@@ -314,6 +321,16 @@ class SetMetadataOperation(BaseOperation):
                                                       record_keys)
             else:
                 final_items = metadata_items
+
+            rollback_data = {
+                'vm_name': vm_name,
+                'original_metadata': original_metadata
+            }
+            extra_items = saved_with(rollback_data) if saved_with else []
+            if extra_items:
+                extra_keys = {item['key'] for item in extra_items}
+                final_items = [item for item in final_items
+                               if item['key'] not in extra_keys] + extra_items
 
             # Set new metadata
             new_metadata = {
@@ -356,10 +373,7 @@ class SetMetadataOperation(BaseOperation):
                 operation_name=self.name,
                 success=True,
                 message=f"Metadata set ({len(final_items)} items)",
-                rollback_data={
-                    'vm_name': vm_name,
-                    'original_metadata': original_metadata
-                }
+                rollback_data=rollback_data
             )
 
         except Exception as e:

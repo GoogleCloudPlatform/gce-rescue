@@ -23,6 +23,44 @@ CHECKPOINT_KEY = 'gce-rescue-checkpoint'
 # Schema version for future compatibility
 CHECKPOINT_VERSION = 1
 
+# Compute Engine's limits for one metadata value and for all of it.
+MAX_METADATA_VALUE_BYTES = 256 * 1024
+MAX_METADATA_TOTAL_BYTES = 512 * 1024
+
+
+def boot_disk_info(context: Dict[str, Any], project: str,
+                   zone: str) -> Dict[str, Any]:
+    """How the original boot disk was attached, from the saved context.
+
+    Used when the disk is already detached, so the VM can no longer tell.
+    Checkpoints of older versions have no attachment record.
+    """
+    disk = context['original_disk_name']
+    attachment = context.get('original_boot_attachment') or {}
+    info = {
+        'source': f"projects/{project}/zones/{zone}/disks/{disk}",
+        'boot': True,
+        'autoDelete': attachment.get('autoDelete', True),
+        'deviceName': (attachment.get('deviceName')
+                       or context.get('original_device_name') or disk),
+        'mode': attachment.get('mode', 'READ_WRITE'),
+    }
+    if attachment.get('interface'):
+        info['interface'] = attachment['interface']
+    return info
+
+
+def rescue_mode_disk_info(disk: str, device_name: Optional[str], boot: bool,
+                          project: str, zone: str) -> Dict[str, Any]:
+    """How a disk is attached while the VM is in rescue mode."""
+    return {
+        'source': f"projects/{project}/zones/{zone}/disks/{disk}",
+        'boot': boot,
+        'autoDelete': False,
+        'deviceName': device_name or disk,
+        'mode': 'READ_WRITE',
+    }
+
 
 @dataclass
 class CompletedOperation:
@@ -406,6 +444,54 @@ class CheckpointManager:
             return False
 
         return True
+
+    def completed_step_item(self, step: int, operation_name: str,
+                            rollback_data: Dict[str, Any],
+                            metadata: Dict[str, Any]) -> List[Dict[str, str]]:
+        """
+        Metadata item that records a step, to write along with the step itself.
+
+        For the step that changes metadata: one request then changes the
+        metadata and saves the progress, so an interruption cannot separate
+        the two.
+
+        Args:
+            step: Step number (1-indexed)
+            operation_name: Name of the operation
+            rollback_data: Data needed to rollback this operation
+            metadata: The VM's metadata before the step
+
+        Returns:
+            The checkpoint item, or an empty list if there is no usable
+            checkpoint or it may not fit; the caller then saves the step
+            with update_checkpoint().
+        """
+        items = metadata.get('items', [])
+        saved = next((item.get('value') for item in items
+                      if item.get('key') == CHECKPOINT_KEY), None)
+        if not saved:
+            return []
+        try:
+            checkpoint = CheckpointData.from_json(saved)
+            check_checkpoint_scope(checkpoint, self.project, self.zone,
+                                   self.vm_name)
+        except ValueError as e:
+            self._log_debug(f"Progress not saved with the step: {e}")
+            return []
+        checkpoint.completed_operations.append(CompletedOperation(
+            name=operation_name, step=step, rollback_data=rollback_data))
+        checkpoint.current_step = step
+        checkpoint.updated_at = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+
+        value = checkpoint.to_json()
+        # Rescue's own keys are not in `items` yet; leave room for them.
+        others = sum(len(i.get('key', '')) + len((i.get('value') or '').encode())
+                     for i in items if i.get('key') != CHECKPOINT_KEY)
+        if (len(value) > MAX_METADATA_VALUE_BYTES
+                or len(value) + others > MAX_METADATA_TOTAL_BYTES // 2):
+            self._log_debug("Progress is too large to save with the step")
+            return []
+        return [{'key': CHECKPOINT_KEY, 'value': value}]
 
     def load_checkpoint(self) -> Optional[CheckpointData]:
         """

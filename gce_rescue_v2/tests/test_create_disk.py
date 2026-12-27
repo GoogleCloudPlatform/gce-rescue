@@ -90,7 +90,8 @@ class TestCreateDiskOperation:
         rollback_data = {'disk_name': 'rescue-disk'}
         
         # Act
-        success = self.operation.rollback(rollback_data)
+        with patch.object(self.operation, '_wait_for_operation', return_value=True):
+            success = self.operation.rollback(rollback_data)
 
         # Assert
         assert success is True
@@ -98,3 +99,7 @@ class TestCreateDiskOperation:
             requestId=ANY,
             project=self.project, zone=self.zone, disk='rescue-disk'
         )
+
+    def test_create_disk_rollback_reports_a_failed_delete(self):
+        with patch.object(self.operation, '_wait_for_operation', return_value=False):
+            assert self.operation.rollback({'disk_name': 'rescue-disk'}) is False
