@@ -25,8 +25,8 @@ RESCUE_CALLS = [
     'setMetadata', 'snapshot boot-disk',       # step 3
     'setMetadata', 'insert rescue-disk',       # step 4
     'setMetadata', 'attach rescue-disk',       # step 5
-    'setMetadata', 'setMetadata',              # step 6 changes metadata itself
-    'setMetadata', 'start',                    # step 7
+    'setMetadata', 'setMetadata',              # step 6, saves progress too
+    'start',                                   # step 7
     'setMetadata', 'attach boot-disk',         # step 8
     'setMetadata', 'setMetadata', 'setMetadata',  # step 9, progress removed
 ]
@@ -35,8 +35,8 @@ RESTORE_CALLS = [
     'setMetadata', 'detach rescue-disk',       # step 2
     'setMetadata', 'detach boot-disk',         # step 3
     'setMetadata', 'attach boot-disk',         # step 4
-    'setMetadata', 'setMetadata',              # step 5 changes metadata itself
-    'setMetadata', 'start',                    # step 6
+    'setMetadata', 'setMetadata',              # step 5, saves progress too
+    'start',                                   # step 6
     'setMetadata', 'delete rescue-disk',       # step 7
     'setMetadata', 'setMetadata',              # progress removed
 ]
@@ -46,12 +46,9 @@ OUT_OF_MEMORY = (
     'oom-kill:constraint=CONSTRAINT_NONE,global_oom,task=java,pid=812\n'
     'Out of memory: Killed process 812 (java) total-vm:4096000kB\n')
 
-FAILS_AFTER_RESUME = '#295: a failure after resuming loses the boot disk'
 RESTORE_AFTER_FINISH = '#296: a finished restore is rolled back'
 RESTORE_OVER_RESCUE = '#297: restore ignores an unfinished rescue'
 MACHINE_TYPE_INTERRUPTED = '#265: the VM stays stopped'
-UNSAVED_STEP = '#336: rollback does not undo a step that ran but was not saved'
-LOST_SCRIPT = '#337: continuing restore removes the original startup-script'
 
 
 def known_failure(reason):
@@ -100,20 +97,23 @@ def rescued(gce):
     return gce
 
 
-def assert_restored(gce, before):
+def assert_restored(gce, before, earlier_output=''):
     """The VM and its disks are exactly as before the rescue.
 
     A resumed run may leave two things to the user, but only if it says so:
     auto-delete that is not turned on again, and a rescue disk that is kept.
-    Both happen when it cannot prove what the disk is.
+    Both happen when it cannot prove what the disk is. `earlier_output` is
+    what runs before the last one said.
     """
+    output = earlier_output + gce.output
     expected, actual = copy.deepcopy(before), gce.vm_state()
-    if '--auto-delete' in gce.output:
+    if '--auto-delete' in output:
         for disk in expected['disks']:
             if disk['boot']:
                 disk['autoDelete'] = False
     for name in gce.rescue_disks():
-        if f'Kept disk [{name}]' in gce.output:
+        if (f'Kept disk [{name}]' in output
+                or f'Disk [{name}] named in the checkpoint was not deleted' in output):
             actual['existing disks'].remove(name)
     assert actual == expected
 
@@ -172,9 +172,7 @@ def test_repair_out_of_memory(gce):
 
 # --- interrupted rescue -----------------------------------------------------
 
-@pytest.mark.parametrize('position', cases(RESCUE_CALLS, {
-    4: FAILS_AFTER_RESUME,
-}))
+@pytest.mark.parametrize('position', cases(RESCUE_CALLS))
 def test_interrupted_rescue_continue(gce, position):
     before = gce.vm_state()
     gce.interrupt(position)
@@ -182,23 +180,21 @@ def test_interrupted_rescue_continue(gce, position):
 
     code = gce.run('rescue', choice='1')
     # The last two requests come after the rescue is complete.
-    assert code == 0 or (position >= 18 and not gce.questions)
+    assert code == 0 or (position >= 17 and not gce.questions)
     assert gce.in_rescue_mode()
 
     assert gce.run('restore', '--quiet') == 0
     assert_restored(gce, before)
 
 
-@pytest.mark.parametrize('position', cases(RESCUE_CALLS, {
-    2: UNSAVED_STEP, 14: UNSAVED_STEP, 16: UNSAVED_STEP,
-}))
+@pytest.mark.parametrize('position', cases(RESCUE_CALLS))
 def test_interrupted_rescue_roll_back(gce, position):
     before = gce.vm_state()
     gce.interrupt(position)
     assert gce.run('rescue', '--quiet') == 130
 
     code = gce.run('rescue', choice='2')
-    if position >= 18 and not gce.questions:
+    if position >= 17 and not gce.questions:
         # Complete, so there is nothing to roll back; restore undoes it.
         assert gce.in_rescue_mode()
         code = gce.run('restore', '--quiet')
@@ -206,9 +202,7 @@ def test_interrupted_rescue_roll_back(gce, position):
     assert_restored(gce, before)
 
 
-@pytest.mark.parametrize('position', cases(RESCUE_CALLS, {
-    4: FAILS_AFTER_RESUME,
-}))
+@pytest.mark.parametrize('position', cases(RESCUE_CALLS))
 def test_interrupted_rescue_then_restore(gce, position):
     """Restore either works, or refuses and leaves the rescue to continue."""
     before = gce.vm_state()
@@ -222,8 +216,8 @@ def test_interrupted_rescue_then_restore(gce, position):
 
 
 @pytest.mark.parametrize('position', cases(
-    RESCUE_CALLS, dict.fromkeys(range(12, 16), RESTORE_OVER_RESCUE),
-    only=range(10, 20)))
+    RESCUE_CALLS, dict.fromkeys(range(12, 15), RESTORE_OVER_RESCUE),
+    only=range(10, 19)))
 def test_interrupted_rescue_then_restore_with_data_disk(
         gce_with_data_disk, position):
     """The data disk must not be taken for the original boot disk."""
@@ -240,23 +234,18 @@ def test_interrupted_rescue_then_restore_with_data_disk(
 
 # --- interrupted restore ----------------------------------------------------
 
-@pytest.mark.parametrize('position', cases(RESTORE_CALLS, {
-    10: LOST_SCRIPT,
-}))
+@pytest.mark.parametrize('position', cases(RESTORE_CALLS))
 def test_interrupted_restore_continue(rescued, position):
     rescued.interrupt(position)
     assert rescued.run('restore', '--quiet') == 130
 
     code = rescued.run('restore', choice='1')
     # The last two requests come after the restore is complete.
-    assert code == 0 or (position >= 15 and not rescued.questions)
+    assert code == 0 or (position >= 14 and not rescued.questions)
     assert_restored(rescued, rescued.original)
 
 
-@pytest.mark.parametrize('position', cases(RESTORE_CALLS, {
-    2: UNSAVED_STEP, 4: UNSAVED_STEP, 6: UNSAVED_STEP, 8: UNSAVED_STEP,
-    10: UNSAVED_STEP, 12: UNSAVED_STEP, 14: UNSAVED_STEP,
-}))
+@pytest.mark.parametrize('position', cases(RESTORE_CALLS))
 def test_interrupted_restore_roll_back(rescued, position):
     """The VM is back in rescue mode, and a new restore still works.
 
@@ -266,7 +255,7 @@ def test_interrupted_restore_roll_back(rescued, position):
     assert rescued.run('restore', '--quiet') == 130
 
     rescued.run('restore', choice='2')
-    assert rescued.in_rescue_mode() or position >= 12
+    assert rescued.in_rescue_mode() or position >= 11
     if rescued.in_rescue_mode():
         assert rescued.run('restore', '--quiet') == 0
     assert_restored(rescued, rescued.original)
@@ -298,8 +287,7 @@ def test_failed_restore_can_be_repeated(rescued, call):
 
 
 @pytest.mark.parametrize('position', cases(
-    RESCUE_CALLS, dict.fromkeys(range(4, 14), FAILS_AFTER_RESUME),
-    only=range(1, 14)))
+    RESCUE_CALLS, only=range(1, 13)))
 def test_resumed_rescue_fails(gce, position):
     """The boot disk is back, or another run can put it back."""
     before = gce.vm_state()
@@ -307,15 +295,15 @@ def test_resumed_rescue_fails(gce, position):
     gce.run('rescue', '--quiet')
     gce.fail('start')
     assert gce.run('rescue', choice='1') == 1
+    output = gce.output
 
     assert gce.run('rescue', choice='1') == 0
     assert gce.run('restore', '--quiet') == 0
-    assert_restored(gce, before)
+    assert_restored(gce, before, output)
 
 
 @pytest.mark.parametrize('position', cases(
-    RESTORE_CALLS, dict.fromkeys(range(4, 8), FAILS_AFTER_RESUME),
-    only=range(1, 8)))
+    RESTORE_CALLS, only=range(1, 8)))
 def test_resumed_restore_fails(rescued, position):
     rescued.interrupt(position)
     rescued.run('restore', '--quiet')
@@ -324,6 +312,106 @@ def test_resumed_restore_fails(rescued, position):
 
     assert rescued.run('restore', choice='1') == 0
     assert_restored(rescued, rescued.original)
+
+
+# What a rollback does after the last disk was attached.
+RESCUE_ROLLBACK_CALLS = [
+    'detach boot-disk', 'stop', 'setMetadata', 'detach rescue-disk',
+    'delete rescue-disk', 'attach boot-disk', 'start', 'setMetadata',
+]
+RESTORE_ROLLBACK_CALLS = [
+    'setMetadata', 'detach boot-disk', 'attach boot-disk',
+    'attach rescue-disk', 'start', 'setMetadata',
+]
+
+
+@pytest.mark.parametrize('fault', ['fail', 'interrupt'])
+@pytest.mark.parametrize('position', cases(RESCUE_ROLLBACK_CALLS))
+def test_rescue_rollback_can_be_repeated(gce, position, fault):
+    before = gce.vm_state()
+    gce.interrupt('attach boot-disk')
+    gce.run('rescue', '--quiet')
+
+    getattr(gce, fault)(position)
+    gce.run('rescue', choice='2')
+    assert plain(gce.calls)[:position] == RESCUE_ROLLBACK_CALLS[:position]
+    if (fault, position) == ('fail', 1):
+        # The original disk could not be detached: stay on the rescue disk.
+        assert gce.in_rescue_mode()
+    output = gce.output
+    if 'gce-rescue-checkpoint' in gce.metadata():
+        assert gce.run('rescue', choice='2') == 0
+        output += gce.output
+    assert_restored(gce, before, output)
+
+
+@pytest.mark.parametrize('fault', ['fail', 'interrupt'])
+@pytest.mark.parametrize('position', cases(RESTORE_ROLLBACK_CALLS))
+def test_restore_rollback_can_be_repeated(rescued, position, fault):
+    rescued.interrupt(10)  # the metadata was put back
+    rescued.run('restore', '--quiet')
+
+    getattr(rescued, fault)(position)
+    rescued.run('restore', choice='2')
+    assert (plain(rescued.calls)[:position]
+            == RESTORE_ROLLBACK_CALLS[:position])
+    output = rescued.output
+    if 'gce-rescue-checkpoint' in rescued.metadata():
+        assert rescued.run('restore', choice='2') == 0
+        output += rescued.output
+    assert rescued.in_rescue_mode()
+    assert rescued.run('restore', '--quiet') == 0
+    assert_restored(rescued, rescued.original, output)
+
+
+@pytest.mark.parametrize('position', range(1, 15))
+def test_stopped_vm_is_stopped_again_after_rollback(gce, position):
+    gce.vm['status'] = 'TERMINATED'
+    before = gce.vm_state()
+    gce.interrupt(position)
+    assert gce.run('rescue', '--quiet') == 130
+    assert gce.run('rescue', choice='2') == 0
+    assert_restored(gce, before)
+
+
+def test_prompt_names_the_next_restore_step(rescued):
+    rescued.interrupt('detach rescue-disk', sent=False)
+    rescued.run('restore', '--quiet')
+    rescued.run('restore', choice='3')
+    assert 'Resume from "Detach Rescue Disk"' in rescued.output
+
+
+def test_failed_rollback_of_a_first_run_can_be_repeated(gce):
+    before = gce.vm_state()
+    gce.fail('insert')
+    gce.fail('attach boot-disk')
+    assert gce.run('rescue', '--quiet') == 1
+    assert gce.vm['status'] == 'TERMINATED'
+
+    assert gce.run('rescue', choice='2') == 0
+    assert_restored(gce, before)
+
+
+@pytest.mark.parametrize('position', range(1, 18))
+@pytest.mark.parametrize('choice', ['1', '2'])
+def test_interrupted_restore_with_large_metadata(position, choice):
+    """Too large to save the progress together with the metadata step."""
+    metadata = dict(METADATA, data='x' * 200_000)
+    metadata['startup-script'] += '#' * 100_000
+    gce = SimulatedGCE(metadata=metadata)
+    with gce.active():
+        before = gce.vm_state()
+        assert gce.run('rescue', '--quiet') == 0
+        gce.interrupt(position)
+        gce.run('restore', '--quiet')
+        output = gce.output
+        gce.run('restore', choice=choice)
+        if 'choose Continue' in gce.output:
+            assert gce.run('restore', choice='1') == 0
+        output += gce.output
+        if gce.in_rescue_mode():
+            assert gce.run('restore', '--quiet') == 0
+        assert_restored(gce, before, output)
 
 
 @known_failure(RESTORE_AFTER_FINISH)

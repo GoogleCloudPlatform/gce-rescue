@@ -229,6 +229,10 @@ def handle_rescue(args: argparse.Namespace) -> int:
 
         # Execute
         if not orchestrator.execute():
+            if checkpoint and orchestrator.rollback_from_checkpoint:
+                checkpoint_ui._roll_back_failed_resume(
+                    compute, project, zone, vm_name, 'rescue', logger
+                )
             logger.error("Rescue failed.")
             return 1
 
