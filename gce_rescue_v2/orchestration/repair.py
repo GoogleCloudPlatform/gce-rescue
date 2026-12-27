@@ -1110,6 +1110,9 @@ class RepairOrchestrator:
             repair_results['boot_errors_after'] = boot_check.get('errors', [])
             return repair_results
 
+        except KeyboardInterrupt:
+            self._stop_interrupted_progress()
+            raise
         except Exception as e:
             self._finish_progress(False)
             self._log_error(f"Unexpected error during repair: {e}")
@@ -1239,6 +1242,16 @@ class RepairOrchestrator:
 
         return False
 
+    def _stop_interrupted_progress(self):
+        """End the progress display after Ctrl+C.
+
+        Its thread would write over the messages that follow, and can crash
+        Python while it exits. In the final boot check the display has
+        already ended, with a restored VM, so nothing is reported as failed.
+        """
+        if not self._spinner_stop:
+            self._finish_progress(False)
+
     def _restore_interrupt_hint(self) -> List[str]:
         """What to do after Ctrl+C in the restore phase.
 
@@ -1365,6 +1378,9 @@ class RepairOrchestrator:
             repair_results['boot_errors_after'] = boot_check.get('errors', [])
             return repair_results
 
+        except KeyboardInterrupt:
+            self._stop_interrupted_progress()
+            raise
         except Exception as e:
             self._finish_progress(False)
             self._log_error(f"Unexpected error during resume: {e}")

@@ -45,7 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `diagnose`: Windows Boot Manager failures now show the `gce-rescue repair` command first, as the other repairable categories do; before, only the manual steps were listed (#282)
 - `diagnose` / `repair`: serial console text with a character that the output cannot show, such as the `●` of systemd on Windows, no longer ends the command with an error; the character is printed as `?`. The log file is always UTF-8 (#329)
 - `repair`: when the VM cannot be read at the start, the API error is shown and nothing is changed; before, the command could end with "cannot access local variable 'local_ssds'" (#329)
-- `repair`: after Ctrl+C, the command that rolls back or finishes the interrupted run is printed. Before, the message said to run the same command again, which cannot finish an interrupted restore (#329)
+- `repair`: after Ctrl+C, the command that rolls back or finishes the interrupted run is printed. Before, the message said to run the same command again, which cannot finish an interrupted restore. The progress display stops too; before, it kept writing over the messages and could crash Python on exit (#329)
 - Printed `gcloud` and `gce-rescue` commands name the project (#329)
 - `repair`: a VM with Local SSD, a bare metal VM or an accelerator-optimized VM is no longer stopped for a machine type change after an out-of-memory kill, because Compute Engine does not support the change in place; such machine types are also not proposed or accepted (#291)
 - `repair`: an API error while preparing the machine type change, such as a missing `compute.machineTypes.list` permission, no longer stops the other repairs (#294)

@@ -9,6 +9,8 @@ one pass, the suite fails until its entry is removed here.
 
 import copy
 import re
+import threading
+from unittest import mock
 
 import pytest
 
@@ -668,7 +670,9 @@ def test_command_printed_after_interrupted_repair_works(gce, position):
     gce.console_fault = FSTAB_TIMEOUT
     gce.reboot()
     gce.interrupt(position)
+    threads = set(threading.enumerate())
     assert gce.run('repair', '--quiet') == 130
+    assert set(threading.enumerate()) <= threads  # no progress display left
     assert_commands_name_the_project(gce.output)
     [command] = re.findall(r'\$ gce-rescue (\w+) vm-1 ', gce.output)
     in_rescue_phase = position <= len(RESCUE_CALLS)
@@ -678,6 +682,19 @@ def test_command_printed_after_interrupted_repair_works(gce, position):
     # The last two requests come after the VM is restored.
     done = len(RESCUE_CALLS + RESTORE_CALLS) - 2
     assert code == 0 or (position > done and not gce.questions)
+    assert_restored(gce, before)
+
+
+def test_repair_interrupted_in_the_boot_check(gce, monkeypatch):
+    """The VM is restored by then, so no phase is reported as failed."""
+    before = gce.vm_state()
+    gce.console_fault = FSTAB_TIMEOUT
+    gce.reboot()
+    monkeypatch.setattr(
+        'gce_rescue_v2.orchestration.repair.RepairOrchestrator'
+        '._verify_boot_after_repair', mock.Mock(side_effect=KeyboardInterrupt))
+    assert gce.run('repair', '--quiet') == 130
+    assert 'FAILED' not in gce.output
     assert_restored(gce, before)
 
 
