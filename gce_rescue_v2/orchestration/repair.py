@@ -37,8 +37,9 @@ import httplib2
 from ..core.auth import RetryingHttpRequest
 from ..core.config import RescueConfig, RestoreConfig, VERSION, build_user_agent
 from ..core.diagnosis import (
-    has_oom_kill, initramfs_kernel_versions, is_safe_root_device,
-    latest_boot_output, merge_windows_serial_output, oom_kills_only_memcg,
+    failed_mount_point, has_oom_kill, initramfs_kernel_versions,
+    is_safe_root_device, latest_boot_output, merge_windows_serial_output,
+    oom_kills_only_memcg,
 )
 from ..core.fix_catalog import (
     INITRAMFS_REBUILD_PATTERNS, SUPPORTED_FIX_CATEGORIES,
@@ -1486,8 +1487,6 @@ class RepairOrchestrator:
             (r'/dev/(sd[a-z]+\d*)', '/dev/'),
             # Raw NVMe devices (e.g. /dev/nvme0n1, /dev/nvme1n1p2)
             (r'/dev/(nvme\d+n\d+(?:p\d+)?)', '/dev/'),
-            # Systemd unit name -> mount point (e.g., "mnt-data.mount" -> /mnt/data)
-            (r'for ([\w.-]+)\.mount', '/'),
             # Filesystem label from "LABEL=xxx" (not PARTLABEL=) or by-label path
             (r'(?<!PART)LABEL=([\w-]+)', 'LABEL='),
             (r'/by-label/([\w-]+)', 'LABEL='),
@@ -1513,11 +1512,7 @@ class RepairOrchestrator:
             for regex, prefix in extraction_patterns:
                 match = re.search(regex, pattern_text, re.IGNORECASE)
                 if match:
-                    value = match.group(1)
-                    # Convert systemd unit name to mount path: mnt-data -> /mnt/data
-                    if prefix == '/':
-                        value = value.replace('-', '/')
-                    value = prefix + value
+                    value = prefix + match.group(1)
                     if value not in seen:
                         seen.add(value)
                         targets.append(value)
@@ -1579,13 +1574,16 @@ class RepairOrchestrator:
                 if value:
                     targets.append(value)
 
+        mount_points = [failed_mount_point(pattern_text)]
         for line in err.get('context_lines') or []:
             if not isinstance(line, str):
                 continue
             match = _DEPENDENCY_MOUNT_RE.search(line)
-            if not match:
-                continue
-            mount_point = match.group(1).rstrip('/')
+            if match:
+                mount_points.append(match.group(1))
+
+        for mount_point in mount_points:
+            mount_point = mount_point.rstrip('/')
             if (not mount_point or mount_point == '/sysroot'
                     or mount_point.startswith('/sysroot/')):
                 continue

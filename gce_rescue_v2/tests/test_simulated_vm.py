@@ -161,6 +161,15 @@ def test_repair_fstab(gce):
     assert gce.vm_state() == before
 
 
+def test_repair_fstab_without_target_does_not_stop_the_vm(gce):
+    gce.console_fault = 'systemd[1]: Failed to mount Data Disk.\n'
+    gce.reboot()
+
+    assert gce.run('repair', '--quiet') == 1
+    assert gce.calls == []
+    assert 'could not identify specific fstab entries' in gce.output
+
+
 def test_repair_out_of_memory(gce):
     expected = dict(gce.vm_state(), machineType='e2-medium')
     gce.console_fault = OUT_OF_MEMORY
