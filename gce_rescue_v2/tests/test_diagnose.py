@@ -1726,6 +1726,14 @@ class TestDiagnoseFilesystemRedTeamRegressions:
         ("systemd[1]: Startup finished in 5s.", True),
         ("[  400.101332] systemd[1]: Startup finished in 5s.", True),
         ("Startup finished in 5s.", True),
+        (
+            "Dec 27 10:00:00 vm systemd[1]: Startup finished in 5s.",
+            True,
+        ),
+        (
+            "Dec 27 10:00:00 vm systemd[1781]: Startup finished in 107ms.",
+            False,
+        ),
         ("[  OK  ] Startup finished in 5s.", True),
         ("systemd[1781]: Startup finished in 107ms.", False),
         ("[  400.101332] systemd[1781]: Startup finished in 107ms.", False),
