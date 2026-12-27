@@ -28,7 +28,7 @@ import time
 import logging
 import re
 from pathlib import Path
-from typing import Dict, Any, Optional, List, Set
+from typing import Dict, Any, Optional, List, Set, Tuple
 
 from googleapiclient import discovery
 import google_auth_httplib2
@@ -37,8 +37,9 @@ import httplib2
 from ..core.auth import RetryingHttpRequest
 from ..core.config import RescueConfig, RestoreConfig, VERSION, build_user_agent
 from ..core.diagnosis import (
-    has_oom_kill, initramfs_kernel_versions, is_safe_root_device,
-    latest_boot_output, merge_windows_serial_output, oom_kills_only_memcg,
+    failed_mount_point, has_oom_kill, initramfs_kernel_versions,
+    is_safe_root_device, latest_boot_output, merge_windows_serial_output,
+    oom_kills_only_memcg,
 )
 from ..core.fix_catalog import (
     INITRAMFS_REBUILD_PATTERNS, SUPPORTED_FIX_CATEGORIES,
@@ -63,6 +64,7 @@ from .compose import (
     RESCUE_COMPLETE_MARKER, compose_startup_script, is_safe_repair_target,
     strip_shebang,
 )
+from .checkpoint import CheckpointManager
 from .rescue import RescueOrchestrator
 from .restore import RestoreOrchestrator
 
@@ -249,6 +251,29 @@ RESTORE_SUBSTEP_LABELS = {
     'Restoring affected disk': 'Restoring boot disk',
     'Starting': 'Starting VM',
 }
+
+
+# Metadata of a VM whose machine type is being changed: 'PREVIOUS NEW'.
+MACHINE_TYPE_CHANGE_KEY = 'gce-rescue-machine-type-change'
+_MACHINE_TYPE_CHANGE_RE = re.compile(r'([a-z0-9-]{1,63}) ([a-z0-9-]{1,63})')
+
+
+def interrupted_machine_type_change(
+        vm: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    """The machine type change that an earlier run did not finish.
+
+    Args:
+        vm: The VM as returned by the API.
+
+    Returns:
+        Tuple of (previous type, new type), or None.
+    """
+    for item in vm.get('metadata', {}).get('items', []):
+        if item.get('key') == MACHINE_TYPE_CHANGE_KEY:
+            match = _MACHINE_TYPE_CHANGE_RE.fullmatch(
+                str(item.get('value', '')))
+            return (match.group(1), match.group(2)) if match else None
+    return None
 
 
 class RepairOrchestrator:
@@ -788,7 +813,78 @@ class RepairOrchestrator:
             'machine_types': {mt.get('name'): mt for mt in machine_types},
         }
 
-    def execute_machine_type_change(self, machine_type: str) -> Dict[str, Any]:
+    def save_machine_type_change(self, value: Optional[str]) -> bool:
+        """Save the machine type change in progress, or remove it with None.
+
+        A failure is not an error for the caller: it only means that an
+        interrupted change cannot be finished by the next run.
+        """
+        metadata = CheckpointManager(self.compute, self.project, self.zone,
+                                     self.vm_name, self.logger)
+        try:
+            items, fingerprint = metadata._get_vm_metadata()
+            if items.get(MACHINE_TYPE_CHANGE_KEY) == value:
+                return True
+            if value is None:
+                del items[MACHINE_TYPE_CHANGE_KEY]
+            else:
+                items[MACHINE_TYPE_CHANGE_KEY] = value
+            return metadata._set_vm_metadata(items, fingerprint)
+        except Exception as e:  # pylint: disable=broad-except
+            self._log_debug(f"Could not save the machine type change: {e}")
+            return False
+
+    def execute_machine_type_change(
+            self, machine_type: str,
+            previous_type: Optional[str] = None) -> Dict[str, Any]:
+        """Change the machine type; an interrupted run can be finished later.
+
+        See _change_machine_type for the steps. The change is saved in the
+        VM metadata until the VM runs again.
+
+        Args:
+            machine_type: The new machine type.
+            previous_type: The type before the change, when this finishes the
+                change of an interrupted run.
+        """
+        try:
+            if previous_type is None and not self._save_new_change(machine_type):
+                self._log_error(
+                    "Warning: the progress could not be saved. If this run is "
+                    "interrupted, start the VM yourself.")
+            return self._change_machine_type(machine_type, previous_type)
+        except KeyboardInterrupt:
+            self._log_error(
+                "\nInterrupted: the VM may be stopped. Run the same repair "
+                "command again to finish the change and start the VM.")
+            raise
+
+    def _save_new_change(self, machine_type: str) -> bool:
+        try:
+            vm = self.compute.instances().get(
+                project=self.project, zone=self.zone, instance=self.vm_name
+            ).execute()
+            current = machine_type_name(vm['machineType'])
+        except Exception as e:  # pylint: disable=broad-except
+            self._log_debug(f"Could not read the VM: {e}")
+            return False
+        return self.save_machine_type_change(f"{current} {machine_type}")
+
+    def _machine_type_change_done(self) -> None:
+        """Forget the saved change, unless the VM still has to be started."""
+        try:
+            vm = self.compute.instances().get(
+                project=self.project, zone=self.zone, instance=self.vm_name
+            ).execute()
+        except Exception as e:  # pylint: disable=broad-except
+            self._log_debug(f"Could not read the VM: {e}")
+            return
+        if (vm.get('status') == 'RUNNING'
+                and not self.save_machine_type_change(None)):
+            self._log_debug("The saved machine type change was not removed")
+
+    def _change_machine_type(self, machine_type: str,
+                             previous_type: Optional[str]) -> Dict[str, Any]:
         """Repair oom findings by moving the VM to a larger machine type.
 
         API-only flow, no rescue mode: stop -> set machine type -> start ->
@@ -808,6 +904,8 @@ class RepairOrchestrator:
         start_time = time.time()
 
         def result(status: str, error: Optional[str] = None, **extra):
+            if status != 'success':
+                self._machine_type_change_done()
             return {
                 'status': status,
                 'fixed_count': 1 if status == 'success' else 0,
@@ -839,6 +937,8 @@ class RepairOrchestrator:
             stop_vm.rollback(stopped.rollback_data,
                              tracking_label=self._ua('rollback-vm-stop'))
             return result('failed', changed.error or changed.message)
+        if previous_type:
+            changed.rollback_data['previous_machine_type'] = previous_type
         previous_type = changed.rollback_data['previous_machine_type']
 
         started = start_vm.execute(
@@ -869,6 +969,7 @@ class RepairOrchestrator:
                           previous_machine_type=previous_type,
                           restored=restored)
 
+        self._machine_type_change_done()
         boot_check = self._verify_boot_after_repair(latest_boot_only=True)
         return result(
             'success',
@@ -1386,8 +1487,6 @@ class RepairOrchestrator:
             (r'/dev/(sd[a-z]+\d*)', '/dev/'),
             # Raw NVMe devices (e.g. /dev/nvme0n1, /dev/nvme1n1p2)
             (r'/dev/(nvme\d+n\d+(?:p\d+)?)', '/dev/'),
-            # Systemd unit name -> mount point (e.g., "mnt-data.mount" -> /mnt/data)
-            (r'for ([\w.-]+)\.mount', '/'),
             # Filesystem label from "LABEL=xxx" (not PARTLABEL=) or by-label path
             (r'(?<!PART)LABEL=([\w-]+)', 'LABEL='),
             (r'/by-label/([\w-]+)', 'LABEL='),
@@ -1413,11 +1512,7 @@ class RepairOrchestrator:
             for regex, prefix in extraction_patterns:
                 match = re.search(regex, pattern_text, re.IGNORECASE)
                 if match:
-                    value = match.group(1)
-                    # Convert systemd unit name to mount path: mnt-data -> /mnt/data
-                    if prefix == '/':
-                        value = value.replace('-', '/')
-                    value = prefix + value
+                    value = prefix + match.group(1)
                     if value not in seen:
                         seen.add(value)
                         targets.append(value)
@@ -1479,13 +1574,16 @@ class RepairOrchestrator:
                 if value:
                     targets.append(value)
 
+        mount_points = [failed_mount_point(pattern_text)]
         for line in err.get('context_lines') or []:
             if not isinstance(line, str):
                 continue
             match = _DEPENDENCY_MOUNT_RE.search(line)
-            if not match:
-                continue
-            mount_point = match.group(1).rstrip('/')
+            if match:
+                mount_points.append(match.group(1))
+
+        for mount_point in mount_points:
+            mount_point = mount_point.rstrip('/')
             if (not mount_point or mount_point == '/sysroot'
                     or mount_point.startswith('/sysroot/')):
                 continue

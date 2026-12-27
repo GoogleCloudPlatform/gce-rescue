@@ -7,7 +7,7 @@ following gcloud conventions and trivy/kubectl-style design.
 import re
 import textwrap
 from typing import Dict, Any, List, Optional
-from ..core.diagnosis import SEVERITY_ORDER
+from ..core.diagnosis import SEVERITY_ORDER, failed_mount_point
 from ..core.fix_catalog import CATEGORY_FIX_GUIDANCE
 from .colors import red, yellow, green, bold, dim
 from .safe_text import safe_text
@@ -486,19 +486,14 @@ def _extract_identifier(detected_pattern: str) -> Optional[str]:
         (r'LABEL=([\w-]+)', 'LABEL={}'),
         # /dev/disk/by-label/ style
         (r'/by-label/([\w-]+)', 'LABEL={}'),
-        # systemd mount unit: xxx.mount -> /xxx
-        (r'for ([\w.-]+)\.mount', '/{}'),
     ]
 
     for regex, fmt in patterns:
         match = re.search(regex, decoded, re.IGNORECASE)
         if match:
-            value = match.group(1)
-            if fmt == '/{}':
-                value = value.replace('-', '/')
-            return fmt.format(value)
+            return fmt.format(match.group(1))
 
-    return None
+    return failed_mount_point(detected_pattern) or None
 
 
 def _category_label(category: str) -> str:

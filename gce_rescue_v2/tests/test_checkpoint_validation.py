@@ -75,7 +75,8 @@ def _rescue_checkpoint() -> dict:
                 'vm_name': VM, 'original_metadata': {
                     'fingerprint': 'abc=', 'items': [
                         {'key': 'startup-script', 'value': '#!/bin/bash\n'},
-                        {'key': 'empty-key'}]}}},
+                        {'key': 'empty-key'}]},
+                'changed_keys': ['rescue-mode', 'startup-script']}},
         ],
         'context': {
             'vm_name': VM, 'zone': ZONE,
@@ -229,6 +230,10 @@ class TestValidateCheckpoint:
             mode='SHARED'),
         lambda d: d['completed_operations'][5]['rollback_data'][
             'original_metadata']['items'].append({'key': f'k{ESC}', 'value': 'v'}),
+        lambda d: d['completed_operations'][5]['rollback_data'].update(
+            changed_keys='rescue-mode'),
+        lambda d: d['completed_operations'][5]['rollback_data'][
+            'changed_keys'].append(f'k{ESC}'),
     ])
     def test_invalid_checkpoint_is_rejected(self, mutate):
         data = _rescue_checkpoint()

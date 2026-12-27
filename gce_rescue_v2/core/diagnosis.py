@@ -358,6 +358,30 @@ def _fstab_subject(text: str) -> str:
     return ''
 
 
+# No path after 'Dependency failed for': that rule stores only 'for /d'.
+_FAILED_MOUNT_RE = re.compile(
+    r'Failed to mount (/\S*?)[.:]?(?:\s|$)'
+    r'|(?:Failed to mount|Dependency failed for) ([^\s/]+\.mount)\b',
+    re.IGNORECASE)
+
+
+def failed_mount_point(detected_pattern: str) -> str:
+    """Mount point that the fstab repair can look for, '' if none.
+
+    The root, kernel file systems, snaps and the initrd's /sysroot are not
+    disk entries of fstab. Other characters are refused by the repair script.
+    """
+    match = _FAILED_MOUNT_RE.search(detected_pattern)
+    if not match:
+        return ''
+    path = match.group(1) or _fstab_subject(match.group(2))
+    if (f'{path}/'.startswith(('//', '/dev/', '/proc/', '/snap/', '/sys/',
+                               '/sysroot/'))
+            or not re.fullmatch(r'/[A-Za-z0-9/_.:@+=,-]+', path)):
+        return ''
+    return path
+
+
 def _select_matches(pattern_def, text: str, boot_start: int):
     """Pick the match(es) that represent a pattern definition.
 
