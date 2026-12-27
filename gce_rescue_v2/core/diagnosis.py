@@ -427,6 +427,19 @@ def latest_boot_completed(serial_output: str) -> bool:
                for marker in BOOT_SUCCESS_MARKERS)
 
 
+def merge_windows_serial_output(port1: str, port2: str, vm_status: str) -> str:
+    """Combine the two console histories without dating EMS errors by port."""
+    if not port2:
+        return port1
+    # Port 2 has its own boot boundaries. Keep all its evidence unless
+    # port 1 confirms the latest boot completed and port 2 shows a new
+    # boot after the error. Without a boundary latest_boot_output keeps
+    # the whole buffer, including a potentially current failure.
+    if vm_status == 'RUNNING' and latest_boot_completed(port1):
+        port2 = latest_boot_output(port2)
+    return f"{port1}\n{port2}"
+
+
 # OOM kill evidence: the kill line ('Memory cgroup out of memory: Killed
 # process' for a cgroup kill) and, on 4.19+ kernels, the oom-kill summary
 # line with its constraint (CONSTRAINT_MEMCG for a cgroup kill).

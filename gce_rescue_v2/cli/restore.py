@@ -56,8 +56,14 @@ def handle_restore(args: argparse.Namespace) -> int:
     checkpoint = None
     resuming = False
     checkpoint_mgr = CheckpointManager(compute, project, args.zone, args.instance_name)
-    checkpoint = checkpoint_mgr.detect_incomplete(operation_type='restore')
+    checkpoint = checkpoint_mgr.detect_incomplete()
     checkpoint_ui._warn_ignored_checkpoint(checkpoint_mgr, args.instance_name)
+    if checkpoint and checkpoint.is_partial_rescue():
+        checkpoint_ui._print_partial_rescue(
+            checkpoint, args.instance_name, args.zone, project)
+        return 1
+    if checkpoint and checkpoint.operation != 'restore':
+        checkpoint = None  # in rescue mode, only its last check is missing
     if checkpoint and args.quiet:
         checkpoint_ui._print_quiet_checkpoint_block(
             checkpoint, 'restore', args.instance_name, args.zone, project,

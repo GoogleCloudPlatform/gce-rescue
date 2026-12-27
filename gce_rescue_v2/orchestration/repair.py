@@ -38,7 +38,7 @@ from ..core.auth import RetryingHttpRequest
 from ..core.config import RescueConfig, RestoreConfig, VERSION, build_user_agent
 from ..core.diagnosis import (
     has_oom_kill, initramfs_kernel_versions, is_safe_root_device,
-    latest_boot_output, oom_kills_only_memcg,
+    latest_boot_output, merge_windows_serial_output, oom_kills_only_memcg,
 )
 from ..core.fix_catalog import (
     INITRAMFS_REBUILD_PATTERNS, SUPPORTED_FIX_CATEGORIES,
@@ -1896,8 +1896,9 @@ class RepairOrchestrator:
                         instance=self.vm_name, port=2
                     ).execute()
                     port2_output = port2_response.get('contents', '')
-                    if port2_output:
-                        serial_output = f"{serial_output}\n{port2_output}"
+                    serial_output = merge_windows_serial_output(
+                        port1_output, port2_output, 'RUNNING'
+                    )
                 except Exception as e:
                     self._log_debug(
                         f"Could not fetch serial port 2 for boot verify: {e}"

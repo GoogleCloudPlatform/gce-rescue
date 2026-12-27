@@ -938,14 +938,14 @@ def handle_repair(args: argparse.Namespace) -> int:
         # Check for incomplete rescue checkpoint (from interrupted repair).
         # Detection also runs in --quiet mode: starting a fresh rescue over a
         # half-finished one would orphan its disks. Quiet runs only report it.
-        if not in_rescue:
-            checkpoint_mgr = CheckpointManager(
-                compute, project, args.zone, args.instance_name, logger
-            )
-            checkpoint = checkpoint_mgr.detect_incomplete(
-                operation_type='rescue'
-            )
-            _warn_ignored_checkpoint(checkpoint_mgr, args.instance_name)
+        # 'rescue-mode' is set before the original disk is attached again, so
+        # a VM that has it can still be in the middle of a rescue.
+        checkpoint_mgr = CheckpointManager(
+            compute, project, args.zone, args.instance_name, logger
+        )
+        checkpoint = checkpoint_mgr.detect_incomplete(operation_type='rescue')
+        _warn_ignored_checkpoint(checkpoint_mgr, args.instance_name)
+        if checkpoint and (not in_rescue or checkpoint.is_partial_rescue()):
             if checkpoint and args.quiet:
                 logger.warning(
                     "Incomplete %s checkpoint found (step %s of %s, started "
