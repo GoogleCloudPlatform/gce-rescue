@@ -196,6 +196,46 @@ class TestMachineId:
         assert not disk.path(ETC).exists()
 
     @needs_symlinks
+    @pytest.mark.parametrize('link', [
+        '/var', '/var/backups', '/var/backups/gce-rescue'])
+    def test_backup_does_not_follow_a_symlink(self, tmp_path, link):
+        """It would end up on the rescue disk, which is deleted later."""
+        outside = tmp_path / 'rescue-vm'
+        outside.mkdir()
+        disk = Disk(tmp_path)
+        disk.write(ETC, 'broken\n')
+        disk.link(link, outside)
+        assert disk.repair()[0] == 'SUCCESS:1'
+        assert list(outside.iterdir()) == []
+        [backup] = disk.root.glob('etc/gce-rescue-backup-machine-id-*/*')
+        assert backup.read_text() == 'broken\n'
+
+    @needs_symlinks
+    @pytest.mark.parametrize('link', ['/var/log', '/var/log/gce-repair.log'])
+    def test_log_copy_does_not_follow_a_symlink(self, tmp_path, link):
+        outside = tmp_path / 'rescue-vm'
+        outside.mkdir()
+        disk = Disk(tmp_path)
+        is_file = link.endswith('.log')
+        disk.link(link, outside / 'log' if is_file else outside)
+        assert disk.repair()[0] == 'SUCCESS:1'
+        assert list(outside.iterdir()) == []
+
+    def test_log_is_copied_to_the_disk(self, tmp_path):
+        disk = Disk(tmp_path)
+        disk.path('/var/log').mkdir(parents=True)
+        disk.repair()
+        assert 'Repair result: SUCCESS:1' in disk.read('/var/log/gce-repair.log')
+
+    def test_new_id_is_kept_when_dbus_cannot_be_linked(self, tmp_path):
+        disk = Disk(tmp_path)
+        disk.path(DBUS).mkdir(parents=True)
+        result, _, _ = disk.repair()
+        assert result == ('FAILED:/etc/machine-id was regenerated, but '
+                          '/var/lib/dbus/machine-id is not a regular file')
+        assert disk.read(ETC) == NEW_ID
+
+    @needs_symlinks
     def test_symlink_is_replaced_and_its_target_not_touched(self, tmp_path):
         """An absolute link would lead to the ID of the rescue VM."""
         host = tmp_path / 'host-machine-id'

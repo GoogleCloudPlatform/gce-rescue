@@ -2,8 +2,9 @@
 # GCE Repair - machine ID fix script
 #
 # Runs after the affected disk is mounted at /mnt/sysroot. Repairs a missing,
-# empty or invalid /etc/machine-id, which stops systemd and D-Bus early in
-# boot (core/diagnose_rules/machine_id.yaml):
+# empty or invalid /etc/machine-id. Without it systemd uses a temporary ID or
+# none, and services that need the ID fail, such as D-Bus
+# (core/diagnose_rules/machine_id.yaml):
 #
 #   1. Generates a new ID with systemd-machine-id-setup. The tool keeps the ID
 #      of /var/lib/dbus/machine-id when that is a regular file with a valid
@@ -19,9 +20,12 @@
 # Safety rules:
 #   - A valid /etc/machine-id is never changed.
 #   - Replaced files are kept in /var/backups/gce-rescue/ on the root
-#     filesystem, and put back when the repair fails.
+#     filesystem, or in /etc when a part of that path is a symlink.
+#   - /etc/machine-id is put back when no valid ID could be generated. A valid
+#     new ID is kept, also when the D-Bus file cannot be linked to it.
 #   - Symlinks on the affected disk are never followed: an absolute one would
-#     lead to the machine ID of the rescue VM.
+#     lead to the rescue VM, to its machine ID or to its disk, which is
+#     deleted at the end.
 #
 # All logic lives in functions prefixed machine_id_ (fix scripts share one
 # shell, so names must not collide). The script never calls 'exit': later
@@ -57,6 +61,15 @@ machine_id_valid() {
     [ -f "$file" ] && [ ! -L "$file" ] || return 1
     id=$(head -c 64 "$file" 2>/dev/null | tr -d '\0')
     [[ "$id" =~ ^[0-9a-fA-F]{32}$ ]] && [[ "$id" =~ [1-9a-fA-F] ]]
+}
+
+# Whether one of the paths (inside the target) is a symlink.
+machine_id_any_symlink() {
+    local path
+    for path in "$@"; do
+        [ -L "$SYSROOT$path" ] && return 0
+    done
+    return 1
 }
 
 # Copies a file or symlink (path inside the target) to the backup directory.
@@ -122,13 +135,11 @@ machine_id_regenerate() {
 # Links the D-Bus machine ID to /etc/machine-id. Returns 2 when there is
 # nothing to do, 1 on failure (MACHINE_ID_ERROR).
 machine_id_link_dbus() {
-    local file="$SYSROOT$MACHINE_ID_DBUS_FILE" part
-    for part in /var /var/lib /var/lib/dbus; do
-        if [ -L "$SYSROOT$part" ]; then
-            log "$part is a symlink; $MACHINE_ID_DBUS_FILE not checked"
-            return 2
-        fi
-    done
+    local file="$SYSROOT$MACHINE_ID_DBUS_FILE"
+    if machine_id_any_symlink /var /var/lib /var/lib/dbus; then
+        log "A folder of $MACHINE_ID_DBUS_FILE is a symlink; not checked"
+        return 2
+    fi
     if [ -L "$file" ]; then
         case "$(readlink "$file")" in
             /etc/machine-id|../../../etc/machine-id) return 2 ;;
@@ -177,10 +188,14 @@ machine_id_label() {
 }
 
 machine_id_repair() {
-    local fixes=0
+    local fixes=0 stamp
+    stamp=$(date '+%Y%m%d-%H%M%S')
     MACHINE_ID_ERROR=""
     MACHINE_ID_CREATED=""
-    MACHINE_ID_BACKUP_DIR="/var/backups/gce-rescue/machine-id-$(date '+%Y%m%d-%H%M%S')"
+    MACHINE_ID_BACKUP_DIR="/var/backups/gce-rescue/machine-id-$stamp"
+    if machine_id_any_symlink /var /var/backups /var/backups/gce-rescue; then
+        MACHINE_ID_BACKUP_DIR="/etc/gce-rescue-backup-machine-id-$stamp"
+    fi
 
     if ! mountpoint -q "$SYSROOT"; then
         repair_result "FAILED:sysroot not mounted at $SYSROOT"
@@ -205,6 +220,8 @@ machine_id_repair() {
         0) fixes=$((fixes + 1)) ;;
         1)
             machine_id_label
+            [ "$fixes" -eq 0 ] \
+                || MACHINE_ID_ERROR="$MACHINE_ID_FILE was regenerated, but $MACHINE_ID_ERROR"
             repair_result "FAILED:$MACHINE_ID_ERROR"
             return
             ;;
@@ -222,4 +239,8 @@ log "=== machine_id repair started ==="
 machine_id_repair
 
 # Copy full log to affected disk so it survives restore
-cp "$LOGFILE" "$SYSROOT/var/log/gce-repair.log" 2>/dev/null || true
+if machine_id_any_symlink /var /var/log /var/log/gce-repair.log; then
+    log "The path of /var/log/gce-repair.log has a symlink; log not copied"
+else
+    cp "$LOGFILE" "$SYSROOT/var/log/gce-repair.log" 2>/dev/null || true
+fi

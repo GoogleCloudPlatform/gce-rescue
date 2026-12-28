@@ -3135,6 +3135,19 @@ class TestMachineIdDetection:
         names = [e['name'] for e in data['boot_errors']]
         assert 'machine_id_missing' in names
 
+    @pytest.mark.parametrize('line', [
+        "System cannot boot: Missing /etc/machine-id and /etc is mounted "
+        "read-only.",
+        "Cannot open /etc/machine-id: No such file or directory",
+    ])
+    def test_messages_of_systemd_detected(self, line):
+        """Texts of machine_id_setup() in systemd (v239 to v255)."""
+        data = _diagnose(
+            "Linux version 6.1.0-18-cloud-amd64 (debian-kernel@lists)\n"
+            f"[    2.104333] systemd[1]: {line}\n")
+        names = [e['name'] for e in data['boot_errors']]
+        assert names == ['machine_id_missing']
+
     def test_machine_id_cleared_by_completed_boot(self):
         """Boot continues with a transient ID, so a completed later boot
         clears the finding (no survives_boot_success)."""
