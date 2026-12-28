@@ -155,6 +155,7 @@ class SimulatedGCE:
         # What the repair script reports once it has run.
         self.fix_line = '[FIXED] fstab: entry'
         self.serial = ''
+        self._console_later: List[tuple] = []
         self.snapshots: Dict[str, Dict[str, Any]] = {}
         self.snapshot_status = 'READY'
         self._faults: List[_Fault] = []
@@ -271,6 +272,10 @@ class SimulatedGCE:
     def operation_error(self, operation: Dict[str, Any]) -> Optional[str]:
         """The error of a finished operation, None if it succeeded."""
         return self._operations[operation['name']]['error']
+
+    def print_later(self, seconds: float, text: str):
+        """Let the VM print text to its console after some time."""
+        self._console_later.append((self.now + seconds, text))
 
     def reboot(self):
         """Boot again, e.g. to print a console_fault that was just set."""
@@ -589,6 +594,8 @@ class SimulatedGCE:
         return self.vm
 
     def _instances_serialPort(self, name, query, payload):
+        while self._console_later and self._console_later[0][0] <= self.now:
+            self.serial += self._console_later.pop(0)[1]
         self._need('compute.instances.getSerialPortOutput')
         return {'contents': self.serial if query.get('port', '1') == '1' else ''}
 

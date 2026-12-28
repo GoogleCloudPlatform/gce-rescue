@@ -53,6 +53,11 @@ OUT_OF_MEMORY = (
     'oom-kill:constraint=CONSTRAINT_NONE,global_oom,task=java,pid=812\n'
     'Out of memory: Killed process 812 (java) total-vm:4096000kB\n')
 
+BOOT = '[    0.000000] Linux version 6.1.0-18-cloud-amd64 (x)\n'
+BOOTED = '[    9.000000] systemd[1]: Startup finished in 9.0s.\n'
+PANIC = ('[    1.500000] Kernel panic - not syncing: VFS: Unable to mount '
+         'root fs on unknown-block(0,0)\n')
+
 MACHINE_TYPE_CALLS = ['setMetadata', 'stop', 'setMachineType', 'start',
                       'setMetadata']
 
@@ -334,6 +339,29 @@ def test_interrupted_rescue_then_repair(gce_with_data_disk, position):
 
 
 # --- interrupted restore ----------------------------------------------------
+
+# The steps are complete at the 14th request, so nothing is left to finish.
+@pytest.mark.parametrize('flags', [(), ('--quiet',)], ids=['ask', 'quiet'])
+@pytest.mark.parametrize('position', cases(RESTORE_CALLS, only=range(1, 14)))
+def test_interrupted_restore_phase_then_repair(gce, position, flags):
+    """Repair changes nothing and names the command that gets the VM back."""
+    before = gce.vm_state()
+    gce.console_fault = FSTAB_TIMEOUT
+    gce.reboot()
+    gce.interrupt(len(RESCUE_CALLS) + position)
+    assert gce.run('repair', '--quiet') == 130
+    interrupted = gce.vm_state()
+
+    assert gce.run('repair', *flags) == 1
+    assert gce.calls == []
+    assert gce.questions == []
+    assert gce.vm_state() == interrupted
+    [command] = re.findall(r'\$ gce-rescue (.*)', gce.output)
+    assert command == f'restore vm-1 --zone={ZONE} --project={PROJECT}'
+
+    assert gce.run('restore', choice='1') == 0
+    assert_restored(gce, before)
+
 
 @pytest.mark.parametrize('position', cases(RESTORE_CALLS))
 def test_interrupted_restore_continue(rescued, position):
@@ -1021,3 +1049,82 @@ class TestModelRefuses:
         gce.denied.add('compute.instances.stop')
         self.refused(403, api, 'instances', 'stop')
         assert gce.vm['status'] == 'RUNNING'
+
+
+# --- errors of earlier boots -------------------------------------------------
+
+@pytest.mark.parametrize('later, command_result, message', [
+    ([(60, BOOTED)], 0, 'Nothing to repair'),
+    ([], 1, 'neither finished nor showed an error'),
+])
+def test_old_error_is_not_repaired(gce, later, command_result, message):
+    before = gce.vm_state()
+    gce.serial = BOOT + FSTAB_TIMEOUT + BOOT
+    for seconds, text in later:
+        gce.print_later(seconds, text)
+    assert gce.run('repair', '--quiet') == command_result
+    assert message in gce.output
+    assert 'has not finished yet' in gce.output
+    assert gce.calls == []
+    assert gce.vm_state() == before
+
+
+def test_repair_right_after_a_reset(gce):
+    """No error is on the console yet, but the VM is not healthy either."""
+    gce.console_fault = FSTAB_TIMEOUT
+    gce.serial = BOOT + BOOTED + BOOT
+    gce.print_later(100, FSTAB_TIMEOUT)
+    assert gce.run('repair', '--quiet') == 0
+    assert plain(gce.calls) == RESCUE_CALLS + RESTORE_CALLS
+
+
+def test_boot_without_any_result(gce):
+    gce.serial = BOOT + BOOTED + BOOT
+    assert gce.run('repair', '--quiet') == 1
+    assert 'neither finished nor showed an error' in gce.output
+    assert gce.calls == []
+
+
+def test_start_of_the_boot_no_longer_on_the_console(gce):
+    gce.serial = 'vm-1 kernel: some later message\n' * 5
+    assert gce.run('repair', '--quiet') == 0
+    assert 'has not finished yet' not in gce.output
+
+
+def test_unfinished_boot_shows_the_earlier_error(gce):
+    gce.serial = BOOT + FSTAB_TIMEOUT + BOOT
+    assert gce.run('repair', '--quiet') == 1
+    assert 'From an earlier boot (not repaired):' in gce.output
+    assert '[FSTAB]' in gce.output
+
+
+@pytest.mark.parametrize('later', [
+    [(100, FSTAB_TIMEOUT)],
+    # The VM restarts at once, so the error is never in the latest boot.
+    [(20, FSTAB_TIMEOUT + BOOT)],
+])
+def test_repair_waits_for_the_error_of_the_latest_boot(gce, later):
+    before = gce.vm_state()
+    gce.console_fault = FSTAB_TIMEOUT
+    gce.serial = BOOT + FSTAB_TIMEOUT.replace('sdc', 'sdb') + BOOT
+    for seconds, text in later:
+        gce.print_later(seconds, text)
+    assert gce.run('repair', '--quiet') == 0
+    assert plain(gce.calls) == RESCUE_CALLS + RESTORE_CALLS
+    assert_restored(gce, before)
+
+
+def test_error_of_the_latest_boot_is_repaired_without_waiting(gce):
+    gce.console_fault = FSTAB_TIMEOUT
+    gce.serial = BOOT + PANIC + BOOT + BOOTED
+    gce.reboot()
+    assert gce.run('repair', '--quiet') == 0
+    assert 'has not finished yet' not in gce.output
+
+
+def test_old_errors_after_a_clean_reboot(gce):
+    gce.serial = (BOOT + '[FAILED] Failed to start ssh.service - OpenBSD '
+                  'Secure Shell server.\n' + BOOTED + BOOT + BOOTED)
+    assert gce.run('repair', '--quiet') == 0
+    assert '[SSH]' in gce.output
+    assert gce.calls == []
