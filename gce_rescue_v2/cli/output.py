@@ -5,7 +5,16 @@ import sys
 import threading
 import time
 import yaml
-from typing import Dict, Any
+from typing import Dict, Any, Optional
+
+from ..utils.colors import error_prefix
+from ..utils.command_result import PREFLIGHT, current_result
+
+
+def print_error(message: str, step: Optional[str] = PREFLIGHT) -> None:
+    """Print an error, and keep it for the result document."""
+    print(f"{error_prefix()} {message}", file=sys.stderr)
+    current_result().record_error(message, step)
 
 
 class OutputFormatter:
@@ -73,11 +82,13 @@ class _Spinner:
             sys.stdout.flush()
 
     def _spin(self):
+        # The stream of the command: it can outlive the redirect in main().
+        stdout = sys.stdout
         dots = ['.  ', '.. ', '...']
         idx = 0
         while not self._stop:
-            sys.stdout.write(f"\r{self._message}{dots[idx]}")
-            sys.stdout.flush()
+            stdout.write(f"\r{self._message}{dots[idx]}")
+            stdout.flush()
             idx = (idx + 1) % len(dots)
             time.sleep(0.4)
 

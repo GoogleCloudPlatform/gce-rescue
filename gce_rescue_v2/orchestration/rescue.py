@@ -18,6 +18,7 @@ from ..core.config import RescueConfig, OS_TYPE_WINDOWS, OS_TYPE_LINUX, build_us
 from .compose import (
     compose_startup_script, compose_startup_script_windows, strip_shebang,
 )
+from ..utils.command_result import PREFLIGHT, current_result
 from ..utils.os_detection import (
     detect_os_type, get_os_display_name, detect_architecture, ARCH_ARM64,
     get_rescue_disk_type, detect_os_flavor, detect_boot_mode
@@ -269,6 +270,8 @@ class RescueOrchestrator:
         import sys
         import time
 
+        # The stream of the command: it can outlive the redirect in main().
+        stdout = sys.stdout
         dots = ['.  ', '.. ', '...']
         idx = 0
 
@@ -287,8 +290,8 @@ class RescueOrchestrator:
                     phases_str = dots[idx]
 
             line = f"\r ({current_step}/{self._total_steps}) [{phases_str}"
-            sys.stdout.write(line)
-            sys.stdout.flush()
+            stdout.write(line)
+            stdout.flush()
             idx = (idx + 1) % len(dots)
             time.sleep(0.4)
 
@@ -345,6 +348,11 @@ class RescueOrchestrator:
         """Log error message."""
         if self.logger:
             self.logger.error(message)
+
+    def _log_failure(self, message: str, step: Optional[str] = None):
+        """Log the reason why the command fails, and keep it for the result."""
+        self._log_error(message)
+        current_result().record_error(message, step)
 
     def _create_tracked_compute(self, user_agent: str):
         """Wrap self.compute with a custom User-Agent header for analytics.
@@ -605,7 +613,7 @@ class RescueOrchestrator:
             try:
                 extract_premount_blocks(strip_shebang(self.config.fix_script))
             except ValueError as e:
-                self._log_error(f"Invalid --fix-script: {e}")
+                self._log_failure(f"Invalid --fix-script: {e}", PREFLIGHT)
                 return False
 
         runner = ValidationRunner()
@@ -846,12 +854,13 @@ class RescueOrchestrator:
                                     tracked, source_image
                                 )
                             except ValueError as e:
-                                self._log_error(str(e))
+                                self._log_failure(str(e), "Create Rescue Disk")
                                 self._finish_progress(False)
                                 self._rollback()
                                 return False
                             except Exception as e:
-                                self._log_error(f"Failed to inspect custom rescue image: {e}")
+                                self._log_failure(f"Failed to inspect custom rescue image: {e}",
+                                                  "Create Rescue Disk")
                                 self._finish_progress(False)
                                 self._rollback()
                                 return False
@@ -1051,6 +1060,7 @@ class RescueOrchestrator:
                     else:
                         self._no_snapshot(result.message)
                     if self.config.require_snapshot:
+                        current_result().record_error(result.message, "Create Snapshot")
                         self._finish_progress(False, error=result.error)
                         self._rollback()
                         return False
@@ -1078,6 +1088,7 @@ class RescueOrchestrator:
                     tracking_label=self._ua('disk-resize-orig')
                 )
                 if not resize_res.success:
+                    current_result().record_error(resize_res.message, "Resize Disk")
                     self._finish_progress(False, error=resize_res.error)
                     self._rollback()
                     return False
@@ -1161,7 +1172,7 @@ class RescueOrchestrator:
             raise
         except Exception as e:
             self._finish_progress(False)
-            self._log_error(f"Unexpected error during rescue: {str(e)}")
+            self._log_failure(f"Unexpected error during rescue: {str(e)}")
             self._rollback()
             return False
 
@@ -1206,10 +1217,10 @@ class RescueOrchestrator:
 
         if not problems:
             return True
-        self._log_error(
+        self._log_failure(
             f"Cannot resume: gce-rescue could not confirm that the "
             f"{' and the '.join(problems)} named in the interrupted run "
-            f"belong to instance [{self.vm_name}]. Nothing was changed.")
+            f"belong to instance [{self.vm_name}]. Nothing was changed.", PREFLIGHT)
         self._log_error("Check the instance and its disks:")
         self._log_error(f"  $ gcloud compute instances describe {self.vm_name} {flags}")
         for command in commands:

@@ -7,12 +7,13 @@ import uuid
 from datetime import datetime
 from ..core.config import RescueConfig, OS_TYPE_WINDOWS, build_user_agent
 from ..core.error_messages import get_error_suggestion
-from ..utils.colors import error_prefix, warning_prefix, note_prefix, clear_lines
+from ..utils.command_result import current_result
+from ..utils.colors import warning_prefix, note_prefix, clear_lines
 from ..utils.logger import setup_logging
 from ..utils.snapshots import safety_snapshot_prefix
 from ..orchestration.checkpoint import CheckpointManager
 from ..orchestration import RescueOrchestrator
-from .output import OutputFormatter
+from .output import OutputFormatter, print_error
 from . import preflight
 from . import checkpoint_ui
 
@@ -35,7 +36,7 @@ def handle_rescue(args: argparse.Namespace) -> int:
 
     # Validate project is set
     if not project:
-        print(f"{error_prefix()} No project specified.", file=sys.stderr)
+        print_error("No project specified.")
         print("", file=sys.stderr)
         print("Please specify a project using one of these methods:", file=sys.stderr)
         print("  1. --project=PROJECT_ID flag", file=sys.stderr)
@@ -48,8 +49,9 @@ def handle_rescue(args: argparse.Namespace) -> int:
         auth = AuthManager()
         compute, project = auth.get_client(project)
     except Exception as e:
-        print(f"{error_prefix()} Authentication failed: {e}", file=sys.stderr)
+        print_error(f"Authentication failed: {e}", 'Authentication')
         return 1
+    current_result().fields['project'] = project
 
     # Check for an incomplete rescue. Detection also runs in --quiet mode:
     # starting a fresh rescue over a half-finished one fails later on the VM
@@ -70,6 +72,7 @@ def handle_rescue(args: argparse.Namespace) -> int:
         action = checkpoint_ui._prompt_incomplete_operation(checkpoint, 'rescue')
 
         if action == 'abort':
+            current_result().record_aborted()
             return 0
         elif action == 'rollback':
             success = checkpoint_ui._handle_checkpoint_rollback(
@@ -92,7 +95,7 @@ def handle_rescue(args: argparse.Namespace) -> int:
             user_agent=ua
         )
         if not valid:
-            print(f"{error_prefix()} {error_msg}", file=sys.stderr)
+            print_error(error_msg)
             return 1
 
         # Local SSD safety gate (shared with repair). In --quiet mode, require
@@ -103,7 +106,7 @@ def handle_rescue(args: argparse.Namespace) -> int:
         )
         has_local_ssd = bool(local_ssds)
         if ssd_err:
-            print(f"{error_prefix()} {ssd_err}", file=sys.stderr)
+            print_error(ssd_err)
             return 1
 
         # Validate --rescue-image BEFORE confirmation (fast-fail on bad URL,
@@ -116,7 +119,7 @@ def handle_rescue(args: argparse.Namespace) -> int:
                 session_id=session_id, command='rescue', mode=mode,
             )
             if err:
-                print(f"{error_prefix()} {err}", file=sys.stderr)
+                print_error(err)
                 return 1
             args.custom_rescue_image_size_gb = size_gb
 
@@ -131,7 +134,7 @@ def handle_rescue(args: argparse.Namespace) -> int:
             instance_name=args.instance_name, zone=args.zone,
         )
         if policy_err:
-            print(f"{error_prefix()} {policy_err}", file=sys.stderr)
+            print_error(policy_err)
             return 1
 
     # Interactive confirmation (unless --quiet or resuming)
@@ -177,6 +180,7 @@ def handle_rescue(args: argparse.Namespace) -> int:
 
         if response not in ('y', 'yes'):
             print("\nAborted by user.")
+            current_result().record_aborted()
             return 0
 
         clear_lines(lines_printed)
@@ -231,6 +235,7 @@ def handle_rescue(args: argparse.Namespace) -> int:
 
         # Execute
         if not orchestrator.execute():
+            current_result().record_step_failure(orchestrator)
             if checkpoint and orchestrator.rollback_from_checkpoint:
                 checkpoint_ui._roll_back_failed_resume(
                     compute, project, zone, vm_name, 'rescue', logger
@@ -355,22 +360,18 @@ def handle_rescue(args: argparse.Namespace) -> int:
 
         logger.info("")
 
-        # Format output
-        if args.format != 'disable':
-            result = {
-                'instanceName': vm_name,
-                'zone': zone,
-                'project': project or 'default',
-                'status': 'RESCUE_MODE',
-                'operation': 'rescue',
-                'success': True
-            }
-            print(OutputFormatter.format_output(result, args.format))
+        # json and yaml are printed by main(), also when the command fails
+        current_result().status = 'RESCUE_MODE'
+        if args.format == 'table':
+            print(OutputFormatter.format_output(
+                current_result().document('rescue', vm_name, zone, project, 0),
+                args.format))
 
         return 0
 
     except Exception as e:
         error_msg = str(e)
+        current_result().record_error(error_msg)
         suggestion = get_error_suggestion(error_msg)
         if suggestion:
             logger.error(suggestion.format(
