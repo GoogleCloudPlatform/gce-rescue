@@ -5,7 +5,8 @@
 category: machine_id
 os: linux
 fix_guidance: "chroot into /mnt/sysroot and regenerate the machine ID: rm -f /etc/machine-id && systemd-machine-id-setup (also remove /var/lib/dbus/machine-id if it is a stale copy)"
-auto_repair: false
+# Automated repair: startup_scripts/fixes/machine_id_fix.sh
+auto_repair: true
 
 patterns:
   - name: machine_id_missing

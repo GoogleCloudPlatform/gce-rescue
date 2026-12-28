@@ -321,6 +321,8 @@ SUPPORTED FIXES
     - grub: Reinstalls GRUB and regenerates its configuration (Linux)
     - initramfs: Rebuilds the initramfs of the kernel that failed to boot
       (boots the previous kernel if the rebuild fails) (Linux)
+    - machine_id: Regenerates a missing, empty or invalid /etc/machine-id
+      (Linux)
     - selinux: Schedules a full relabel (/.autorelabel); switches
       SELINUXTYPE= to the installed policy or reinstalls a missing one
       (selinux=0 on the kernel command line if that is not possible);
