@@ -1723,6 +1723,41 @@ class TestDiagnoseFilesystemRedTeamRegressions:
         assert 'cpu_lockup' in categories
         assert 'fstab' in categories
 
+    @pytest.mark.parametrize("marker, expected", [
+        ("systemd[1]: Startup finished in 5s.", True),
+        ("[  400.101332] systemd[1]: Startup finished in 5s.", True),
+        ("Startup finished in 5s.", True),
+        (
+            "Dec 27 10:00:00 vm systemd[1]: Startup finished in 5s.",
+            True,
+        ),
+        (
+            "Dec 27 10:00:00 vm systemd[1781]: Startup finished in 107ms.",
+            False,
+        ),
+        ("[  OK  ] Startup finished in 5s.", True),
+        ("systemd[1781]: Startup finished in 107ms.", False),
+        ("[  400.101332] systemd[1781]: Startup finished in 107ms.", False),
+    ])
+    def test_boot_success_marker_formats(self, marker, expected):
+        """Only genuine system startup markers indicate boot completion."""
+        from gce_rescue_v2.core.diagnosis import latest_boot_completed
+
+        assert latest_boot_completed(marker + "\n") == expected
+
+    def test_user_session_does_not_hide_cpu_lockup(self):
+        """User session startup must not suppress CPU lockup findings."""
+        serial = (
+            "[  241.693421] watchdog: BUG: soft lockup - "
+            "CPU#0 stuck for 22s! [stress-ng-cpu:1523]\n"
+            "[  400.101332] systemd[1781]: Startup finished in 107ms.\n"
+        )
+        data = _diagnose(serial)
+        assert data['diagnosis_status'] == 'boot_errors_detected'
+        assert 'cpu_lockup_soft_lockup' in [
+            e['name'] for e in data['boot_errors']
+        ]
+
     def test_recovered_lockup_before_boot_success_is_suppressed(self):
         """A lockup that happened BEFORE the last successful boot marker on a
         RUNNING VM is history: boot-success suppression clears it and the VM
