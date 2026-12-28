@@ -103,6 +103,12 @@ class DiagnosisReportFormatter:
         if total == 0:
             return f"Result:    {green('No boot issues detected')}"
 
+        earlier = sum(1 for e in errors if e.get('earlier_boot'))
+        if earlier == total:
+            return (f"Result:    No issues in the latest boot, {earlier} from "
+                    f"earlier boots")
+        errors = [e for e in errors if not e.get('earlier_boot')]
+        total = len(errors)
         counts = {}
         for err in errors:
             sev = err['severity']
@@ -117,8 +123,9 @@ class DiagnosisReportFormatter:
         issue_word = "issue" if total == 1 else "issues"
         breakdown = ", ".join(parts)
         summary = f"{total} {issue_word} found ({breakdown})"
+        history = f", {earlier} from earlier boots" if earlier else ""
 
-        return f"Result:    {red(summary)}"
+        return f"Result:    {red(summary)}{history}"
 
     def _format_errors_report(self, diagnosis: Dict[str, Any],
                               skip_fix_section: bool = False) -> str:
@@ -138,7 +145,14 @@ class DiagnosisReportFormatter:
 
         # Format each issue
         for error in errors:
-            lines.append(self._format_single_issue(error, diagnosis))
+            if not error.get('earlier_boot'):
+                lines.append(self._format_single_issue(error, diagnosis))
+        earlier = [e for e in errors if e.get('earlier_boot')]
+        if earlier:
+            lines.append("From earlier boots (for information only):")
+            lines.append("")
+            for error in earlier:
+                lines.append(self._format_single_issue(error, diagnosis))
 
         # Consolidated fix section (omitted when repair command handles it)
         if not skip_fix_section:
@@ -212,7 +226,10 @@ class DiagnosisReportFormatter:
                     "it last started.\n"
                     "If it happens again, run diagnose again."
                 )
-            return ""
+            if diagnosis.get('latest_boot') == 'completed':
+                return "No action needed: the latest boot finished."
+            return ("The latest boot has not finished yet. Run diagnose again "
+                    "in a few minutes.")
 
         issue_word = "this issue" if len(errors) == 1 else "these issues"
         lines = [f"To fix {issue_word}:", ""]

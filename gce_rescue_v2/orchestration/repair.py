@@ -253,6 +253,10 @@ RESTORE_SUBSTEP_LABELS = {
 }
 
 
+# How long repair waits for a boot that just started to finish or to fail. A
+# mount that fails takes systemd 90 seconds, plus the start of the VM.
+LATEST_BOOT_WAIT_SECONDS = 120
+
 # Metadata of a VM whose machine type is being changed: 'PREVIOUS NEW'.
 MACHINE_TYPE_CHANGE_KEY = 'gce-rescue-machine-type-change'
 _MACHINE_TYPE_CHANGE_RE = re.compile(r'([a-z0-9-]{1,63}) ([a-z0-9-]{1,63})')
@@ -437,19 +441,41 @@ class RepairOrchestrator:
         return True
 
     def diagnose(self) -> Optional[Dict[str, Any]]:
-        """Run diagnosis and return the diagnosis dict (or None on failure)."""
+        """Run diagnosis and return the diagnosis dict (or None on failure).
+
+        'boot_errors' holds what the latest boot shows, plus out-of-memory
+        kills of earlier boots (see oom_resize_blocker). Other errors of
+        earlier boots are in 'earlier_boot_errors': nothing is repaired for
+        them.
+        """
+        return self._diagnose(stabilize=True)
+
+    def diagnose_when_booted(self) -> Optional[Dict[str, Any]]:
+        """diagnose(), once the latest boot has finished or failed.
+
+        Waits LATEST_BOOT_WAIT_SECONDS at most.
+        """
+        return self._diagnose(wait_for_boot=LATEST_BOOT_WAIT_SECONDS)
+
+    def _diagnose(self, **options) -> Optional[Dict[str, Any]]:
         diagnose_op = DiagnoseOperation(
             self.compute, self.project, self.zone, self.logger
         )
         result = diagnose_op.execute(
-            self.vm_name, tracking_label=self._ua('diagnose'), stabilize=True
+            self.vm_name, tracking_label=self._ua('diagnose'), **options
         )
 
         if not result.success:
             self._log_error(f"Diagnosis failed: {result.message}")
             return None
 
-        return result.rollback_data
+        diagnosis = result.rollback_data
+        earlier = [e for e in diagnosis['boot_errors']
+                   if e.get('earlier_boot') and e['category'] != 'oom']
+        return dict(
+            diagnosis, earlier_boot_errors=earlier,
+            boot_errors=[e for e in diagnosis['boot_errors']
+                         if e not in earlier])
 
     def _filesystem_errors_on_boot_disk(self, diagnosis: Dict[str, Any]) -> bool:
         """Whether the filesystem findings could concern the boot disk.
@@ -2094,7 +2120,10 @@ class RepairOrchestrator:
                     for e in diagnosis.boot_errors if not e.earlier_boot
                 ]
                 if not error_descs:
-                    return {'verified': True, 'errors': []}
+                    if diagnosis.latest_boot == 'completed':
+                        return {'verified': True, 'errors': []}
+                    error_descs = [
+                        f"boot: the VM has not finished booting after {waited}s"]
                 self._log_debug(
                     f"Boot verification: {len(error_descs)} error(s) still detected"
                 )

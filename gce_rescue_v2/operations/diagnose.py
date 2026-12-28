@@ -11,6 +11,7 @@ from googleapiclient.errors import HttpError
 
 from ..core.diagnosis import (
     analyze_serial_output, DiagnosisResult, merge_windows_serial_output,
+    restarted_since, without_latest_boot,
 )
 from ..utils.os_detection import (
     detect_os_type, detect_os_flavor, detect_architecture, detect_license_type,
@@ -29,7 +30,8 @@ class DiagnoseOperation(BaseOperation):
         return "Diagnose VM"
 
     def execute(self, vm_name: str, tracking_label: str = None,
-                stabilize: bool = False) -> OperationResult:
+                stabilize: bool = False,
+                wait_for_boot: int = 0) -> OperationResult:
         """Execute diagnosis by fetching and analyzing serial console output.
 
         Args:
@@ -37,6 +39,8 @@ class DiagnoseOperation(BaseOperation):
             tracking_label: Optional tracking label for usage analytics.
             stabilize: When True and VM is RUNNING, poll until diagnosis
                 stabilizes (2 consecutive identical results) before returning.
+            wait_for_boot: Seconds to wait for the latest boot of a RUNNING
+                VM to finish or to fail.
 
         Returns:
             OperationResult with diagnosis data in rollback_data field
@@ -96,7 +100,13 @@ class DiagnoseOperation(BaseOperation):
                 )
 
             # Use stabilization polling for RUNNING VMs when requested
-            if stabilize and vm_status == 'RUNNING':
+            if wait_for_boot and vm_status == 'RUNNING':
+                diagnosis_dict = self._wait_for_latest_boot(
+                    compute, vm_name, vm_status, wait_for_boot,
+                    os_type=os_type, os_flavor=os_flavor,
+                    architecture=architecture, license_type=license_type
+                )
+            elif stabilize and vm_status == 'RUNNING':
                 diagnosis_dict = self._stabilize_diagnosis(
                     compute, vm_name, vm_status,
                     os_type=os_type, os_flavor=os_flavor,
@@ -318,7 +328,8 @@ class DiagnoseOperation(BaseOperation):
                 }
                 for err in diagnosis.boot_errors
             ],
-            'recommendations': diagnosis.recommendations
+            'recommendations': diagnosis.recommendations,
+            'latest_boot': diagnosis.latest_boot
         }
 
     def _diagnosis_signature(self, diagnosis_dict: dict) -> tuple:
@@ -514,6 +525,52 @@ class DiagnoseOperation(BaseOperation):
                 return last_result
 
             time.sleep(poll_interval)
+
+    def _wait_for_latest_boot(self, compute, vm_name: str, vm_status: str,
+                              max_seconds: int, poll_interval: int = 5,
+                              **os_info) -> dict:
+        """Poll the serial console until the latest boot finished or failed.
+
+        A VM in a crash loop can restart faster than it is polled. When a new
+        boot starts while this one is watched, the watched boot has ended, so
+        its errors count.
+
+        Returns:
+            Diagnosis dict: of the first poll that shows a finished boot or an
+            error of the latest boot, else of the last poll.
+        """
+        def analyze(text):
+            return self._analyze_serial(text, vm_name, vm_status, **os_info)
+
+        def has_current_error(diagnosis):
+            return any(not e.get('earlier_boot')
+                       for e in diagnosis['boot_errors'])
+
+        watched = None
+        restarted = False
+        for poll in range(max_seconds // poll_interval + 1):
+            if poll:
+                time.sleep(poll_interval)
+            serial_output = self._fetch_serial_output(
+                compute, vm_name, os_info['os_type'], vm_status)
+            diagnosis = analyze(serial_output)
+            if has_current_error(diagnosis):
+                # More errors of the same boot can follow.
+                stable = self._stabilize_diagnosis(
+                    compute, vm_name, vm_status, **os_info)
+                return stable if has_current_error(stable) else diagnosis
+            if diagnosis.get('latest_boot') == 'completed':
+                return diagnosis
+            if watched is not None and restarted_since(serial_output, watched):
+                self._log_debug("A new boot started while waiting")
+                restarted = True
+            watched = serial_output
+            if restarted:
+                previous = analyze(without_latest_boot(serial_output))
+                if has_current_error(previous):
+                    return previous
+        self._log_debug(f"No result of the latest boot after {max_seconds}s")
+        return diagnosis
 
     def rollback(self, rollback_data: dict,
                  tracking_label: Optional[str] = None) -> bool:
