@@ -29,8 +29,8 @@ from .preflight import (
     check_local_ssd_quiet_gate,
 )
 from .checkpoint_ui import (
-    _handle_checkpoint_rollback, _print_quiet_checkpoint_block,
-    _read_vm, _warn_ignored_checkpoint,
+    _handle_checkpoint_rollback, _print_interrupted_restore,
+    _print_quiet_checkpoint_block, _read_vm, _warn_ignored_checkpoint,
 )
 
 # Human-readable labels for fix categories, shared by the repair plan
@@ -1009,6 +1009,19 @@ def handle_repair(args: argparse.Namespace) -> int:
         spinner.stop()
 
     if vm:
+        # An interrupted restore comes before everything else: it can leave
+        # the VM in rescue mode, stopped, or running with a rescue disk left
+        # over, and only 'restore' can finish it.
+        checkpoint_mgr = CheckpointManager(
+            compute, project, args.zone, args.instance_name, logger
+        )
+        checkpoint = checkpoint_mgr.detect_incomplete()
+        _warn_ignored_checkpoint(checkpoint_mgr, args.instance_name)
+        if checkpoint and checkpoint.operation == 'restore':
+            _print_interrupted_restore(
+                checkpoint, args.instance_name, args.zone, project)
+            return 1
+
         # Validate --rescue-image BEFORE any destructive ops. Same shared
         # helper used by handle_rescue. Resolved size is mutated onto the
         # orchestrator's config so the inner rescue phase uses it.
@@ -1043,16 +1056,11 @@ def handle_repair(args: argparse.Namespace) -> int:
         metadata_items = vm.get('metadata', {}).get('items', [])
         in_rescue = any(item.get('key') == 'rescue-mode' for item in metadata_items)
 
-        # Check for incomplete rescue checkpoint (from interrupted repair).
+        # Incomplete rescue checkpoint (from interrupted repair).
         # Detection also runs in --quiet mode: starting a fresh rescue over a
         # half-finished one would orphan its disks. Quiet runs only report it.
         # 'rescue-mode' is set before the original disk is attached again, so
         # a VM that has it can still be in the middle of a rescue.
-        checkpoint_mgr = CheckpointManager(
-            compute, project, args.zone, args.instance_name, logger
-        )
-        checkpoint = checkpoint_mgr.detect_incomplete(operation_type='rescue')
-        _warn_ignored_checkpoint(checkpoint_mgr, args.instance_name)
         if checkpoint and (not in_rescue or checkpoint.is_partial_rescue()):
             if checkpoint and args.quiet:
                 logger.warning(

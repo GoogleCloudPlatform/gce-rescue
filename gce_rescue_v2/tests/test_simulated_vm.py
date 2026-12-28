@@ -340,6 +340,29 @@ def test_interrupted_rescue_then_repair(gce_with_data_disk, position):
 
 # --- interrupted restore ----------------------------------------------------
 
+# The steps are complete at the 14th request, so nothing is left to finish.
+@pytest.mark.parametrize('flags', [(), ('--quiet',)], ids=['ask', 'quiet'])
+@pytest.mark.parametrize('position', cases(RESTORE_CALLS, only=range(1, 14)))
+def test_interrupted_restore_phase_then_repair(gce, position, flags):
+    """Repair changes nothing and names the command that gets the VM back."""
+    before = gce.vm_state()
+    gce.console_fault = FSTAB_TIMEOUT
+    gce.reboot()
+    gce.interrupt(len(RESCUE_CALLS) + position)
+    assert gce.run('repair', '--quiet') == 130
+    interrupted = gce.vm_state()
+
+    assert gce.run('repair', *flags) == 1
+    assert gce.calls == []
+    assert gce.questions == []
+    assert gce.vm_state() == interrupted
+    [command] = re.findall(r'\$ gce-rescue (.*)', gce.output)
+    assert command == f'restore vm-1 --zone={ZONE} --project={PROJECT}'
+
+    assert gce.run('restore', choice='1') == 0
+    assert_restored(gce, before)
+
+
 @pytest.mark.parametrize('position', cases(RESTORE_CALLS))
 def test_interrupted_restore_continue(rescued, position):
     rescued.interrupt(position)

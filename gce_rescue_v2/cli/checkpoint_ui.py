@@ -183,6 +183,19 @@ def _print_partial_rescue(checkpoint: CheckpointData, vm_name: str, zone: str,
           file=sys.stderr)
 
 
+def _print_interrupted_restore(checkpoint: CheckpointData, vm_name: str,
+                               zone: str, project: str) -> None:
+    """Explain that repair cannot run until the restore is finished."""
+    print(f"{error_prefix()} The restore of instance [{vm_name}] was interrupted"
+          f" after {safe_text(checkpoint.current_step)} of"
+          f" {safe_text(checkpoint.total_steps)} steps. It has to be finished"
+          f" before repair can run. Nothing was changed.", file=sys.stderr)
+    print("", file=sys.stderr)
+    print("Run restore and choose Continue to finish it:", file=sys.stderr)
+    print(f"  $ gce-rescue restore {vm_name} --zone={zone} --project={project}",
+          file=sys.stderr)
+
+
 def _confirm_disk(question: str, details: List[str], name: str) -> bool:
     """Ask the operator about a disk gce-rescue could not confirm.
 
