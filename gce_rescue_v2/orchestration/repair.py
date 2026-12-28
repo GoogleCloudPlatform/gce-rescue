@@ -54,9 +54,7 @@ from ..operations import (
 )
 from ..utils.colors import green, red
 from ..utils.snapshots import find_safety_snapshots
-from ..utils.os_detection import (
-    detect_boot_mode, detect_os_flavor, managed_by_mig,
-)
+from ..utils.os_detection import detect_boot_mode, detect_os_flavor
 # Composition helpers shared with the rescue orchestrator (re-exported here
 # for backward compatibility; RESCUE_COMPLETE_MARKER is the marker used by
 # the rescue startup script).
@@ -763,8 +761,7 @@ class RepairOrchestrator:
         Returns None when the machine type repair applies: the diagnosis
         has an oom finding, the latest boot has a kill, at least one kill
         in that boot was VM-wide (not a memory cgroup hitting its own
-        limit), no managed instance group would revert the change from
-        its template, and Compute Engine supports the change for this VM.
+        limit), and Compute Engine supports the change for this VM.
 
         Kills stay in the serial buffer across reboots, so only the latest
         boot is looked at, the same as the check after the change
@@ -773,12 +770,6 @@ class RepairOrchestrator:
         if not any(e.get('category') == 'oom'
                    for e in diagnosis.get('boot_errors', [])):
             return "no out-of-memory kill was detected"
-        if managed_by_mig(self._vm_info or {}):
-            return (
-                "the VM belongs to a managed instance group, which recreates "
-                "it from its instance template; change the machine type in "
-                "the template instead"
-            )
         compute = self._create_tracked_client(self._ua('oom-serial'))
         serial_output = compute.instances().getSerialPortOutput(
             project=self.project, zone=self.zone, instance=self.vm_name

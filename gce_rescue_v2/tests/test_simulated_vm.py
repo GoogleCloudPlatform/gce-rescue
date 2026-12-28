@@ -709,6 +709,213 @@ def test_machine_type_change_without_saved_progress(out_of_memory):
     assert gce.vm_state() == expected
 
 
+# --- disk operations that end after the limit (#323) -------------------------
+
+# The commands wait 300 seconds for an operation.
+RESCUE_DISK_CALLS = [
+    'detach boot-disk', 'attach rescue-disk', 'attach boot-disk']
+RESTORE_DISK_CALLS = [
+    'detach rescue-disk', 'detach boot-disk', 'attach boot-disk']
+
+
+@pytest.mark.parametrize('call', RESCUE_DISK_CALLS)
+def test_rescue_goes_on_when_the_disks_have_changed(gce, call):
+    gce.delay(call, 301)
+    assert gce.run('rescue', '--quiet') == 0
+    assert plain(gce.calls) == RESCUE_CALLS
+    assert gce.in_rescue_mode()
+
+
+@pytest.mark.parametrize('call', RESTORE_DISK_CALLS)
+def test_restore_goes_on_when_the_disks_have_changed(rescued, call):
+    rescued.delay(call, 301)
+    assert rescued.run('restore', '--quiet') == 0
+    assert plain(rescued.calls) == RESTORE_CALLS
+    assert_restored(rescued, rescued.original)
+
+
+@pytest.mark.parametrize('failing, call', [
+    ('insert', 'attach boot-disk'), ('start', 'detach rescue-disk')])
+def test_rollback_goes_on_when_the_disks_have_changed(gce, failing, call):
+    before = gce.vm_state()
+    gce.fail(failing)
+    gce.delay(call, 301)
+    assert gce.run('rescue', '--quiet') == 1
+    assert_restored(gce, before)
+
+
+@pytest.mark.parametrize('resumed', [False, True])
+@pytest.mark.parametrize('call', RESCUE_DISK_CALLS)
+def test_late_change_of_a_rescue_is_undone(gce, call, resumed):
+    before = gce.vm_state()
+    if resumed:
+        gce.interrupt('stop')
+        gce.run('rescue', '--quiet')
+    gce.delay(call, 400)
+    assert gce.run('rescue', choice='1') == 1
+    assert_restored(gce, before)
+
+
+@pytest.mark.parametrize('resumed', [False, True])
+@pytest.mark.parametrize('call', RESTORE_DISK_CALLS)
+def test_late_change_of_a_restore_is_undone(rescued, call, resumed):
+    if resumed:
+        rescued.interrupt('stop')
+        rescued.run('restore', '--quiet')
+    rescued.delay(call, 400)
+    assert rescued.run('restore', choice='1') == 1
+    assert rescued.in_rescue_mode()
+    assert rescued.run('restore', '--quiet') == 0
+    assert_restored(rescued, rescued.original)
+
+
+@pytest.mark.parametrize('call', RESCUE_DISK_CALLS)
+def test_late_operation_that_fails_is_not_undone(gce, call):
+    before = gce.vm_state()
+    gce.delay(call, 400, 'RESOURCE_NOT_READY')
+    assert gce.run('rescue', '--quiet') == 1
+    assert_restored(gce, before)
+    assert 'ROLLBACK FAILED' not in gce.output
+
+
+@pytest.mark.parametrize('choice', ['1', '2'])
+@pytest.mark.parametrize('call', RESCUE_DISK_CALLS)
+def test_rescue_undoes_nothing_while_a_disk_operation_runs(gce, call, choice):
+    before = gce.vm_state()
+    gce.delay(call, 1000)
+    assert gce.run('rescue', '--quiet') == 1
+    assert plain(gce.calls)[-1] == call
+    assert 'gcloud compute operations describe operation-' in gce.output
+
+    assert gce.run('rescue', choice=choice) == 0
+    if choice == '1':
+        assert gce.in_rescue_mode()
+        assert gce.run('restore', '--quiet') == 0
+    assert_restored(gce, before)
+
+
+@pytest.mark.parametrize('choice', ['1', '2'])
+@pytest.mark.parametrize('call', RESTORE_DISK_CALLS)
+def test_restore_undoes_nothing_while_a_disk_operation_runs(
+        rescued, call, choice):
+    rescued.delay(call, 1000)
+    assert rescued.run('restore', '--quiet') == 1
+    assert plain(rescued.calls)[-1] == call
+
+    assert rescued.run('restore', choice=choice) == 0
+    if choice == '2':
+        assert rescued.in_rescue_mode()
+        assert rescued.run('restore', '--quiet') == 0
+    assert_restored(rescued, rescued.original)
+
+
+# --- VMs that are not supported (#323) ---------------------------------------
+
+def regional_boot_disk(gce):
+    disk = gce.vm['disks'][0]
+    disk['source'] = disk['source'].replace(
+        f'zones/{ZONE}', 'regions/us-central1')
+
+
+def customer_key_on_boot_disk(gce):
+    gce.vm['disks'][0]['diskEncryptionKey'] = {'sha256': 'aGFzaA=='}
+
+
+def customer_key_on_data_disk(gce):
+    gce.vm['disks'][1]['diskEncryptionKey'] = {'sha256': 'aGFzaA=='}
+
+
+def created_by_group(gce, scope=f'zones/{ZONE}'):
+    gce.vm['metadata']['items'].append({
+        'key': 'created-by',
+        'value': f'projects/123/{scope}/instanceGroupManagers/web'})
+
+
+def in_zonal_group(gce):
+    created_by_group(gce)
+    gce.groups = [f'zones/{ZONE}/unmanaged', f'zones/{ZONE}/web']
+
+
+def in_regional_group(gce):
+    created_by_group(gce, 'regions/us-central1')
+    gce.groups = ['regions/us-central1/web']
+
+
+def in_unknown_group(gce):
+    in_zonal_group(gce)
+    gce.denied.add('compute.instances.listReferrers')
+
+
+@pytest.mark.parametrize('command', ['rescue', 'repair'])
+@pytest.mark.parametrize('kind, messages', [
+    (regional_boot_disk, [
+        'Regional boot disk [boot-disk] is not supported',
+        'can only detach and re-attach a zonal boot disk',
+        '--disk=boot-disk --disk-scope=regional']),
+    (customer_key_on_boot_disk, [
+        'Disk [boot-disk] has a customer-supplied encryption key',
+        'needs the key to start the VM again',
+        'start vm-1 --csek-key-file=KEY_FILE --zone=us-central1-a']),
+    (customer_key_on_data_disk, [
+        'Disk [data-disk] has a customer-supplied encryption key']),
+    (in_zonal_group, [
+        'VM belongs to managed instance group [web]',
+        'can recreate a stopped VM from its instance template',
+        'abandon-instances web --instances=vm-1 --zone=us-central1-a'
+        ' --project=test-project']),
+    (in_regional_group, [
+        'VM belongs to managed instance group [web]',
+        'abandon-instances web --instances=vm-1 --region=us-central1'
+        ' --project=test-project']),
+    (in_unknown_group, [
+        "Required 'compute.instances.listReferrers' permission",
+        'gcloud compute instances remove-metadata vm-1 --keys=created-by'
+        ' --zone=us-central1-a --project=test-project']),
+])
+def test_unsupported_vm_is_not_changed(gce_with_data_disk, command, kind,
+                                       messages):
+    gce = gce_with_data_disk
+    kind(gce)
+    gce.console_fault = FSTAB_TIMEOUT
+    gce.reboot()
+    before = gce.vm_state()
+
+    assert gce.run(command, '--quiet') == 1
+    assert gce.calls == []
+    assert gce.vm_state() == before
+    for message in messages:
+        assert message in gce.output
+
+
+@pytest.mark.parametrize('groups', [[], [f'zones/{ZONE}/unmanaged']])
+def test_vm_that_its_group_has_abandoned(gce, groups):
+    """The created-by key stays on it."""
+    created_by_group(gce)
+    gce.groups = groups
+    before = gce.vm_state()
+    assert gce.run('rescue', '--quiet') == 0
+    assert gce.run('restore', '--quiet') == 0
+    assert gce.vm_state() == before
+
+
+def test_machine_type_of_a_vm_that_its_group_has_abandoned(out_of_memory):
+    created_by_group(out_of_memory)
+    out_of_memory.run(*OOM_REPAIR)
+    assert out_of_memory.calls == MACHINE_TYPE_CALLS
+
+
+def test_disk_with_a_cloud_kms_key(gce):
+    gce.vm['disks'][0]['diskEncryptionKey'] = {
+        'kmsKeyName': 'projects/p/locations/l/keyRings/r/cryptoKeys/k'}
+    assert gce.run('rescue', '--quiet') == 0
+
+
+@pytest.mark.parametrize('kind', [customer_key_on_boot_disk, in_zonal_group])
+def test_unsupported_vm_in_rescue_mode_is_restored(rescued, kind):
+    kind(rescued)
+    assert rescued.run('restore', '--quiet') == 0
+
+
 # --- safety snapshot --------------------------------------------------------
 
 def test_disk_with_the_longest_name():

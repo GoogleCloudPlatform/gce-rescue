@@ -70,7 +70,8 @@ _MACHINE_TYPES = [
 _METHODS = {
     'instances': ('get', 'stop', 'start', 'attachDisk', 'detachDisk',
                   'setMetadata', 'setMachineType', 'getSerialPortOutput',
-                  'getGuestAttributes', 'testIamPermissions'),
+                  'getGuestAttributes', 'testIamPermissions',
+                  'listReferrers'),
     'disks': ('get', 'insert', 'delete', 'createSnapshot',
               'testIamPermissions'),
     'snapshots': ('get', 'list', 'delete'),
@@ -125,11 +126,12 @@ class ApiError(Exception):
 
 class _Fault:
     def __init__(self, kind: str, call: Union[str, int], times: Optional[int],
-                 message: str = ''):
+                 message: str = '', seconds: float = 0):
         self.kind = kind
         self.call = call
         self.times = times
         self.message = message
+        self.seconds = seconds
 
 
 class SimulatedGCE:
@@ -158,6 +160,8 @@ class SimulatedGCE:
         self._console_later: List[tuple] = []
         self.snapshots: Dict[str, Dict[str, Any]] = {}
         self.snapshot_status = 'READY'
+        # Instance groups the VM is in, e.g. 'zones/us-central1-a/web'.
+        self.groups: List[str] = []
         self._faults: List[_Fault] = []
         self._operations: Dict[str, Dict[str, Any]] = {}
         self._request_ids: Dict[str, str] = {}
@@ -266,7 +270,8 @@ class SimulatedGCE:
 
     def finish_operations(self):
         """Let everything finish that still runs at Compute Engine."""
-        self.now += 60
+        self.now = max([self.now + 60] + [
+            operation['done_at'] for operation in self._operations.values()])
         self._settle()
 
     def operation_error(self, operation: Dict[str, Any]) -> Optional[str]:
@@ -289,6 +294,16 @@ class SimulatedGCE:
              message: str = 'ZONE_RESOURCE_POOL_EXHAUSTED'):
         """End matching operations in an error (times=None: every one)."""
         self._faults.append(_Fault('fail', call, times, message))
+
+    def delay(self, call: str, seconds: float, message: str = ''):
+        """Let the first matching operation end after this time only.
+
+        Args:
+            call: The request that starts it.
+            seconds: How long it runs. The commands wait 300 seconds.
+            message: The error it ends in, if any.
+        """
+        self._faults.append(_Fault('late', call, 1, message, seconds))
 
     def outage(self, after: str, reads: int = 0):
         """Make the VM unreadable for a minute, once a request was made.
@@ -408,10 +423,13 @@ class SimulatedGCE:
         if kind == 'unsent':
             raise KeyboardInterrupt
         name = f'operation-{len(self._operations) + 1}'
+        error = fault.message if kind in ('fail', 'late') else None
         self._operations[name] = {
-            'done_at': self.now + _DURATION.get(call, _DEFAULT_DURATION),
-            'effect': None if kind == 'fail' else effect,
-            'error': fault.message if kind == 'fail' else None,
+            'done_at': self.now + (
+                fault.seconds if kind == 'late'
+                else _DURATION.get(call, _DEFAULT_DURATION)),
+            'effect': None if error else effect,
+            'error': error,
             'status': 'RUNNING',
         }
         if request_id:
@@ -592,6 +610,21 @@ class SimulatedGCE:
             if outage['until'] and self.now < outage['until']:
                 raise ApiError(503, 'The service is currently unavailable')
         return self.vm
+
+    def _instances_referrers(self, name, query, payload):
+        self._need('compute.instances.listReferrers')
+        # One per page, so that a caller has to read all of them.
+        page = int(query.get('pageToken', 0))
+        result = {'items': []}
+        for group in self.groups[page:page + 1]:
+            scope, location, group_name = group.split('/')
+            result['items'].append({
+                'target': self.vm['selfLink'], 'referenceType': 'MEMBER_OF',
+                'referrer': f'{_ROOT}projects/{PROJECT}/{scope}/{location}/'
+                            f'instanceGroups/{group_name}'})
+        if page + 1 < len(self.groups):
+            result['nextPageToken'] = str(page + 1)
+        return result
 
     def _instances_serialPort(self, name, query, payload):
         while self._console_later and self._console_later[0][0] <= self.now:

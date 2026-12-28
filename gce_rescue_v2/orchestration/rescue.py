@@ -1527,6 +1527,9 @@ fi
 
     def _rollback(self):
         """Rollback all operations."""
+        if not self.rollback_handler.wait_for_late_step(
+                self.state_tracker, self.operations_map):
+            return
         if self._resume_from_step:
             self.rollback_from_checkpoint = True
             self._log_error("")

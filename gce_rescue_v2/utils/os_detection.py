@@ -9,7 +9,8 @@ Detects VM characteristics:
 - Confidential VM configuration
 """
 
-from typing import Dict, Any, Tuple
+import re
+from typing import Dict, Any, Optional, Tuple
 from ..core.config import OS_TYPE_LINUX, OS_TYPE_WINDOWS
 
 # Architecture types
@@ -231,17 +232,24 @@ def get_rescue_disk_type(vm: Dict[str, Any], default: str = 'pd-balanced') -> st
     return default
 
 
-def managed_by_mig(vm: Dict[str, Any]) -> bool:
-    """Whether the VM belongs to a managed instance group.
+def created_by_mig(vm: Dict[str, Any]) -> Optional[str]:
+    """The managed instance group that created the VM, if one did.
 
     The MIG sets the 'created-by' metadata key to its instanceGroupManagers
-    URL, and recreates or reconfigures the VM from its instance template.
+    URL. The key stays when the VM is abandoned, so it does not show that the
+    VM still belongs to the group.
+
+    Returns:
+        The end of that URL, e.g.
+        'zones/us-central1-a/instanceGroupManagers/web'
     """
     for item in vm.get('metadata', {}).get('items', []) or []:
-        if (item.get('key') == 'created-by'
-                and '/instanceGroupManagers/' in (item.get('value') or '')):
-            return True
-    return False
+        if item.get('key') == 'created-by':
+            url = re.search(
+                r'(zones|regions)/[^/]+/instanceGroupManagers/[^/]+$',
+                item.get('value') or '')
+            return url.group() if url else None
+    return None
 
 
 def detect_architecture(vm: Dict[str, Any]) -> str:
