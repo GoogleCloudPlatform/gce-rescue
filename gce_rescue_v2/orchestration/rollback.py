@@ -5,7 +5,7 @@ Handles rollback of operations when something fails.
 Undoes operations in reverse order with dependency checking.
 """
 
-from typing import List, Set
+from typing import Callable, List, Optional, Set
 from .state import StateTracker, OperationState
 from ..operations.base import BaseOperation
 
@@ -14,10 +14,22 @@ from ..operations.base import BaseOperation
 # Key = operation that depends on successful rollback of Value
 # If Value rollback fails, Key should be skipped
 ROLLBACK_DEPENDENCIES = {
-    # Don't start VM if boot disk re-attach failed
-    "Stop VM": ["Detach Boot Disk"],
-    # Don't attach original disk if VM is in broken state
-    "Attach Original Disk": ["Stop VM"],
+    # Don't start VM if boot disk re-attach failed ("Detach Rescue Disk" is
+    # the same step of a restore)
+    "Stop VM": ["Detach Boot Disk", "Detach Rescue Disk"],
+    # A rescue is undone in this order. While the original disk is still
+    # attached as a second disk it cannot become the boot disk, so the VM
+    # keeps running from the rescue disk.
+    "Start VM": ["Attach Original Disk"],
+    "Set Metadata": ["Attach Original Disk"],
+    "Attach Rescue Disk": ["Attach Original Disk", "Start VM"],
+    "Create Rescue Disk": ["Attach Rescue Disk"],
+    # Undoing a restore starts with "Start VM"; the boot disk cannot be
+    # detached from a running VM.
+    "Attach Original Disk": ["Stop VM", "Start VM"],
+    "Detach Original Disk": ["Attach Original Disk"],
+    "Detach Boot Disk": ["Attach Rescue Disk"],
+    "Detach Rescue Disk": ["Attach Original Disk"],
 }
 
 # Critical operations - if these fail during rollback, abort remaining rollbacks
@@ -95,7 +107,9 @@ class RollbackHandler:
         return False
 
     def rollback(self, state_tracker: StateTracker,
-                operations_map: dict) -> bool:
+                 operations_map: dict,
+                 label_for: Optional[Callable[[str], Optional[str]]] = None
+                 ) -> bool:
         """
         Rollback all successful operations in reverse order with dependency checking.
 
@@ -103,6 +117,11 @@ class RollbackHandler:
             state_tracker: Tracker with operation states
             operations_map: Map of operation names to operation instances
                            e.g., {"Stop VM": stop_vm_operation}
+            label_for: Optional callable mapping an operation name to the
+                User-Agent for its rollback API calls (orchestrators build
+                step/rollback-<original-step>). When omitted, or when it
+                returns None, the operation rolls back with its default
+                client.
 
         Returns:
             True if all rollbacks succeeded, False if any failed
@@ -136,7 +155,9 @@ class RollbackHandler:
             # Check if we should skip due to failed dependencies
             if self._should_skip_rollback(op_name):
                 self._log_error(f"  [SKIP] {op_name}: skipped due to failed dependency")
-                self._log_error(f"         (Cannot {op_name.lower()} safely after previous rollback failure)")
+                self._log_error(f"         (Cannot undo it safely after previous rollback failure)")
+                # Steps that depend on this one are skipped too.
+                self.failed_rollbacks.add(op_name)
                 all_succeeded = False
                 continue
 
@@ -153,9 +174,16 @@ class RollbackHandler:
                 self._log_debug(f"  → {op_name}: no rollback needed")
                 continue
 
-            # Perform rollback
+            # Perform rollback (tagged for usage tracking when a label
+            # builder was supplied; operations without one keep working)
             try:
-                success = operation.rollback(op_state.rollback_data)
+                label = label_for(op_name) if label_for else None
+                if label:
+                    success = operation.rollback(
+                        op_state.rollback_data, tracking_label=label
+                    )
+                else:
+                    success = operation.rollback(op_state.rollback_data)
 
                 if success:
                     self._log_debug(f"  [OK] Rolled back: {op_name}")
@@ -188,7 +216,8 @@ class RollbackHandler:
             self._log_error("=" * 60)
             self._log_error("")
             self._log_error("Manual intervention required:")
-            self._log_error("  1. Check VM status: gcloud compute instances describe <vm> --zone=<zone>")
+            self._log_error("  1. Check VM status: gcloud compute instances describe <vm>"
+                            " --zone=<zone> --project=<project>")
             self._log_error("  2. Check attached disks")
             self._log_error("  3. Manually reattach boot disk if needed")
             self._log_error("  4. Start VM manually once disk is attached")

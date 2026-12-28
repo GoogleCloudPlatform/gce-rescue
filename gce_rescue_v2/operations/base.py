@@ -12,13 +12,18 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Optional, Dict, Any
 import re
+import socket
+import ssl
 import time
 import json
 
 from googleapiclient import discovery
-import googleapiclient.http
+import googleapiclient.errors
+import google.auth.exceptions
 import google_auth_httplib2
 import httplib2
+
+from ..core.auth import RetryingHttpRequest
 
 
 def extract_error_message(exception: Exception) -> str:
@@ -204,7 +209,8 @@ class BaseOperation(ABC):
         pass
 
     @abstractmethod
-    def rollback(self, rollback_data: Dict[str, Any]) -> bool:
+    def rollback(self, rollback_data: Dict[str, Any],
+                 tracking_label: Optional[str] = None) -> bool:
         """
         Rollback (undo) this operation.
 
@@ -213,6 +219,9 @@ class BaseOperation(ABC):
 
         Args:
             rollback_data: Data saved during execute()
+            tracking_label: Optional User-Agent for the rollback's API
+                calls (step/rollback-<step>), like execute()'s
+                tracking_label. Without it the untracked client is used.
 
         Returns:
             True if rollback successful, False otherwise
@@ -261,12 +270,38 @@ class BaseOperation(ABC):
             auth_http = google_auth_httplib2.AuthorizedHttp(
                 credentials, http=httplib2.Http()
             )
-            return googleapiclient.http.HttpRequest(auth_http, *args, **kwargs)
+            return RetryingHttpRequest(auth_http, *args, **kwargs)
 
         return discovery.build(
             'compute', 'v1', credentials=credentials,
             cache_discovery=False, requestBuilder=_request_builder
         )
+
+    def _rollback_client(self, tracking_label: Optional[str]):
+        """Return the compute client for a rollback's mutating API call.
+
+        Mirrors execute(): the tracked client when a label is given, else
+        self.compute. Building the tracked client must never stop a
+        rollback, so a failure there falls back to self.compute.
+
+        Args:
+            tracking_label: User-Agent string, or None.
+
+        Returns:
+            Compute API client.
+        """
+        if not tracking_label:
+            return self.compute
+        try:
+            return self._create_tracked_client(tracking_label)
+        except (AttributeError, TypeError, ValueError,
+                googleapiclient.errors.Error,
+                google.auth.exceptions.GoogleAuthError) as e:
+            self._log_debug(
+                f"Could not create tracked client for rollback ({e}); "
+                "using the default client"
+            )
+            return self.compute
 
     def _wait_for_status(self, check_func, target_status: str, timeout: int = 300) -> bool:
         """
@@ -289,11 +324,20 @@ class BaseOperation(ABC):
                 return False
 
             # Check current status
-            current_status = check_func()
-            self._log_debug(f"Current status: {current_status}, Target: {target_status}")
+            try:
+                current_status = check_func()
+                self._log_debug(f"Current status: {current_status}, Target: {target_status}")
 
-            if current_status == target_status:
-                return True
+                if current_status == target_status:
+                    return True
+            except googleapiclient.errors.HttpError as e:
+                if e.resp.status != 429 and not 500 <= e.resp.status < 600:
+                    raise
+                self._log_debug(f"Error checking status: {e}")
+            except (TimeoutError, ConnectionError, socket.gaierror,
+                    socket.timeout, ssl.SSLError,
+                    httplib2.ServerNotFoundError) as e:
+                self._log_debug(f"Error checking status: {e}")
 
             # Wait before checking again
             time.sleep(5)

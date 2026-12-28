@@ -8,10 +8,14 @@ Tests:
 - Error handling
 """
 
+import socket
+import ssl
 import time
 from unittest.mock import Mock
 
 import pytest
+from googleapiclient.errors import HttpError
+from httplib2 import Response
 
 from gce_rescue_v2.operations.base import BaseOperation
 
@@ -126,3 +130,74 @@ class TestWaitForStatus:
         result = self.op._wait_for_status(check_func, "STOPPED", timeout=5)
         assert result is False
 
+    @pytest.mark.parametrize("error", [
+        HttpError(Response({"status": "503"}), b"unavailable"),
+        HttpError(Response({"status": "429"}), b"rate limited"),
+        ConnectionResetError("connection reset"),
+        TimeoutError("timed out"),
+        socket.timeout("socket timed out"),
+        ssl.SSLEOFError("unexpected EOF"),
+    ])
+    def test_status_polling_retries(self, error, monkeypatch):
+        sleep = Mock()
+        monkeypatch.setattr(time, "sleep", sleep)
+        check_func = Mock(side_effect=[error, "STOPPED"])
+        assert self.op._wait_for_status(check_func, "STOPPED") is True
+        sleep.assert_called_once()
+        assert check_func.call_count == 2
+
+    @pytest.mark.parametrize("error", [
+        HttpError(Response({"status": "403"}), b"forbidden"),
+        HttpError(Response({"status": "404"}), b"not found"),
+        KeyError("status"),
+    ])
+    def test_status_polling_propagates_permanent_error(self, error, monkeypatch):
+        sleep = Mock()
+        monkeypatch.setattr(time, "sleep", sleep)
+        check_func = Mock(side_effect=[error, "STOPPED"])
+        with pytest.raises(type(error)) as exc:
+            self.op._wait_for_status(check_func, "STOPPED")
+        assert exc.value is error
+        check_func.assert_called_once()
+        sleep.assert_not_called()
+
+
+class TestRetryingHttpRequest:
+    """Tests for RetryingHttpRequest default retry behavior."""
+
+    def test_defaults_num_retries(self, monkeypatch):
+        """execute() passes DEFAULT_HTTP_RETRIES when num_retries is omitted."""
+        import googleapiclient.http
+        from gce_rescue_v2.core.auth import DEFAULT_HTTP_RETRIES, RetryingHttpRequest
+
+        captured = {}
+
+        def fake_super_execute(self, http=None, num_retries=0):
+            captured["http"] = http
+            captured["num_retries"] = num_retries
+            return {"ok": True}
+
+        monkeypatch.setattr(googleapiclient.http.HttpRequest, "execute", fake_super_execute)
+        req = RetryingHttpRequest(
+            Mock(), lambda resp, content: content, "https://example.com"
+        )
+        assert req.execute() == {"ok": True}
+        assert captured["num_retries"] == DEFAULT_HTTP_RETRIES
+
+    def test_respects_explicit_num_retries(self, monkeypatch):
+        """execute() preserves an explicit num_retries override."""
+        import googleapiclient.http
+        from gce_rescue_v2.core.auth import RetryingHttpRequest
+
+        captured = {}
+
+        def fake_super_execute(self, http=None, num_retries=0):
+            captured["num_retries"] = num_retries
+            return {"ok": True}
+
+        monkeypatch.setattr(googleapiclient.http.HttpRequest, "execute", fake_super_execute)
+        req = RetryingHttpRequest(
+            Mock(), lambda resp, content: content, "https://example.com"
+        )
+        req.execute(num_retries=0)
+        assert captured["num_retries"] == 0

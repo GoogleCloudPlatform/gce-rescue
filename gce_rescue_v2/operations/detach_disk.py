@@ -5,7 +5,9 @@ Detaches a Compute Engine persistent disk from a VM instance. Rollback re-
 attaches the disk using the captured original configuration.
 """
 
+from uuid import uuid4
 import time
+from typing import Optional
 from .base import BaseOperation, OperationResult, extract_error_message
 from ..core.error_messages import get_error_suggestion, DISK_DETACH_FAILED
 
@@ -69,6 +71,8 @@ class DetachDiskOperation(BaseOperation):
                         'deviceName': disk['deviceName'],
                         'mode': disk.get('mode', 'READ_WRITE')
                     }
+                    if disk.get('interface'):
+                        disk_info['interface'] = disk['interface']
                     break
 
             if not disk_info:
@@ -84,6 +88,7 @@ class DetachDiskOperation(BaseOperation):
             compute = self._create_tracked_client(tracking_label) if tracking_label else self.compute
             # Detach the disk
             operation = compute.instances().detachDisk(
+                requestId=str(uuid4()),
                 project=self.project,
                 zone=self.zone,
                 instance=vm_name,
@@ -138,13 +143,16 @@ class DetachDiskOperation(BaseOperation):
                 error=error_detail
             )
 
-    def rollback(self, rollback_data: dict) -> bool:
+    def rollback(self, rollback_data: dict,
+                 tracking_label: Optional[str] = None) -> bool:
         """
         Re-attach the disk that was detached by this operation.
 
         Args:
             rollback_data (dict): Data from `execute()` including `vm_name`
                 and `disk_info` (source, boot, autoDelete, deviceName, mode).
+            tracking_label (str, optional): User-Agent for the rollback's
+                API call (see BaseOperation.rollback).
 
         Returns:
             bool: True if rollback succeeded; False if re-attachment failed.
@@ -168,16 +176,23 @@ class DetachDiskOperation(BaseOperation):
                 'deviceName': disk_info['deviceName'],
                 'mode': disk_info['mode']
             }
+            if disk_info.get('interface'):
+                attach_body['interface'] = disk_info['interface']
 
-            operation = self.compute.instances().attachDisk(
+            compute = self._rollback_client(tracking_label)
+            operation = compute.instances().attachDisk(
+                requestId=str(uuid4()),
                 project=self.project,
                 zone=self.zone,
                 instance=vm_name,
                 body=attach_body
             ).execute()
 
-            # Wait for operation to complete
-            self._wait_for_operation(operation)
+            # Wait for operation to complete; a failed operation must not
+            # be reported as rolled back.
+            if not self._wait_for_operation(operation):
+                self._log_error(f"Rollback failed: {self.name} did not complete")
+                return False
 
             self._log_info(f"  [OK] Disk re-attached")
             return True

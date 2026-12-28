@@ -8,6 +8,7 @@ Tests:
 - Command handlers (diagnose, rescue, restore, repair)
 """
 
+import argparse
 import time
 from unittest.mock import Mock
 
@@ -307,6 +308,13 @@ class TestShowRepairResults:
         captured = capsys.readouterr()
         assert 'already valid' in captured.out.lower()
 
+    @pytest.mark.parametrize('status', ['success', 'no_issues'])
+    def test_boot_errors_after_repair(self, status, capsys):
+        result = {'status': status, 'boot_verified': False,
+                  'boot_errors_after': ['kernel: panic']}
+        assert cli._show_repair_results(result, 'my-vm') == 1
+        assert 'kernel: panic' in capsys.readouterr().out
+
     def test_show_repair_results_no_fix_available(self, capsys):
         """no_fix status should indicate no automated fix."""
         result = {
@@ -318,7 +326,7 @@ class TestShowRepairResults:
             'duration_seconds': 0,
         }
         exit_code = cli._show_repair_results(result, 'my-vm')
-        assert exit_code == 0
+        assert exit_code == 1
         captured = capsys.readouterr()
         assert 'No automated fix' in captured.out
 
@@ -366,6 +374,24 @@ class TestShowRepairResults:
         assert exit_code == 1
         captured = capsys.readouterr()
         assert 'restore' in captured.err.lower()
+
+    @pytest.mark.parametrize('status', [
+        'success', 'no_issues', 'failed', 'mount_failed', 'rescue_failed',
+        'restore_failed', 'unknown'])
+    def test_only_a_usable_snapshot_is_called_a_backup(self, capsys, status):
+        """Every result names the backup, or says why there is none."""
+        result = {'status': status, 'error': 'boom', 'snapshot_name': 'snap-1'}
+        cli._show_repair_results(result, 'my-vm')
+        captured = capsys.readouterr()
+        assert 'Backup snapshot: snap-1' in captured.out + captured.err
+
+        result['snapshot_warning'] = 'Could not confirm snap-1'
+        cli._show_repair_results(result, 'my-vm')
+        captured = capsys.readouterr()
+        output = captured.out + captured.err
+        assert 'WARNING: Could not confirm snap-1' in output
+        assert 'Backup snapshot' not in output
+        assert 'To revert' not in output
 
     def test_show_repair_results_includes_duration(self, capsys):
         """Results should include formatted duration."""
@@ -786,7 +812,7 @@ class TestHandleRescue:
 class TestHandleRestore:
     """Tests for handle_restore CLI handler."""
 
-    def _setup_restore(self, monkeypatch, validate=True, execute=True):
+    def _setup_restore(self, monkeypatch, validate=True, execute=True, disks=None):
         """Common setup for restore handler tests."""
         from gce_rescue_v2.cli import preflight
         monkeypatch.setattr(preflight, "get_gcloud_config", lambda key: "test-proj")
@@ -795,7 +821,9 @@ class TestHandleRestore:
 
         monkeypatch.setattr(
             preflight, "_validate_vm_for_restore",
-            lambda c, p, z, vm, user_agent=None: (True, {"disks": [], "metadata": {"items": [{"key": "rescue-mode", "value": "1"}]}}, None),
+            lambda c, p, z, vm, user_agent=None: (True, {
+                "disks": disks or [],
+                "metadata": {"items": [{"key": "rescue-mode", "value": "1"}]}}, None),
         )
 
         class FakeOrchestrator:
@@ -839,6 +867,131 @@ class TestHandleRestore:
         exit_code = cli.handle_restore(args)
         assert exit_code == 1
 
+    # --- Local SSD pre-flight (issue #325) ---
+
+    @staticmethod
+    def _scratch_disks(*names):
+        """Boot disk plus real SCRATCH (Local SSD) disks, as the API returns."""
+        disks = [{"boot": True, "type": "PERSISTENT", "deviceName": "sda"}]
+        for name in names:
+            disk = {"boot": False, "type": "SCRATCH", "interface": "NVME"}
+            if name is not None:
+                disk["deviceName"] = name
+            disks.append(disk)
+        return disks
+
+    @staticmethod
+    def _interactive_args():
+        """restore args without --quiet (the plan and prompt are shown)."""
+        return cli.create_parser().parse_args(
+            ["restore", "vm-1", "--zone", "us-central1-a",
+             "--project", "test-proj", "--format", "disable"]
+        )
+
+    @staticmethod
+    def _track_orchestrator(monkeypatch):
+        """Replace the orchestrator class with a counting stand-in."""
+        built = []
+
+        class Counting:
+            def __init__(self, **kwargs):
+                built.append(kwargs)
+                self.original_disk_name = "orig-disk"
+
+            def validate(self):
+                return True
+
+            def execute(self):
+                return True
+
+        monkeypatch.setattr("gce_rescue_v2.cli.restore.RestoreOrchestrator", Counting)
+        return built
+
+    def test_handle_restore_local_ssd_quiet_requires_force(self, monkeypatch, capsys):
+        """restore --quiet on a Local SSD VM fails fast asking for --force."""
+        self._setup_restore(monkeypatch, disks=self._scratch_disks("local-ssd-0"))
+        built = self._track_orchestrator(monkeypatch)
+
+        args = _parse_args("restore")  # --quiet, no --force
+        exit_code = cli.handle_restore(args)
+
+        assert exit_code == 1
+        err = capsys.readouterr().err
+        assert "local-ssd-0" in err
+        assert "--force" in err
+        assert ("gce-rescue restore vm-1 --zone=us-central1-a"
+                " --project=test-proj --quiet --force") in err
+        assert built == []
+
+    def test_handle_restore_local_ssd_quiet_force_proceeds(self, monkeypatch, capsys):
+        """restore --quiet --force on a Local SSD VM runs the restore."""
+        self._setup_restore(monkeypatch, disks=self._scratch_disks("local-ssd-0"))
+        built = self._track_orchestrator(monkeypatch)
+
+        args = _parse_args("restore", extra=["--force"])
+        exit_code = cli.handle_restore(args)
+
+        assert exit_code == 0
+        assert len(built) == 1
+        assert "--force" not in capsys.readouterr().err
+
+    def test_handle_restore_local_ssd_plan_warns(self, monkeypatch, capsys):
+        """Interactive plan names every Local SSD and says its data is lost."""
+        self._setup_restore(
+            monkeypatch, disks=self._scratch_disks("local-ssd-0", "local-ssd-1")
+        )
+        built = self._track_orchestrator(monkeypatch)
+        monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+
+        exit_code = cli.handle_restore(self._interactive_args())
+
+        assert exit_code == 0
+        assert len(built) == 1
+        out = capsys.readouterr().out
+        assert "Data on Local SSDs (local-ssd-0, local-ssd-1) will be permanently lost." in out
+
+    def test_handle_restore_local_ssd_plan_declined_does_nothing(self, monkeypatch, capsys):
+        """Answering "n" after the Local SSD warning leaves the VM alone."""
+        self._setup_restore(monkeypatch, disks=self._scratch_disks("local-ssd-0"))
+        built = self._track_orchestrator(monkeypatch)
+        monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+
+        exit_code = cli.handle_restore(self._interactive_args())
+
+        assert exit_code == 0
+        assert built == []
+        out = capsys.readouterr().out
+        assert "local-ssd-0" in out
+        assert "permanently lost" in out
+        assert "Aborted by user." in out
+
+    def test_handle_restore_local_ssd_without_device_name(self, monkeypatch, capsys):
+        """A SCRATCH disk without deviceName is still reported (as "unknown")."""
+        self._setup_restore(monkeypatch, disks=self._scratch_disks(None))
+        built = self._track_orchestrator(monkeypatch)
+
+        exit_code = cli.handle_restore(_parse_args("restore"))
+
+        assert exit_code == 1
+        assert "unknown" in capsys.readouterr().err
+        assert built == []
+
+    def test_handle_restore_no_local_ssd_no_warning(self, monkeypatch, capsys):
+        """Without Local SSDs: no warning, and --quiet works without --force."""
+        self._setup_restore(monkeypatch, disks=self._scratch_disks())
+        built = self._track_orchestrator(monkeypatch)
+
+        assert cli.handle_restore(_parse_args("restore")) == 0
+        assert len(built) == 1
+        captured = capsys.readouterr()
+        assert "Local SSD" not in captured.out + captured.err
+
+        monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+        assert cli.handle_restore(self._interactive_args()) == 0
+        captured = capsys.readouterr()
+        assert "Local SSD" not in captured.out + captured.err
+        assert "Do you want to continue" not in captured.err
+
 
 class TestHandleRepair:
     """Tests for handle_repair CLI handler."""
@@ -880,7 +1033,7 @@ class TestHandleRepair:
             def __init__(self, **kwargs):
                 pass
 
-            def validate(self):
+            def validate(self, *, defer_rescue_permissions=False):
                 return True
 
             def diagnose(self):
@@ -889,6 +1042,9 @@ class TestHandleRepair:
                     "boot_errors": errors,
                     "boot_status": "error" if errors else "healthy",
                 }
+
+            def validate_rescue_permissions(self):
+                return True
 
             def get_fixable_categories(self, diag):
                 return fix_cats
@@ -923,6 +1079,18 @@ class TestHandleRepair:
         exit_code = cli.handle_repair(args)
         assert exit_code == 0
 
+    def test_skipped_disk_repair_with_another_fix(self, monkeypatch):
+        self._setup_repair_base(monkeypatch)
+        fake = self._make_fake_repair_orch(
+            boot_errors=[{"category": "disk_full", "description": "Disk full"},
+                         {"category": "grub", "description": "GRUB rescue prompt"}],
+            fixable=["disk_full", "grub"],
+        )
+        monkeypatch.setattr(
+            "gce_rescue_v2.orchestration.repair.RepairOrchestrator", fake
+        )
+        assert cli.handle_repair(_parse_args("repair")) == 1
+
     def test_handle_repair_no_issues(self, monkeypatch):
         """No boot errors exits cleanly with message."""
         self._setup_repair_base(monkeypatch)
@@ -937,7 +1105,7 @@ class TestHandleRepair:
         assert exit_code == 0
 
     def test_handle_repair_no_fix_available(self, monkeypatch, capsys):
-        """Unfixable issues suggests rescue mode, returns 0."""
+        """A fault without an automatic fix needs manual repair."""
         self._setup_repair_base(monkeypatch)
 
         Fake = self._make_fake_repair_orch(
@@ -951,9 +1119,66 @@ class TestHandleRepair:
 
         args = _parse_args("repair")
         exit_code = cli.handle_repair(args)
-        assert exit_code == 0
+        assert exit_code == 1
         captured = capsys.readouterr()
         assert "rescue" in captured.out.lower()
+
+    def test_handle_repair_selinux_relabel_in_progress(self, monkeypatch, capsys):
+        """A relabel banner alone means wait: no rescue-mode suggestion."""
+        self._setup_repair_base(monkeypatch)
+
+        Fake = self._make_fake_repair_orch(
+            boot_errors=[{"category": "selinux", "severity": "warning",
+                          "name": "selinux_relabel_required",
+                          "description": "relabel"}],
+            unfixable=["selinux"],
+        )
+        monkeypatch.setattr(
+            "gce_rescue_v2.orchestration.repair.RepairOrchestrator", Fake
+        )
+
+        exit_code = cli.handle_repair(_parse_args("repair"))
+        assert exit_code == 0
+        out = capsys.readouterr().out
+        assert "A relabel is in progress and reboots the VM when done." in out
+        assert "not yet available" not in out
+        assert "gce-rescue rescue" not in out
+
+    def test_handle_repair_relabel_with_other_unfixable(self, monkeypatch, capsys):
+        """Other manual categories still get the rescue-mode suggestion."""
+        self._setup_repair_base(monkeypatch)
+
+        Fake = self._make_fake_repair_orch(
+            boot_errors=[{"category": "selinux", "severity": "warning",
+                          "name": "selinux_relabel_required",
+                          "description": "relabel"},
+                         {"category": "kernel", "severity": "critical",
+                          "description": "Missing kernel"}],
+            unfixable=["selinux", "kernel"],
+        )
+        monkeypatch.setattr(
+            "gce_rescue_v2.orchestration.repair.RepairOrchestrator", Fake
+        )
+
+        assert cli.handle_repair(_parse_args("repair")) == 1
+        out = capsys.readouterr().out
+        assert "A relabel is in progress" in out
+        assert "[KERNEL] issue but automated fix is not yet available" in out
+        assert "[SELINUX] issue but" not in out
+        assert "gce-rescue rescue" in out
+
+    def test_failed_result_fills_rescue_placeholders(self, capsys):
+        """Fix-script guidance names the real VM, zone and project."""
+        from gce_rescue_v2.cli.repair import _show_repair_results
+        result = {
+            "status": "failed", "fix_lines": [],
+            "error": ("run gce-rescue rescue VM_NAME --zone=ZONE "
+                      "--project=PROJECT first"),
+        }
+        assert _show_repair_results(result, "vm-1", zone="z-1",
+                                    project="p-1") == 1
+        err = capsys.readouterr().err
+        assert "gce-rescue rescue vm-1 --zone=z-1 --project=p-1 first" in err
 
     def test_handle_repair_auth_error(self, monkeypatch):
         """Auth failure returns 1."""
@@ -1050,7 +1275,7 @@ class TestHandleRepair:
                 # Save instance so we can inspect config mutation
                 self.config = kwargs.get('config')
                 captured['orch'] = self
-            def validate(self): return True
+            def validate(self, *, defer_rescue_permissions=False): return True
             def diagnose(self):
                 return {"instance_name": "vm-1", "zone": "us-central1-a",
                         "boot_errors": [], "boot_status": "healthy"}
@@ -1174,6 +1399,66 @@ class TestFixScriptFlag:
         with pytest.raises(ValueError, match="file not found"):
             cli.read_fix_script("/nonexistent/path/to/fix.sh")
 
+    def test_read_fix_script_resolves_bundled_bare_name(self, tmp_path, monkeypatch):
+        """Bare script name falls back to the packaged fixes directory."""
+        monkeypatch.chdir(tmp_path)
+        content = cli.read_fix_script("windows_bcd_fix.ps1")
+        assert "GCE-REPAIR-RESULT:" in content
+        assert "\r\n" not in content
+
+    def test_fix_script_bundled_bare_name_populates_config(self, tmp_path, monkeypatch):
+        """repair --fix-script=<bundled> works from any working directory."""
+        monkeypatch.chdir(tmp_path)
+        args = self.parser.parse_args([
+            "repair", "vm-1", "--zone", "us-central1-a",
+            "--fix-script", "windows_bcd_fix.ps1",
+        ])
+        config = cli.args_to_rescue_config(args)
+        assert config.fix_script is not None
+        assert "bcdboot.exe" in config.fix_script
+
+    def test_read_fix_script_local_file_shadows_bundled_name(self, tmp_path, monkeypatch):
+        """A file in cwd takes precedence over a bundled script with the same name."""
+        monkeypatch.chdir(tmp_path)
+        local_override = tmp_path / "windows_bcd_fix.ps1"
+        local_override.write_text("# local override\nWrite-Log 'custom'\n")
+        assert cli.read_fix_script("windows_bcd_fix.ps1") == (
+            "# local override\nWrite-Log 'custom'\n"
+        )
+
+    def test_read_fix_script_missing_bare_name_lists_bundled_scripts(self, tmp_path, monkeypatch):
+        """Missing bare name raises ValueError listing available bundled scripts."""
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(ValueError) as exc_info:
+            cli.read_fix_script("does_not_exist.ps1")
+        msg = str(exc_info.value)
+        assert "file not found: does_not_exist.ps1" in msg
+        assert "Available bundled fix scripts:" in msg
+        assert "windows_bcd_fix.ps1" in msg
+        assert "grub_fix.sh" in msg
+
+    def test_read_fix_script_explicit_path_with_separator_does_not_fallback(self, tmp_path, monkeypatch):
+        """Non-existent path with separator does not fall back to bundled dir."""
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(ValueError) as exc_info:
+            cli.read_fix_script("./windows_bcd_fix.ps1")
+        msg = str(exc_info.value)
+        assert "file not found: ./windows_bcd_fix.ps1" in msg
+        assert "Available bundled fix scripts:" not in msg
+
+    def test_repair_help_lists_bundled_fix_scripts(self):
+        """repair --help lists bundled fix script names for pip users."""
+        repair_subparser = None
+        for action in self.parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                repair_subparser = action.choices["repair"]
+                break
+        assert repair_subparser is not None
+        help_text = repair_subparser.format_help()
+        assert "--fix-script=windows_bcd_fix.ps1" in help_text
+        for name in cli.list_bundled_fix_scripts():
+            assert name in help_text
+
 
 class TestVerificationTimeoutFlag:
     """Tests for --verification-timeout flag and OS-aware timeout resolution."""
@@ -1285,6 +1570,355 @@ class TestEffectiveVerificationTimeout:
             cli.read_fix_script(str(big))
 
 
+class TestRepairIncompleteCheckpoint:
+    """Interrupted-rescue detection in repair, including --quiet (#154)."""
+
+    @staticmethod
+    def _checkpoint():
+        from gce_rescue_v2.orchestration.checkpoint import (
+            CheckpointData, CompletedOperation,
+        )
+        return CheckpointData(
+            version=1, operation='rescue', session_id='abc123',
+            started_at='2026-10-30T09:15:42Z', updated_at='2026-10-30T09:16:10Z',
+            current_step=3, total_steps=9,
+            completed_operations=[
+                CompletedOperation("Stop VM", 1, {'vm_name': 'vm-1'}),
+                CompletedOperation("Detach Boot Disk", 2, {'disk_name': 'disk'}),
+                CompletedOperation("Create Snapshot", 3, {}),
+            ],
+            context={'original_disk_name': 'disk'},
+        )
+
+    def _setup(self, monkeypatch, checkpoint):
+        """Wire repair with a fake checkpoint manager and orchestrator."""
+        base = TestHandleRepair()
+        base._setup_repair_base(monkeypatch)
+        calls = {'detect': [], 'rollback': 0, 'diagnose': 0, 'execute': 0}
+
+        class FakeCheckpointManager:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def detect_incomplete(self, operation_type=None):
+                calls['detect'].append(operation_type)
+                return checkpoint
+
+        Fake = base._make_fake_repair_orch(boot_errors=[])
+        orig_diagnose, orig_execute = Fake.diagnose, Fake.execute
+
+        def diagnose(self):
+            calls['diagnose'] += 1
+            return orig_diagnose(self)
+
+        def execute(self, diagnosis):
+            calls['execute'] += 1
+            return orig_execute(self, diagnosis)
+
+        Fake.diagnose, Fake.execute = diagnose, execute
+
+        def fake_rollback(*args, **kwargs):
+            calls['rollback'] += 1
+            return True
+
+        from gce_rescue_v2.cli import repair as repair_mod
+        monkeypatch.setattr(repair_mod, "CheckpointManager", FakeCheckpointManager)
+        monkeypatch.setattr(repair_mod, "_handle_checkpoint_rollback", fake_rollback)
+        monkeypatch.setattr(
+            "gce_rescue_v2.orchestration.repair.RepairOrchestrator", Fake
+        )
+        return calls
+
+    def test_quiet_with_checkpoint_exits_without_changes(self, monkeypatch, capsys):
+        """--quiet reports the checkpoint and recovery commands, then exits 1."""
+        calls = self._setup(monkeypatch, self._checkpoint())
+
+        def no_input(*args):
+            raise AssertionError("--quiet must not prompt")
+
+        monkeypatch.setattr("builtins.input", no_input)
+
+        exit_code = cli.handle_repair(_parse_args("repair"))
+
+        assert exit_code == 1
+        assert calls['detect'] == ['rescue']
+        assert calls['rollback'] == 0
+        assert calls['diagnose'] == 0
+        assert calls['execute'] == 0
+        err = capsys.readouterr().err
+        assert "incomplete rescue operation" in err
+        assert "[vm-1]" in err
+        assert "2026-10-30 09:15:42" in err
+        assert "3 of 9 steps completed" in err
+        assert "Create Snapshot" in err
+        assert ("gce-rescue repair vm-1 --zone=us-central1-a "
+                "--project=test-proj") in err
+        assert ("gce-rescue rescue vm-1 --zone=us-central1-a "
+                "--project=test-proj") in err
+
+    def test_quiet_without_checkpoint_proceeds(self, monkeypatch):
+        """--quiet with no checkpoint runs detection and continues to diagnose."""
+        calls = self._setup(monkeypatch, None)
+
+        exit_code = cli.handle_repair(_parse_args("repair"))
+
+        assert exit_code == 0
+        assert calls['detect'] == ['rescue']
+        assert calls['diagnose'] == 1
+        assert calls['rollback'] == 0
+
+    @pytest.mark.parametrize('choice,expected_rollbacks', [('1', 1), ('2', 0)])
+    def test_interactive_prompt_unchanged(self, monkeypatch, capsys, choice,
+                                          expected_rollbacks):
+        """Interactive mode still offers Rollback/Abort and acts on the choice."""
+        calls = self._setup(monkeypatch, self._checkpoint())
+        monkeypatch.setattr("builtins.input", lambda *a: choice)
+        args = _parse_args("repair")
+        args.quiet = False
+
+        exit_code = cli.handle_repair(args)
+
+        assert exit_code == 0
+        assert calls['detect'] == ['rescue']
+        assert calls['rollback'] == expected_rollbacks
+        assert calls['diagnose'] == 0
+        out = capsys.readouterr().out
+        assert "[1] Rollback" in out
+        assert "[2] Abort" in out
+
+
+class TestRescueRestoreQuietCheckpoint:
+    """Interrupted-run detection in rescue and restore, including --quiet (#212)."""
+
+    # Restore looks for every operation: it must also find an unfinished rescue.
+    DETECTED = {'rescue': 'rescue', 'restore': None}
+
+    @staticmethod
+    def _checkpoint(operation):
+        from gce_rescue_v2.orchestration.checkpoint import (
+            CheckpointData, CompletedOperation,
+        )
+        if operation == 'rescue':
+            done = [
+                CompletedOperation("Stop VM", 1, {'vm_name': 'vm-1'}),
+                CompletedOperation("Detach Boot Disk", 2, {'disk_name': 'disk'}),
+                CompletedOperation("Create Snapshot", 3, {}),
+            ]
+            total = 9
+        else:
+            done = [
+                CompletedOperation("Stop VM", 1, {'vm_name': 'vm-1'}),
+                CompletedOperation("Detach Rescue Disk", 2, {}),
+                CompletedOperation("Detach Original Disk", 3, {}),
+            ]
+            total = 7
+        return CheckpointData(
+            version=1, operation=operation, session_id='abc123',
+            started_at='2026-10-30T09:15:42Z', updated_at='2026-10-30T09:16:10Z',
+            current_step=3, total_steps=total, completed_operations=done,
+            context={'original_disk_name': 'disk'},
+        )
+
+    def _setup(self, monkeypatch, command, checkpoint):
+        """Wire rescue/restore with a fake checkpoint manager and orchestrator."""
+        from gce_rescue_v2.cli import preflight, checkpoint_ui
+        monkeypatch.setattr(preflight, "get_gcloud_config", lambda key: "test-proj")
+        mock_compute = _mock_auth(monkeypatch)
+        calls = {'detect': [], 'preflight': 0, 'rollback': 0, 'validate': 0,
+                 'execute': 0, 'resume': []}
+
+        class FakeCheckpointManager:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def detect_incomplete(self, operation_type=None):
+                calls['detect'].append(operation_type)
+                return checkpoint
+
+        def fake_preflight(c, p, z, vm, user_agent=None):
+            calls['preflight'] += 1
+            items = [{"key": "rescue-mode", "value": "1"}] if command == 'restore' else []
+            return True, {"disks": [], "status": "RUNNING",
+                          "metadata": {"items": items}}, None
+
+        def fake_rollback(*args, **kwargs):
+            calls['rollback'] += 1
+            return True
+
+        class FakeOrchestrator:
+            def __init__(self, **kwargs):
+                self.os_type = 'linux'
+                self.snapshot_name = None
+                self.verification_succeeded = True
+                self.original_disk_name = "orig-disk"
+
+            def set_resume_state(self, cp):
+                calls['resume'].append(cp.current_step)
+
+            def validate(self):
+                calls['validate'] += 1
+                return True
+
+            def execute(self):
+                calls['execute'] += 1
+                return True
+
+        module = f"gce_rescue_v2.cli.{command}"
+        monkeypatch.setattr(f"{module}.CheckpointManager", FakeCheckpointManager)
+        if command == 'rescue':
+            monkeypatch.setattr(preflight, "_validate_vm_exists", fake_preflight)
+            monkeypatch.setattr(preflight, "_check_local_ssds", lambda vm: [])
+            monkeypatch.setattr(checkpoint_ui, "_handle_checkpoint_rollback", fake_rollback)
+            monkeypatch.setattr(f"{module}.RescueOrchestrator", FakeOrchestrator)
+        else:
+            monkeypatch.setattr(preflight, "_validate_vm_for_restore", fake_preflight)
+            monkeypatch.setattr(checkpoint_ui, "_handle_restore_checkpoint_rollback",
+                                fake_rollback)
+            monkeypatch.setattr(f"{module}.RestoreOrchestrator", FakeOrchestrator)
+            mock_compute.snapshots.return_value.list.return_value.execute.return_value = {
+                "items": []}
+            mock_compute.instances.return_value.get.return_value.execute.return_value = {
+                "disks": [{"boot": True, "source": "disk", "deviceName": "sda"}],
+                "networkInterfaces": [],
+            }
+        return calls, mock_compute
+
+    @staticmethod
+    def _handler(command):
+        return cli.handle_rescue if command == 'rescue' else cli.handle_restore
+
+    @pytest.mark.parametrize('command', ['rescue', 'restore'])
+    def test_quiet_with_checkpoint_exits_without_changes(self, monkeypatch, capsys,
+                                                         command):
+        """--quiet reports the checkpoint and recovery commands, exits 1, changes nothing."""
+        calls, mock_compute = self._setup(monkeypatch, command, self._checkpoint(command))
+
+        def no_input(*args):
+            raise AssertionError("--quiet must not prompt")
+
+        monkeypatch.setattr("builtins.input", no_input)
+
+        exit_code = self._handler(command)(_parse_args(command))
+
+        assert exit_code == 1
+        assert calls['detect'] == [self.DETECTED[command]]
+        assert calls['preflight'] == 0
+        assert calls['rollback'] == 0
+        assert calls['validate'] == 0
+        assert calls['execute'] == 0
+        assert calls['resume'] == []
+        instances = mock_compute.instances.return_value
+        for mutating in ('stop', 'start', 'attachDisk', 'detachDisk', 'setMetadata'):
+            getattr(instances, mutating).assert_not_called()
+        err = capsys.readouterr().err
+        assert f"incomplete {command} operation" in err
+        assert "[vm-1]" in err
+        assert "2026-10-30 09:15:42" in err
+        assert "3 of" in err
+        assert "Create Snapshot" in err if command == 'rescue' else "Detach Original Disk" in err
+        assert "Nothing was changed" in err
+        assert (f"gce-rescue {command} vm-1 --zone=us-central1-a "
+                "--project=test-proj") in err
+        assert "choose Rollback" in err
+        assert f"To resume the interrupted {command} instead" in err
+        assert "choose Continue" in err
+
+    @pytest.mark.parametrize('command', ['rescue', 'restore'])
+    def test_quiet_without_checkpoint_proceeds(self, monkeypatch, command):
+        """--quiet with no checkpoint runs detection and continues as before."""
+        calls, _ = self._setup(monkeypatch, command, None)
+
+        exit_code = self._handler(command)(_parse_args(command))
+
+        assert exit_code == 0
+        assert calls['detect'] == [self.DETECTED[command]]
+        assert calls['preflight'] == 1
+        assert calls['validate'] == 1
+        assert calls['execute'] == 1
+        assert calls['rollback'] == 0
+        assert calls['resume'] == []
+
+    @pytest.mark.parametrize('command', ['rescue', 'restore'])
+    def test_interactive_abort_unchanged(self, monkeypatch, command):
+        calls, _ = self._setup(monkeypatch, command, self._checkpoint(command))
+        monkeypatch.setattr("builtins.input", lambda *a: '3')
+        args = _parse_args(command)
+        args.quiet = False
+
+        assert self._handler(command)(args) == 0
+        assert calls['rollback'] == 0
+        assert calls['execute'] == 0
+
+    @pytest.mark.parametrize('command', ['rescue', 'restore'])
+    def test_interactive_rollback_unchanged(self, monkeypatch, command):
+        calls, _ = self._setup(monkeypatch, command, self._checkpoint(command))
+        monkeypatch.setattr("builtins.input", lambda *a: '2')
+        args = _parse_args(command)
+        args.quiet = False
+
+        assert self._handler(command)(args) == 0
+        assert calls['rollback'] == 1
+        assert calls['execute'] == 0
+
+    @pytest.mark.parametrize('command', ['rescue', 'restore'])
+    def test_interactive_continue_resumes(self, monkeypatch, command):
+        calls, _ = self._setup(monkeypatch, command, self._checkpoint(command))
+        monkeypatch.setattr("builtins.input", lambda *a: '1')
+        args = _parse_args(command)
+        args.quiet = False
+
+        assert self._handler(command)(args) == 0
+        assert calls['resume'] == [3]
+        assert calls['preflight'] == 0
+        assert calls['validate'] == 0
+        assert calls['execute'] == 1
+
+    @pytest.mark.parametrize('command', ['rescue', 'restore'])
+    def test_resume_never_logs_to_a_path_from_the_checkpoint(self, monkeypatch,
+                                                             tmp_path, command):
+        """The checkpoint is VM metadata; it must not pick a local file path."""
+        checkpoint = self._checkpoint(command)
+        target = tmp_path / "operator" / ".bashrc"
+        checkpoint.context['log_file'] = str(target)
+        calls, _ = self._setup(monkeypatch, command, checkpoint)
+        log_files = []
+        monkeypatch.setattr(
+            f"gce_rescue_v2.cli.{command}.setup_logging",
+            lambda **kwargs: log_files.append(kwargs['log_file']) or Mock())
+        monkeypatch.setattr("builtins.input", lambda *a: '1')
+        args = _parse_args(command)
+        args.quiet = False
+
+        assert self._handler(command)(args) == 0
+        assert calls['resume'] == [3]
+        assert len(log_files) == 1
+        assert log_files[0].startswith(f"vm-1-{command}-")
+        assert not target.parent.exists()
+
+    @pytest.mark.parametrize('command', ['rescue', 'restore'])
+    def test_rejected_checkpoint_is_reported(self, monkeypatch, capsys, command):
+        calls, _ = self._setup(monkeypatch, command, None)
+        monkeypatch.setattr(
+            f"gce_rescue_v2.cli.{command}.CheckpointManager.invalid_reason",
+            "checkpoint belongs to a different instance", raising=False)
+
+        assert self._handler(command)(_parse_args(command)) == 0
+        err = capsys.readouterr().err
+        assert "Ignoring the gce-rescue checkpoint on instance [vm-1]" in err
+        assert "different instance" in err
+        assert calls['execute'] == 1
+
+    def test_repair_quiet_block_names_rescue_for_resume(self, capsys):
+        """repair's own block still points the resume at rescue (the checkpoint owner)."""
+        from gce_rescue_v2.cli.checkpoint_ui import _print_quiet_checkpoint_block
+        _print_quiet_checkpoint_block(self._checkpoint('rescue'), 'repair', 'vm-1',
+                                      'z1', 'p1')
+        err = capsys.readouterr().err
+        assert "gce-rescue repair vm-1 --zone=z1 --project=p1" in err
+        assert "To resume the interrupted rescue instead" in err
+        assert "gce-rescue rescue vm-1 --zone=z1 --project=p1" in err
+
+
 class TestFixScriptRepairPath:
     """--fix-script on repair: diagnosis bypass and confirmation flow."""
 
@@ -1318,7 +1952,7 @@ class TestFixScriptRepairPath:
             def __init__(self, **kwargs):
                 self.config = kwargs.get("config")
 
-            def validate(self):
+            def validate(self, *, defer_rescue_permissions=False):
                 return True
 
             def diagnose(self):
@@ -1348,18 +1982,19 @@ class TestFixScriptRepairPath:
         assert Fake.call_log["execute_custom"] == 1
         assert Fake.call_log["diagnose"] == 0
 
-    def test_confirmation_abort_does_not_execute(self, monkeypatch, tmp_path):
-        """Answering 'n' at the confirmation never touches the VM."""
+    @pytest.mark.parametrize("answer,expected", [("n", 0), (EOFError, 1)])
+    def test_confirmation_abort_does_not_execute(self, monkeypatch, answer, expected):
+        """Closed stdin is not an explicit 'n'. Neither runs the script."""
         from gce_rescue_v2.cli.repair import _run_custom_fix_script
 
         orch = Mock()
         args = _parse_args("repair", extra=["--fix-script", "/tmp/fix.sh"])
         args.quiet = False
-        monkeypatch.setattr("builtins.input", lambda *a: "n")
+        monkeypatch.setattr("builtins.input", Mock(side_effect=[answer]))
 
         exit_code = _run_custom_fix_script(args, orch, "test-proj",
                                            "echo fix\n")
-        assert exit_code == 0
+        assert exit_code == expected
         orch.execute_custom.assert_not_called()
 
     def test_confirmation_yes_executes(self, monkeypatch, tmp_path):
@@ -1393,6 +2028,7 @@ class TestLocalSsdQuietGate:
         ssds, err = preflight.check_local_ssd_quiet_gate(
             self._vm(with_ssd=False), "vm-1", "us-central1-a", "rescue",
             quiet=True, force=False,
+            project="proj",
         )
         assert ssds == []
         assert err is None
@@ -1401,6 +2037,7 @@ class TestLocalSsdQuietGate:
         from gce_rescue_v2.cli import preflight
         ssds, err = preflight.check_local_ssd_quiet_gate(
             self._vm(), "vm-1", "us-central1-a", "repair", quiet=True, force=False,
+            project="proj",
         )
         assert ssds == ["local-ssd-0"]
         assert err is not None
@@ -1411,6 +2048,7 @@ class TestLocalSsdQuietGate:
         from gce_rescue_v2.cli import preflight
         ssds, err = preflight.check_local_ssd_quiet_gate(
             self._vm(), "vm-1", "us-central1-a", "rescue", quiet=True, force=True,
+            project="proj",
         )
         assert ssds == ["local-ssd-0"]
         assert err is None  # force opts in
@@ -1420,6 +2058,7 @@ class TestLocalSsdQuietGate:
         from gce_rescue_v2.cli import preflight
         ssds, err = preflight.check_local_ssd_quiet_gate(
             self._vm(), "vm-1", "us-central1-a", "rescue", quiet=False, force=False,
+            project="proj",
         )
         assert ssds == ["local-ssd-0"]
         assert err is None
@@ -1428,5 +2067,6 @@ class TestLocalSsdQuietGate:
         from gce_rescue_v2.cli import preflight
         _, err = preflight.check_local_ssd_quiet_gate(
             self._vm(), "vm-1", "us-central1-a", "rescue", quiet=True, force=False,
+            project="proj",
         )
-        assert "gce-rescue rescue vm-1" in err
+        assert "gce-rescue rescue vm-1 --zone=us-central1-a --project=proj" in err

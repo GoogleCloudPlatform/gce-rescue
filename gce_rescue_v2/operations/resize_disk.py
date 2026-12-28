@@ -7,7 +7,9 @@ cannot be shrunk during rollback; the pre-rescue snapshot preserves the
 original disk state.
 """
 
+from uuid import uuid4
 import time
+from typing import Optional
 from .base import BaseOperation, OperationResult, extract_error_message
 from ..core.error_messages import get_error_suggestion
 
@@ -104,6 +106,7 @@ class ResizeDiskOperation(BaseOperation):
             )
             start_time = time.time()
             operation = compute.disks().resize(
+                requestId=str(uuid4()),
                 project=self.project,
                 zone=self.zone,
                 disk=disk_name,
@@ -168,7 +171,8 @@ class ResizeDiskOperation(BaseOperation):
                 error=error_detail
             )
 
-    def rollback(self, rollback_data: dict) -> bool:
+    def rollback(self, rollback_data: dict,
+                 tracking_label: Optional[str] = None) -> bool:
         """
         No-op rollback for disk resize (GCP disks cannot be shrunk).
 

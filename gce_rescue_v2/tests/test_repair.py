@@ -1,5 +1,10 @@
 """Tests for the repair command: orchestrator, CLI, script generation, result parsing."""
 
+from unittest.mock import ANY
+import os
+import shutil
+import subprocess
+import sys
 import time
 import logging
 from pathlib import Path
@@ -81,8 +86,8 @@ class TestRepairOrchestrator:
         with patch.object(orch, 'validate', return_value=True):
             assert orch.validate() is True
 
-    def test_validate_windows_rejected(self):
-        """Windows VMs should be rejected by validate()."""
+    def test_validate_windows_allowed(self):
+        """Windows VMs should pass validate() for diagnosis-driven repair."""
         vm_info = {
             'status': 'TERMINATED',
             'disks': [{
@@ -98,13 +103,11 @@ class TestRepairOrchestrator:
         orch = RepairOrchestrator(
             compute, 'proj', 'zone-a', 'vm-1', logger=_make_logger()
         )
-        # Patch out the rescue validation to isolate OS check
-        with patch(
-            'gce_rescue_v2.orchestration.repair.RescueOrchestrator.validate',
-            return_value=True
-        ):
+        # Patch out the pre-flight validators to isolate OS check
+        with patch('gce_rescue_v2.validators.ValidationRunner') as runner_cls:
+            runner_cls.return_value.run_all.return_value.all_passed.return_value = True
             with patch.object(orch, '_create_tracked_client', return_value=compute):
-                assert orch.validate() is False
+                assert orch.validate() is True
 
     def test_diagnose_returns_dict(self):
         """diagnose() should return a diagnosis dict on success."""
@@ -253,9 +256,10 @@ class TestFixExecutionOrdering:
         )
 
     def test_execution_order_constant(self):
-        """filesystem first, disk_full before fstab, grub last."""
+        """filesystem first, disk_full before fstab, selinux before grub, plus windows_boot_manager."""
         assert FIX_EXECUTION_ORDER == [
-            'filesystem', 'disk_full', 'fstab', 'initramfs', 'grub'
+            'filesystem', 'disk_full', 'fstab', 'initramfs', 'selinux', 'grub',
+            'windows_boot_manager',
         ]
 
     def test_categories_sorted_into_execution_order(self):
@@ -1025,6 +1029,169 @@ class TestFstabFixScript:
         content = fix_path.read_text()
         assert 'mountpoint" = "/"' in content or "mountpoint\" = \"/\"" in content
 
+    @pytest.mark.skipif(
+        sys.platform != 'linux' or shutil.which('bash') is None,
+        reason='runs fstab_fix.sh under bash',
+    )
+    @pytest.mark.parametrize('targets,commented', [
+        # #109: mount point from 'Dependency failed for /datadisk.'
+        ('/datadisk', ['/dev/sdc /datadisk']),
+        # #109: device from 'dev-sdc.device'
+        ('/dev/sdc', ['/dev/sdc /datadisk']),
+        ('UUID=3333', ['UUID=3333 /mnt/data']),
+        # '/' is never a target, even though it is a substring of every path
+        ('/', []),
+    ])
+    def test_fix_script_mount_point_and_device_targets(self, tmp_path,
+                                                       targets, commented):
+        """Mount point targets match the mount field exactly, nothing else."""
+        fix_path = (
+            Path(__file__).parent.parent / 'startup_scripts' / 'fixes' / 'fstab_fix.sh'
+        )
+        sysroot = tmp_path / 'sysroot'
+        (sysroot / 'etc').mkdir(parents=True)
+        (sysroot / 'var' / 'log').mkdir(parents=True)
+        lines = [
+            'UUID=1111 / ext4 defaults 0 1',
+            'UUID=2222 /boot/efi vfat defaults 0 2',
+            '/dev/sdc /datadisk xfs defaults 0 0',
+            'UUID=3333 /mnt/data ext4 defaults 0 2',
+            '/dev/sdd1 /opt/datadisk ext4 defaults 0 2',
+        ]
+        fstab = sysroot / 'etc' / 'fstab'
+        fstab.write_text('\n'.join(lines) + '\n')
+        script = fix_path.read_text().replace(
+            'SYSROOT="/mnt/sysroot"', f'SYSROOT="{sysroot}"'
+        )
+        proc = subprocess.run(
+            ['bash', '-c', script], capture_output=True, text=True,
+            env={'PATH': os.environ.get('PATH', ''),
+                 'REPAIR_TARGETS': targets,
+                 'LOGFILE': str(tmp_path / 'repair.log')},
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        result = fstab.read_text().splitlines()
+        for line in lines:
+            prefix = ' '.join(line.split()[:2])
+            if prefix in commented:
+                assert f'#{line}' in result
+            else:
+                assert line in result
+        assert (sysroot / 'etc' / 'fstab.gce-repair-backup').exists()
+        if commented:
+            assert 'GCE-REPAIR-LINE:[FIXED]' in proc.stderr
+
+    def _run_fix(self, tmp_path, content, targets, setup=''):
+        """Run fstab_fix.sh on `content`; return (fstab bytes, stderr)."""
+        fix_path = (
+            Path(__file__).parent.parent / 'startup_scripts' / 'fixes' / 'fstab_fix.sh'
+        )
+        (tmp_path / 'etc').mkdir()
+        (tmp_path / 'var' / 'log').mkdir(parents=True)
+        fstab = tmp_path / 'etc' / 'fstab'
+        fstab.write_bytes(content.encode())
+        script = setup + fix_path.read_text(encoding='utf-8').replace(
+            'SYSROOT="/mnt/sysroot"', f'SYSROOT="{tmp_path.as_posix()}"'
+        )
+        proc = subprocess.run(
+            ['bash', '-c', script], capture_output=True, text=True,
+            env={**os.environ, 'REPAIR_TARGETS': targets,
+                 'LOGFILE': (tmp_path / 'repair.log').as_posix()},
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return fstab.read_bytes().decode(), proc.stderr
+
+    @pytest.mark.skipif(
+        sys.platform != 'linux' or shutil.which('bash') is None,
+        reason='runs fstab_fix.sh under bash',
+    )
+    @pytest.mark.parametrize('targets,commented', [
+        ('LABEL=db', ['LABEL=db']),
+        ('/dev/sdb1', ['/dev/sdb1']),
+        ('/dev/disk/by-id/google-db', []),
+        ('UUID=c3db-11f2', ['UUID=C3DB-11F2']),
+        ('UUID=1111-AAAA', ['/dev/disk/by-uuid/1111-aaaa']),
+        ('LABEL=web', ['LABEL="web"']),
+        ('PARTUUID=66813b81-01', ['PARTUUID=66813b81-01']),
+        # The same value with another type is another device
+        ('UUID=66813b81-01', []),
+        ('LABEL=DB', []),
+        ('LABEL=db\n/dev/sdb1', ['LABEL=db', '/dev/sdb1']),
+    ])
+    def test_fix_script_matches_whole_identifiers(self, tmp_path, targets,
+                                                  commented):
+        """An identifier that only contains the target is left alone (#293)."""
+        devices = [
+            'LABEL=db', 'UUID=C3DB-11F2', '/dev/disk/by-id/google-db-logs',
+            '/dev/sdb1', '/dev/sdb10', '/dev/disk/by-uuid/1111-aaaa',
+            'LABEL="web"', 'PARTUUID=66813b81-01',
+        ]
+        lines = [f'{dev} /m{i} ext4 defaults 0 2'
+                 for i, dev in enumerate(devices)]
+        result, _ = self._run_fix(tmp_path, '\n'.join(lines) + '\n', targets)
+        for dev, line in zip(devices, lines):
+            expected = f'#{line}' if dev in commented else line
+            assert expected in result.splitlines()
+
+    @pytest.mark.skipif(
+        sys.platform != 'linux' or shutil.which('bash') is None,
+        reason='runs fstab_fix.sh under bash',
+    )
+    def test_fix_script_keeps_last_line_without_newline(self, tmp_path):
+        """The root entry survives as an unterminated last line (#292)."""
+        root = 'UUID=1111 / ext4 defaults 0 1'
+        data = 'UUID=2222 /data ext4 defaults 0 2'
+        result, stderr = self._run_fix(tmp_path, f'{data}\n{root}', 'UUID=2222')
+        assert result.splitlines()[1:] == [f'#{data}', root]
+        assert 'GCE-REPAIR-RESULT:SUCCESS:1' in stderr
+
+    @pytest.mark.skipif(
+        sys.platform != 'linux' or shutil.which('bash') is None,
+        reason='runs fstab_fix.sh under bash',
+    )
+    def test_fix_script_repairs_last_line_without_newline(self, tmp_path):
+        """A broken unterminated last line is commented out (#292)."""
+        root = 'UUID=1111 / ext4 defaults 0 1'
+        data = 'UUID=2222 /data ext4 defaults 0 2'
+        result, stderr = self._run_fix(tmp_path, f'{root}\n{data}', 'UUID=2222')
+        assert root in result.splitlines()
+        assert f'#{data}' in result.splitlines()
+        assert 'GCE-REPAIR-RESULT:SUCCESS:1' in stderr
+
+    @pytest.mark.skipif(
+        sys.platform != 'linux' or shutil.which('bash') is None,
+        reason='runs fstab_fix.sh under bash',
+    )
+    def test_fix_script_leaves_file_alone_without_a_match(self, tmp_path):
+        """Nothing to fix: the file is not rewritten."""
+        content = 'UUID=1111 / ext4 defaults 0 1\nUUID=2 /d ext4 defaults 0 2'
+        result, stderr = self._run_fix(tmp_path, content, 'UUID=9999')
+        assert result == content
+        assert 'GCE-REPAIR-RESULT:NO_ISSUES:0' in stderr
+
+    @pytest.mark.skipif(
+        sys.platform != 'linux' or shutil.which('bash') is None,
+        reason='runs fstab_fix.sh under bash',
+    )
+    def test_fix_script_puts_original_back_when_write_fails(self, tmp_path):
+        """A failed copy must not leave a partial fstab."""
+        content = 'UUID=1111 / ext4 defaults 0 1\nUUID=2 /d ext4 defaults 0 2\n'
+        # Fails like a full disk: truncates the target, then returns an error
+        setup = (
+            'cp() {\n'
+            '  case "$1:$2" in\n'
+            '    *backup:*/etc/fstab) command cp "$@" ;;\n'
+            '    *:*/etc/fstab) : > "$2"; return 1 ;;\n'
+            '    *) command cp "$@" ;;\n'
+            '  esac\n'
+            '}\n'
+        )
+        result, stderr = self._run_fix(tmp_path, content, 'UUID=2', setup)
+        assert result == content
+        assert 'GCE-REPAIR-RESULT:FAILED:could not write fstab' in stderr
+
 
 # ---------------------------------------------------------------------------
 # TestGrubFixScript
@@ -1115,7 +1282,25 @@ class TestExtractFstabTargets:
             }]
         }
         targets = orch._extract_fstab_targets(diagnosis)
-        assert 'bad-uuid-12345' in targets
+        assert 'UUID=bad-uuid-12345' in targets
+
+    def test_extract_drops_targets_with_shell_characters(self):
+        """Serial output is guest-controlled; such targets reach a shell script."""
+        orch = self._make_orchestrator()
+        diagnosis = {
+            'boot_errors': [{
+                'category': 'fstab',
+                'severity': 'critical',
+                'detected_pattern': 'Dependency failed for /d',
+                'context_lines': [
+                    'Dependency failed for /data";reboot;".',
+                    'Dependency failed for /srv/ok.',
+                ],
+            }]
+        }
+        targets = orch._extract_fstab_targets(diagnosis)
+        assert '/srv/ok' in targets
+        assert not any('"' in t or ';' in t for t in targets)
 
     def test_extract_uuid_from_cant_find(self):
         """Should extract UUID from "can't find UUID=xxx" pattern."""
@@ -1128,7 +1313,7 @@ class TestExtractFstabTargets:
             }]
         }
         targets = orch._extract_fstab_targets(diagnosis)
-        assert 'abc123-def456-789' in targets
+        assert 'UUID=abc123-def456-789' in targets
 
     def test_extract_uuid_from_by_uuid_path(self):
         """Should extract UUID from /dev/disk/by-uuid/xxx path."""
@@ -1142,7 +1327,7 @@ class TestExtractFstabTargets:
             }]
         }
         targets = orch._extract_fstab_targets(diagnosis)
-        assert 'aaa-bbb-ccc' in targets
+        assert 'UUID=aaa-bbb-ccc' in targets
 
     def test_extract_device_path(self):
         """Should extract raw device like /dev/sdb1."""
@@ -1155,7 +1340,7 @@ class TestExtractFstabTargets:
             }]
         }
         targets = orch._extract_fstab_targets(diagnosis)
-        assert 'sdb1' in targets
+        assert '/dev/sdb1' in targets
 
     def test_extract_nvme_partition_path(self):
         """Should extract partitioned NVMe device like /dev/nvme0n1p2 from systemd timeout logs."""
@@ -1169,7 +1354,7 @@ class TestExtractFstabTargets:
         }
         targets = orch._extract_fstab_targets(diagnosis)
         # We want to ensure it captures the 'p2' and doesn't truncate at 'nvme0n1'
-        assert 'nvme0n1p2' in targets
+        assert '/dev/nvme0n1p2' in targets
 
     def test_extract_nvme_device_path(self):
         """Should extract raw NVMe device like /dev/nvme0n2 from systemd timeout logs."""
@@ -1182,7 +1367,7 @@ class TestExtractFstabTargets:
             }]
         }
         targets = orch._extract_fstab_targets(diagnosis)
-        assert 'nvme0n2' in targets
+        assert '/dev/nvme0n2' in targets
 
 
     def test_extract_mount_from_systemd_unit(self):
@@ -1210,7 +1395,7 @@ class TestExtractFstabTargets:
             }]
         }
         targets = orch._extract_fstab_targets(diagnosis)
-        assert 'bad-uuid-11111-22222' in targets
+        assert 'UUID=bad-uuid-11111-22222' in targets
 
     def test_extract_uuid_from_systemd_unescaped_device(self):
         """Should extract UUID from systemd device path (already unescaped)."""
@@ -1225,7 +1410,7 @@ class TestExtractFstabTargets:
             }]
         }
         targets = orch._extract_fstab_targets(diagnosis)
-        assert 'bad-uuid-11111-22222' in targets
+        assert 'UUID=bad-uuid-11111-22222' in targets
 
     def test_extract_partuuid_from_systemd_device(self):
         """Should extract PARTUUID from systemd escaped device path."""
@@ -1239,7 +1424,7 @@ class TestExtractFstabTargets:
             }]
         }
         targets = orch._extract_fstab_targets(diagnosis)
-        assert '66813b81-9688-4fce' in targets
+        assert 'PARTUUID=66813b81-9688-4fce' in targets
 
     def test_extract_label_from_by_label_path(self):
         """Should extract label from /dev/disk/by-label/xxx path."""
@@ -1253,7 +1438,28 @@ class TestExtractFstabTargets:
             }]
         }
         targets = orch._extract_fstab_targets(diagnosis)
-        assert 'DATA-DISK' in targets
+        assert 'LABEL=DATA-DISK' in targets
+
+    @pytest.mark.parametrize('text,expected', [
+        ("can't find PARTUUID=66813b81-01", ['PARTUUID=66813b81-01']),
+        ("can't find PARTLABEL=data", ['PARTLABEL=data']),
+        ("can't find LABEL=db", ['LABEL=db']),
+        ('special device /dev/disk/by-partuuid/66813b81-01 does not exist',
+         ['PARTUUID=66813b81-01']),
+        ('special device /dev/disk/by-partlabel/data does not exist',
+         ['PARTLABEL=data']),
+    ])
+    def test_extract_keeps_the_identifier_type(self, text, expected):
+        """PARTUUID= and PARTLABEL= are not read as UUID= and LABEL= (#293)."""
+        orch = self._make_orchestrator()
+        diagnosis = {
+            'boot_errors': [{
+                'category': 'fstab',
+                'severity': 'critical',
+                'detected_pattern': text,
+            }]
+        }
+        assert orch._extract_fstab_targets(diagnosis) == expected
 
     def test_extract_deduplicates(self):
         """Should not return duplicate targets."""
@@ -1273,7 +1479,7 @@ class TestExtractFstabTargets:
             ]
         }
         targets = orch._extract_fstab_targets(diagnosis)
-        assert targets.count('same-uuid') == 1
+        assert targets == ['UUID=same-uuid']
 
     def test_extract_empty_for_no_fstab_errors(self):
         """Should return empty list when no fstab errors."""
@@ -1318,8 +1524,8 @@ class TestExtractFstabTargets:
             ]
         }
         targets = orch._extract_fstab_targets(diagnosis)
-        assert 'bad-uuid-111' in targets
-        assert 'sdc1' in targets
+        assert 'UUID=bad-uuid-111' in targets
+        assert '/dev/sdc1' in targets
         assert '/opt/data' in targets
 
     def test_extract_skips_non_fstab_errors(self):
@@ -1340,8 +1546,148 @@ class TestExtractFstabTargets:
             ]
         }
         targets = orch._extract_fstab_targets(diagnosis)
-        assert 'fstab-uuid' in targets
-        assert 'kernel-uuid' not in targets
+        assert 'UUID=fstab-uuid' in targets
+        assert 'UUID=kernel-uuid' not in targets
+
+    def test_extract_device_timeout_from_issue_109_lines(self):
+        """The #109 console lines yield the device and the failed mount."""
+        orch = self._make_orchestrator()
+        diagnosis = {
+            'boot_errors': [{
+                'category': 'fstab',
+                'severity': 'critical',
+                'detected_pattern': 'Timed out waiting for device dev-sdc',
+                'context_lines': [
+                    '[  OK  ] Mounted /boot/efi.',
+                    '[*     ] A start job is running for dev-sdc.device '
+                    '(5s / 1min 30s)',
+                    '[DEPEND] Dependency failed for /datadisk.',
+                ],
+            }]
+        }
+        targets = orch._extract_fstab_targets(diagnosis)
+        assert '/dev/sdc' in targets
+        assert '/datadisk' in targets
+        assert '/boot/efi' not in targets
+
+    def test_extract_escaped_uuid_unit_from_context(self):
+        """A \\x2d-escaped by-uuid unit in context maps to UUID=<uuid>."""
+        orch = self._make_orchestrator()
+        uuid = '1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d'
+        unit = 'dev-disk-by\\x2duuid-' + uuid.replace('-', '\\x2d')
+        diagnosis = {
+            'boot_errors': [{
+                'category': 'fstab',
+                'severity': 'critical',
+                'detected_pattern': 'Timed out waiting for device dev-disk',
+                'context_lines': [
+                    f'[ ***  ] A start job is running for {unit}.device '
+                    f'(1min 2s / 1min 30s)',
+                    '[DEPEND] Dependency failed for /mnt/data.',
+                ],
+            }]
+        }
+        targets = orch._extract_fstab_targets(diagnosis)
+        assert f'UUID={uuid}' in targets
+        assert '/mnt/data' in targets
+        # The truncated 'dev-disk' must never become a /dev/disk target.
+        assert '/dev/disk' not in targets
+
+    def test_extract_ignores_healthy_and_root_context_lines(self):
+        """Found-device lines, / and /sysroot never become targets."""
+        orch = self._make_orchestrator()
+        diagnosis = {
+            'boot_errors': [{
+                'category': 'fstab',
+                'severity': 'critical',
+                'detected_pattern': 'Timed out waiting for device dev-sdc',
+                'context_lines': [
+                    '[  OK  ] Found device dev-sda1.device - PersistentDisk 1.',
+                    '[DEPEND] Dependency failed for /sysroot.',
+                    '[DEPEND] Dependency failed for /.',
+                ],
+            }]
+        }
+        targets = orch._extract_fstab_targets(diagnosis)
+        assert targets == ['/dev/sdc']
+
+    def test_issue_109_diagnosis_is_fstab_fixable(self):
+        """diagnose output for #109 now gives repair something to fix."""
+        serial = (
+            "[    0.000000] Linux version 4.18.0-553.el8_10.x86_64 "
+            "(mockbuild@x86-vm-07)\n"
+            "[  OK  ] Mounted /boot/efi.\n"
+            "[*     ] A start job is running for dev-sdc.device "
+            "(5s / 1min 30s)\n"
+            "[ TIME ] Timed out waiting for device dev-sdc.device.\n"
+            "[DEPEND] Dependency failed for /datadisk.\n"
+            "[DEPEND] Dependency failed for Local File Systems.\n"
+            "You are in emergency mode. After logging in, type "
+            "\"journalctl -xb\" to view\n"
+        )
+        vm_info = {
+            'status': 'RUNNING',
+            'disks': [{
+                'boot': True,
+                'source': 'projects/p/zones/z/disks/rhel9',
+                'deviceName': 'rhel9',
+                'licenses': [
+                    'projects/rhel-cloud/global/licenses/rhel-8-server'
+                ],
+            }],
+            'metadata': {'items': []},
+        }
+        from gce_rescue_v2.operations import DiagnoseOperation
+        compute = _make_compute(vm_info=vm_info, serial_output=serial)
+        diagnosis = DiagnoseOperation(
+            compute, 'proj', 'zone-a', _make_logger()
+        ).execute('rhel9').rollback_data
+
+        orch = RepairOrchestrator(
+            compute, 'proj', 'zone-a', 'rhel9', logger=_make_logger()
+        )
+        assert 'fstab' in orch.get_fixable_categories(diagnosis)
+        targets = orch._extract_fstab_targets(diagnosis)
+        assert '/dev/sdc' in targets
+        assert '/datadisk' in targets
+
+
+class TestSystemdDeviceUnitToFstabTarget:
+    """systemd device unit names -> fstab identifiers (#109)."""
+
+    @pytest.mark.parametrize('unit,expected', [
+        ('dev-sdc.device', '/dev/sdc'),
+        ('dev-sdc1.device', '/dev/sdc1'),
+        ('dev-nvme0n2p1.device', '/dev/nvme0n2p1'),
+        ('dev-disk-by\\x2duuid-1b2c3d4e\\x2d5f60\\x2d4a7b.device',
+         'UUID=1b2c3d4e-5f60-4a7b'),
+        ('dev-disk-by\\x2dlabel-DATA\\x2dDISK.device', 'LABEL=DATA-DISK'),
+        ('dev-disk-by\\x2dpartuuid-66813b81\\x2d01.device',
+         'PARTUUID=66813b81-01'),
+        ('dev-disk-by\\x2did-google\\x2dpersistent\\x2ddisk\\x2d1.device',
+         '/dev/disk/by-id/google-persistent-disk-1'),
+        ('dev-sdb', '/dev/sdb'),
+    ])
+    def test_maps_unit(self, unit, expected):
+        from gce_rescue_v2.orchestration.repair import (
+            systemd_device_unit_to_fstab_target,
+        )
+        assert systemd_device_unit_to_fstab_target(unit) == expected
+
+    @pytest.mark.parametrize('unit', [
+        # device-mapper/LVM belongs to lvm.yaml, not fstab repair
+        'dev-mapper-vg\\x2droot.device',
+        'dev-mapper.device',
+        # already unescaped: the '-' vs '/' boundary is lost, so refuse
+        'dev-disk-by-uuid-1b2c3d4e-5f60.device',
+        'dev-disk.device',
+        'sys-devices-virtual-net-eth0.device',
+    ])
+    def test_rejects_ambiguous_or_non_disk_units(self, unit):
+        from gce_rescue_v2.orchestration.repair import (
+            systemd_device_unit_to_fstab_target,
+        )
+        assert systemd_device_unit_to_fstab_target(unit) is None
 
 
 # ---------------------------------------------------------------------------
@@ -1529,15 +1875,19 @@ class TestSupportedCategories:
 
     def test_supported_set_is_exactly_the_shipped_scripts(self):
         """The full auto-repairable set — update when a new fix script lands."""
-        assert SUPPORTED_FIX_CATEGORIES == {'fstab', 'grub', 'disk_full', 'initramfs'}
+        assert SUPPORTED_FIX_CATEGORIES == {
+            'fstab', 'grub', 'disk_full', 'initramfs', 'selinux',
+            'windows_boot_manager',
+        }
 
     def test_fix_script_exists_for_each_supported_category(self):
         """Every supported category should have a corresponding fix script."""
         fixes_dir = (
             Path(__file__).parent.parent / 'startup_scripts' / 'fixes'
         )
+        from gce_rescue_v2.orchestration.repair import CATEGORY_FIX_SCRIPTS
         for cat in SUPPORTED_FIX_CATEGORIES:
-            script_path = fixes_dir / f'{cat}_fix.sh'
+            script_path = fixes_dir / CATEGORY_FIX_SCRIPTS.get(cat, f'{cat}_fix.sh')
             assert script_path.exists(), (
                 f"Missing fix script for supported category '{cat}': {script_path}"
             )
@@ -1707,6 +2057,20 @@ class TestRepairResumeMethod:
 
                             orch.resume()
                             assert orch._total_steps == 2
+
+    def test_resume_interrupted_ends_the_progress_display(self, capsys):
+        """Ctrl+C must not leave the thread of the display running."""
+        orch = self._make_resume_orchestrator()
+        orch.logger.console_level = logging.INFO
+
+        with patch.object(orch, '_parse_repair_results', return_value={'status': 'success', 'fixed_count': 1, 'fix_lines': [], 'error': None}):
+            with patch('gce_rescue_v2.orchestration.repair.RestoreOrchestrator') as mock_restore_class:
+                mock_restore_class.return_value.execute.side_effect = KeyboardInterrupt
+                with pytest.raises(KeyboardInterrupt):
+                    orch.resume()
+
+        assert not orch._spinner_thread.is_alive()
+        assert 'FAILED' in capsys.readouterr().out
 
     def test_resume_skips_rescue_phase(self):
         """resume() should not create a RescueOrchestrator."""
@@ -1961,6 +2325,7 @@ class TestRepairMountFailure:
         mock_rescue = MagicMock()
         mock_rescue.execute.return_value = True
         mock_rescue.snapshot_name = 'pre-rescue-boot-123'
+        mock_rescue.snapshot_warning = 'Could not confirm it'
         mock_rescue.verification_succeeded = False  # Mount failed
 
         with patch.object(orch, '_init_progress'):
@@ -1972,6 +2337,7 @@ class TestRepairMountFailure:
         assert result['status'] == 'mount_failed'
         assert result['fixed_count'] == 0
         assert result['snapshot_name'] == 'pre-rescue-boot-123'
+        assert result['snapshot_warning'] == 'Could not confirm it'
 
     def test_mount_failed_timeout_message_includes_duration(self):
         """When verification timed out, the error must say so with the
@@ -2117,6 +2483,7 @@ class TestRepairRestoreFailure:
         mock_rescue = MagicMock()
         mock_rescue.execute.return_value = True
         mock_rescue.snapshot_name = 'pre-rescue-boot-123'
+        mock_rescue.snapshot_warning = 'Could not confirm it'
         mock_rescue.verification_succeeded = True
 
         mock_restore = MagicMock()
@@ -2132,6 +2499,7 @@ class TestRepairRestoreFailure:
         assert result['status'] == 'restore_failed'
         assert result['fixed_count'] == 1  # Fix was applied
         assert result['snapshot_name'] == 'pre-rescue-boot-123'
+        assert result['snapshot_warning'] == 'Could not confirm it'
 
 
 # ---------------------------------------------------------------------------
@@ -2267,6 +2635,35 @@ class TestFindRescueSnapshot:
 
         assert orch._find_rescue_snapshot() is None
 
+    def test_failed_snapshot_returns_none(self):
+        """The newest one failed, and an older one is of an earlier rescue."""
+        vm_info = {
+            'status': 'RUNNING',
+            'disks': [],
+            'metadata': {
+                'items': [
+                    {'key': 'rescue-original-disk', 'value': 'boot-disk'},
+                ],
+                'fingerprint': 'abc'
+            },
+        }
+        compute = _make_compute(vm_info=vm_info)
+        listing = compute.snapshots.return_value.list.return_value
+        listing.execute.return_value = {
+            'items': [
+                {'name': 'pre-rescue-boot-disk-1111111111', 'status': 'READY',
+                 'creationTimestamp': '2025-01-01T00:00:00Z'},
+                {'name': 'pre-rescue-boot-disk-2222222222', 'status': 'FAILED',
+                 'creationTimestamp': '2025-01-02T00:00:00Z'},
+            ]
+        }
+        orch = RepairOrchestrator(
+            compute, 'proj', 'zone-a', 'vm-1', logger=_make_logger()
+        )
+        orch._create_tracked_client = lambda label: compute
+
+        assert orch._find_rescue_snapshot() is None
+
     def test_api_error_returns_none(self):
         """Should return None gracefully on API error."""
         compute = _make_compute()
@@ -2345,8 +2742,8 @@ class TestCustomFixScript:
         assert captured['config'].fix_script == 'echo custom-fix'
         assert captured['startup_script_override'] is None
 
-    def test_validate_windows_blocked_without_fix_script(self):
-        """Windows VMs are blocked unless a custom fix script is supplied."""
+    def test_validate_windows_allowed_without_fix_script(self):
+        """Windows VMs are allowed without --fix-script for diagnosis-driven repair."""
         vm_info = {
             'status': 'RUNNING',
             'disks': [{
@@ -2364,7 +2761,7 @@ class TestCustomFixScript:
         orch._create_tracked_client = lambda label: compute
         with patch('gce_rescue_v2.validators.ValidationRunner') as runner_cls:
             runner_cls.return_value.run_all.return_value.all_passed.return_value = True
-            assert orch.validate() is False
+            assert orch.validate() is True
 
     def test_validate_windows_allowed_with_fix_script(self):
         """Windows VMs pass validation when --fix-script is supplied."""
@@ -2419,6 +2816,7 @@ class TestDiskFullRepair:
         assert result.rollback_data['previous_size_gb'] == 10
         assert result.rollback_data['new_size_gb'] == 15
         compute.disks.return_value.resize.assert_called_once_with(
+            requestId=ANY,
             project='proj',
             zone='zone-a',
             disk='boot-disk',
@@ -2647,8 +3045,225 @@ class TestDiskFullRepair:
                    return_value=fake_orch):
             rc = handle_repair(args)
 
-        assert rc == 0
+        assert rc == 1
         fake_orch.execute.assert_not_called()
         out = capsys.readouterr().out
         assert 'requires explicit --resize-disk-gb' in out
+
+
+class TestWindowsBootVerificationWait:
+    """Boot verification wait budget for windows_boot_manager repairs."""
+
+    def test_windows_boot_manager_in_repair_boot_wait_seconds(self):
+        from gce_rescue_v2.orchestration.repair import (
+            REPAIR_BOOT_WAIT_SECONDS, WINDOWS_BOOT_WAIT_SECONDS,
+        )
+        assert WINDOWS_BOOT_WAIT_SECONDS == 180
+        assert REPAIR_BOOT_WAIT_SECONDS['windows_boot_manager'] == WINDOWS_BOOT_WAIT_SECONDS
+
+    def test_windows_boot_manager_waits_up_to_180s_and_verifies_healthy(self):
+        from gce_rescue_v2.orchestration.repair import WINDOWS_BOOT_WAIT_SECONDS
+
+        compute = _make_compute()
+        port1_booting = (
+            'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+            'UEFI: Attempting to start image.\n'
+        )
+        port1_ready = (
+            port1_booting
+            + '2026/11/10 12:00:00 GCEInstanceSetup: Instance setup finished. '
+            'win-vm is ready to use.\n'
+        )
+
+        # Simulate COM1 reaching ready after 60s (poll 1 at 45s -> booting,
+        # poll 2 at 60s -> ready) and COM2 having no Boot Manager errors.
+        calls = {'p1': 0}
+
+        def _get_serial(**kwargs):
+            req = Mock()
+            if kwargs.get('port') == 2:
+                req.execute.return_value = {'contents': ''}
+            else:
+                calls['p1'] += 1
+                req.execute.return_value = {
+                    'contents': port1_booting if calls['p1'] == 1 else port1_ready
+                }
+            return req
+
+        compute.instances.return_value.getSerialPortOutput.side_effect = _get_serial
+        orch = RepairOrchestrator(
+            compute, 'proj', 'zone-a', 'win-vm', logger=_make_logger()
+        )
+        orch._os_type = 'windows'
+        orch._create_tracked_client = lambda label: compute
+
+        sleeps = []
+        with patch('gce_rescue_v2.orchestration.repair.time.sleep',
+                   side_effect=lambda s: sleeps.append(s)), \
+                patch('gce_rescue_v2.orchestration.repair.sys.stdout'):
+            result = orch._verify_boot_after_repair(['windows_boot_manager'])
+
+        assert sum(sleeps) == 60
+        assert sum(sleeps) < WINDOWS_BOOT_WAIT_SECONDS
+        assert result['verified'] is True
+        assert result['errors'] == []
+
+    def test_windows_boot_manager_uses_full_180s_budget_when_quiet(self):
+        from gce_rescue_v2.orchestration.repair import WINDOWS_BOOT_WAIT_SECONDS
+
+        compute = _make_compute()
+        port1_quiet = (
+            'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+            'UEFI: Attempting to start image.\n'
+            'GCEGuestAgentManager: Initializing Google Guest Agent...\n'
+        )
+
+        def _get_serial(**kwargs):
+            req = Mock()
+            req.execute.return_value = {
+                'contents': '' if kwargs.get('port') == 2 else port1_quiet
+            }
+            return req
+
+        compute.instances.return_value.getSerialPortOutput.side_effect = _get_serial
+        orch = RepairOrchestrator(
+            compute, 'proj', 'zone-a', 'win-vm', logger=_make_logger()
+        )
+        orch._os_type = 'windows'
+        orch._create_tracked_client = lambda label: compute
+
+        sleeps = []
+        with patch('gce_rescue_v2.orchestration.repair.time.sleep',
+                   side_effect=lambda s: sleeps.append(s)), \
+                patch('gce_rescue_v2.orchestration.repair.sys.stdout'):
+            result = orch._verify_boot_after_repair(['windows_boot_manager'])
+
+        assert sum(sleeps) == WINDOWS_BOOT_WAIT_SECONDS
+        assert result['verified'] is True
+        assert result['errors'] == []
+
+    @pytest.mark.parametrize("previous_error", [
+        "", "Windows failed to start. Status: 0xc000000f\n",
+    ])
+    def test_windows_steady_state_guest_agent_boot_ends_wait_early(
+        self, previous_error
+    ):
+        from gce_rescue_v2.orchestration.repair import WINDOWS_BOOT_WAIT_SECONDS
+
+        compute = _make_compute()
+        earlier_boot = (
+            'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+            'UEFI: Attempting to start image.\n'
+            '2026/11/10 12:00:00 GCEInstanceSetup: Instance setup finished. '
+            'win-vm is ready to use.\n'
+        )
+        port1_booting = (
+            earlier_boot
+            + 'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+            'UEFI: Attempting to start image.\n'
+            '2026-12-08T15:25:47.8674Z [INFO]: Initialized Metadata Script '
+            'Runner Compat (version 20261021.00)\n'
+            '2026-12-08T15:27:39.0069Z  GCEGuestAgentManager: [INFO]: '
+            'Initializing Google Guest Agent...\n'
+        )
+        # Steady-state reboot never re-emits "Instance setup finished"; only
+        # the startup script runner and guest agent print ready markers.
+        port1_ready = (
+            port1_booting
+            + '2026-12-08T15:26:02.3543Z [INFO]: Running metadata script '
+            'runner (version 20261021.00) for "startup" event\n'
+        )
+
+        calls = {'p1': 0}
+        # Real Windows VMs also receive the UEFI firmware banner at the start
+        # of port 2 (SAC/EMS). Merging port 2 after port 1 must not fool
+        # latest_boot_completed() into treating port 2's BdsDxe header as a
+        # subsequent unbooted cycle.
+        port2_sac = previous_error + (
+            'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+            'BdsDxe: starting Boot0003 "Windows Boot Manager"\n'
+            'UEFI: Attempting to start image.\n'
+            'SAC>\n'
+        )
+
+        def _get_serial(**kwargs):
+            req = Mock()
+            if kwargs.get('port') == 2:
+                req.execute.return_value = {'contents': port2_sac}
+            else:
+                calls['p1'] += 1
+                # Poll 1 (45s) and Poll 2 (60s) still booting; Poll 3 (75s)
+                # has the startup metadata script runner marker.
+                req.execute.return_value = {
+                    'contents': (
+                        port1_booting if calls['p1'] < 3 else port1_ready
+                    )
+                }
+            return req
+
+        compute.instances.return_value.getSerialPortOutput.side_effect = (
+            _get_serial
+        )
+        orch = RepairOrchestrator(
+            compute, 'proj', 'zone-a', 'win-vm', logger=_make_logger()
+        )
+        orch._os_type = 'windows'
+        orch._create_tracked_client = lambda label: compute
+
+        sleeps = []
+        with patch('gce_rescue_v2.orchestration.repair.time.sleep',
+                   side_effect=lambda s: sleeps.append(s)), \
+                patch('gce_rescue_v2.orchestration.repair.sys.stdout'):
+            result = orch._verify_boot_after_repair(['windows_boot_manager'])
+
+        assert sum(sleeps) == 75
+        assert sum(sleeps) < WINDOWS_BOOT_WAIT_SECONDS
+        assert result['verified'] is True
+        assert result['errors'] == []
+
+    def test_windows_earlier_boot_marker_does_not_end_wait_early(self):
+        from gce_rescue_v2.orchestration.repair import WINDOWS_BOOT_WAIT_SECONDS
+
+        compute = _make_compute()
+        port1_buffer = (
+            'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+            'UEFI: Attempting to start image.\n'
+            '2026/11/10 12:00:00 GCEInstanceSetup: Instance setup finished. '
+            'win-vm is ready to use.\n'
+            '2026-12-08T15:21:43.8845Z [INFO]: Running metadata script '
+            'runner (version 20261021.00) for "startup" event\n'
+            '2026-12-08T15:25:24.7705Z  CorePlugin: [INFO]: Initialized '
+            '(version: "20261021.00")\n'
+            # Subsequent boot after repair has not completed yet.
+            'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+            'UEFI: Attempting to start image.\n'
+            '2026-12-08T15:27:39.0069Z  GCEGuestAgentManager: [INFO]: '
+            'Initializing Google Guest Agent...\n'
+        )
+
+        def _get_serial(**kwargs):
+            req = Mock()
+            req.execute.return_value = {
+                'contents': '' if kwargs.get('port') == 2 else port1_buffer
+            }
+            return req
+
+        compute.instances.return_value.getSerialPortOutput.side_effect = (
+            _get_serial
+        )
+        orch = RepairOrchestrator(
+            compute, 'proj', 'zone-a', 'win-vm', logger=_make_logger()
+        )
+        orch._os_type = 'windows'
+        orch._create_tracked_client = lambda label: compute
+
+        sleeps = []
+        with patch('gce_rescue_v2.orchestration.repair.time.sleep',
+                   side_effect=lambda s: sleeps.append(s)), \
+                patch('gce_rescue_v2.orchestration.repair.sys.stdout'):
+            result = orch._verify_boot_after_repair(['windows_boot_manager'])
+
+        assert sum(sleeps) == WINDOWS_BOOT_WAIT_SECONDS
+        assert result['verified'] is True
+        assert result['errors'] == []
 

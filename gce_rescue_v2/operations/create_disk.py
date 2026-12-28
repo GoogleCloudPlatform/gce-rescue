@@ -5,7 +5,9 @@ Creates a new Compute Engine persistent disk from an image. Rollback deletes
 the disk that was created by this operation.
 """
 
+from uuid import uuid4
 import time
+from typing import Optional
 from .base import BaseOperation, OperationResult, extract_error_message
 from ..core.error_messages import get_error_suggestion, DISK_CREATE_FAILED
 
@@ -30,7 +32,8 @@ class CreateDiskOperation(BaseOperation):
     def execute(self, disk_name: str, size_gb: int = 10,
                 disk_type: str = 'pd-standard',
                 source_image: str = 'projects/debian-cloud/global/images/family/debian-12',
-                timeout: int = 300, tracking_label: str = None) -> OperationResult:
+                timeout: int = 600, tracking_label: str = None,
+                description: str = None) -> OperationResult:
         """
         Create a new persistent disk from the specified image.
 
@@ -46,6 +49,8 @@ class CreateDiskOperation(BaseOperation):
             tracking_label (str): Tracking label for usage analytics.
                 Format: '{operation_type}-{action_group}-{action_detail}'
                 Example: 'rescue-disk-create-rescue'
+            description (str, optional): Disk description. Rescue disks
+                carry an ownership marker here (see orchestration.ownership).
 
         Returns:
             OperationResult: Result containing success flag, message, and
@@ -69,6 +74,8 @@ class CreateDiskOperation(BaseOperation):
                 'type': f'projects/{self.project}/zones/{self.zone}/diskTypes/{disk_type}',
                 'sourceImage': source_image
             }
+            if description:
+                disk_body['description'] = description
 
             self._log_debug(f"Creating disk with config: {disk_body}")
 
@@ -77,6 +84,7 @@ class CreateDiskOperation(BaseOperation):
             start_time = time.time()
             # Create the disk (returns an async zone operation)
             operation = compute.disks().insert(
+                requestId=str(uuid4()),
                 project=self.project,
                 zone=self.zone,
                 body=disk_body
@@ -150,12 +158,15 @@ class CreateDiskOperation(BaseOperation):
                 error=error_detail
             )
 
-    def rollback(self, rollback_data: dict) -> bool:
+    def rollback(self, rollback_data: dict,
+                 tracking_label: Optional[str] = None) -> bool:
         """
         Delete the disk created by this operation.
 
         Args:
             rollback_data (dict): Data from `execute()` containing `disk_name`.
+            tracking_label (str, optional): User-Agent for the rollback's
+                API call (see BaseOperation.rollback).
 
         Returns:
             bool: True if rollback succeeded; False if delete failed.
@@ -170,14 +181,19 @@ class CreateDiskOperation(BaseOperation):
             self._log_debug(f"Rolling back {self.name}: deleting {disk_name}")
             self._log_info(f"  Deleting disk {disk_name}...")
 
-            self.compute.disks().delete(
+            compute = self._rollback_client(tracking_label)
+            operation = compute.disks().delete(
+                requestId=str(uuid4()),
                 project=self.project,
                 zone=self.zone,
                 disk=disk_name
             ).execute()
 
-            # Wait a bit for deletion to complete
-            time.sleep(3)
+            # Wait for operation to complete; a failed operation must not
+            # be reported as rolled back.
+            if not self._wait_for_operation(operation):
+                self._log_error(f"Rollback failed: disk {disk_name} was not deleted")
+                return False
 
             self._log_info(f"  [OK] Disk deleted")
             return True

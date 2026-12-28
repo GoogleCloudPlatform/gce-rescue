@@ -5,7 +5,9 @@ Permanently deletes a Compute Engine persistent disk. This operation is
 irreversible and should only be used after completing the rescue workflow.
 """
 
+from uuid import uuid4
 import time
+from typing import Optional
 from .base import BaseOperation, OperationResult, extract_error_message
 from ..core.error_messages import get_error_suggestion, DISK_DELETE_FAILED
 
@@ -54,6 +56,7 @@ class DeleteDiskOperation(BaseOperation):
             compute = self._create_tracked_client(tracking_label) if tracking_label else self.compute
             # Delete the disk
             operation = compute.disks().delete(
+                requestId=str(uuid4()),
                 project=self.project,
                 zone=self.zone,
                 disk=disk_name
@@ -104,12 +107,15 @@ class DeleteDiskOperation(BaseOperation):
                 error=error_detail
             )
 
-    def rollback(self, rollback_data: dict) -> bool:
+    def rollback(self, rollback_data: dict,
+                 tracking_label: Optional[str] = None) -> bool:
         """
         Rollback is not possible for a deleted disk.
 
         Args:
             rollback_data (dict): Unused.
+            tracking_label (str, optional): User-Agent for the rollback's
+                API call (see BaseOperation.rollback).
 
         Returns:
             bool: Always False to indicate deletion cannot be undone.

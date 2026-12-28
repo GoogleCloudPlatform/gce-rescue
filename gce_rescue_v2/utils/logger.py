@@ -150,7 +150,7 @@ def setup_logging(level='INFO', log_file=None, debug=False):
             log_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Create file handler - always DEBUG level for full troubleshooting
-        file_handler = logging.FileHandler(log_file)
+        file_handler = logging.FileHandler(log_file, encoding='utf-8')
         file_handler.setLevel(logging.DEBUG)
 
         # File format includes more details

@@ -9,12 +9,36 @@ Shared by the repair orchestrator (diagnosis-driven fixes) and the rescue
 orchestrator (custom fix scripts via --fix-script).
 """
 
+import re
+from pathlib import Path
 from typing import List, Optional, Tuple
 
 from ..core.diagnosis import is_safe_kernel_version, is_safe_root_device
+from ..utils.os_detection import BOOT_MODE_BIOS, BOOT_MODE_UEFI, BOOT_MODE_UNKNOWN
+
+# Pattern names handed to the selinux fix script (GCE_SELINUX_FINDINGS). The
+# value is injected into a shell script, so only plain rule names pass.
+_SAFE_SELINUX_FINDING_RE = re.compile(r'selinux_[a-z0-9_]{1,64}')
 
 # Completion marker emitted by the base mount script to the serial console
 RESCUE_COMPLETE_MARKER = 'GCE-RESCUE-COMPLETE'
+
+# OS flavor values come from license / disk names returned by the Compute
+# API (debian-12-bookworm, rhel-9-server, ...). Anything outside this shape
+# is replaced by 'unknown' before it is written into the shell script.
+_SAFE_OS_FLAVOR_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+
+# fstab repair targets (UUID=..., LABEL=..., /dev/..., mount points) come
+# from serial console text, which the guest controls, and are written into
+# a double-quoted shell variable. Only characters such identifiers use are
+# allowed: no quotes, $, backticks, spaces or control characters.
+_SAFE_REPAIR_TARGET_RE = re.compile(r'^[A-Za-z0-9/_.:@+=,-]{1,255}\Z')
+
+
+def is_safe_repair_target(value: object) -> bool:
+    """True if `value` may be written into the REPAIR_TARGETS variable."""
+    return isinstance(value, str) and bool(_SAFE_REPAIR_TARGET_RE.match(value))
+_VALID_BOOT_MODES = frozenset({BOOT_MODE_UEFI, BOOT_MODE_BIOS, BOOT_MODE_UNKNOWN})
 
 # Delimiters for an optional pre-mount block inside a fix script. Code between
 # these exact marker lines is lifted out of the fix script and injected into
@@ -87,6 +111,28 @@ def extract_premount_blocks(fix_script: str) -> Tuple[List[str], str]:
     return blocks, '\n'.join(remainder_lines)
 
 
+def _fix_env_exports(os_flavor: Optional[str],
+                     boot_mode: Optional[str]) -> str:
+    """Return the shell lines exporting OS_FLAVOR / BOOT_MODE ('' if neither).
+
+    Both values originate from API responses and are written into a shell
+    script, so they are re-validated here: a flavor outside the license /
+    image name shape becomes 'unknown', as does any unexpected boot mode.
+    """
+    lines = ''
+    if os_flavor is not None:
+        if not _SAFE_OS_FLAVOR_RE.match(os_flavor):
+            os_flavor = 'unknown'
+        lines += '# OS flavor of the affected disk (from the Compute API)\n'
+        lines += f'export OS_FLAVOR="{os_flavor}"\n'
+    if boot_mode is not None:
+        if boot_mode not in _VALID_BOOT_MODES:
+            boot_mode = BOOT_MODE_UNKNOWN
+        lines += '# Firmware the affected disk boots with: uefi, bios or unknown\n'
+        lines += f'export BOOT_MODE="{boot_mode}"\n'
+    return lines
+
+
 def strip_shebang(script: str) -> str:
     """Remove a leading shebang line (already present in the base script)."""
     if script.startswith('#!'):
@@ -95,10 +141,86 @@ def strip_shebang(script: str) -> str:
     return script
 
 
+# Shared shell libraries for fix scripts (startup_scripts/fixes/lib/<name>.sh).
+# A fix script asks for one or more with a comment line
+#     # gce-rescue-requires: chroot
+#     # gce-rescue-requires: chroot, other_lib
+# and the composer inlines each library once, before the fix scripts. Fix
+# scripts that do not ask get nothing extra (#210).
+FIX_LIB_DIR = Path(__file__).resolve().parent.parent / 'startup_scripts' / 'fixes' / 'lib'
+# Any comment line that STARTS with the keyword is a declaration. It is then
+# parsed strictly, so a malformed one (trailing comment, wrong case, empty)
+# fails composition instead of being silently ignored: an ignored declaration
+# would only surface on the rescue VM as "chroot_enter: command not found".
+_REQUIRES_LINE_RE = re.compile(r'^[ \t]*#[ \t]*gce-rescue-requires\b(.*)$',
+                               re.MULTILINE | re.IGNORECASE)
+# ":" then the names; "[^#]" rejects a trailing comment on the line.
+_REQUIRES_BODY_RE = re.compile(r'^:[ \t]*([^#]*?)[ \t]*$')
+_LIB_NAME_RE = re.compile(r'^[a-z][a-z0-9_]*$')
+
+
+def required_fix_libs(fix_scripts: List[str]) -> List[str]:
+    """Names of the libraries the fix scripts declare, in first-use order.
+
+    A declaration is a comment line starting with "gce-rescue-requires"
+    (case-insensitive), followed by ":" and one or more library names
+    separated by commas and/or spaces.
+
+    Raises:
+        ValueError: If a declaration line is malformed or names an invalid
+            library.
+    """
+    names: List[str] = []
+    for script in fix_scripts:
+        for rest in _REQUIRES_LINE_RE.findall(script):
+            body = _REQUIRES_BODY_RE.match(rest)
+            names_text = body.group(1).strip(', \t') if body else ''
+            if not names_text:
+                raise ValueError(
+                    f'Malformed "gce-rescue-requires" line: '
+                    f'"# gce-rescue-requires{rest.rstrip()}". Expected '
+                    '"# gce-rescue-requires: name[, name...]" with nothing '
+                    'else on the line.'
+                )
+            for name in re.split(r'[,\s]+', names_text):
+                if not _LIB_NAME_RE.match(name):
+                    raise ValueError(
+                        f'Fix script requires an invalid library name {name!r} '
+                        '(expected lowercase letters, digits and underscores).'
+                    )
+                if name not in names:
+                    names.append(name)
+    return names
+
+
+def load_fix_lib(name: str, lib_dir: Optional[Path] = None) -> str:
+    """Return the body of fixes/lib/<name>.sh with its shebang removed.
+
+    Raises:
+        ValueError: If the library does not exist or is empty — composing
+            the script without it would make the fix fail on the rescue VM.
+    """
+    if not _LIB_NAME_RE.match(name):
+        raise ValueError(f'Invalid fix library name {name!r}.')
+    path = (lib_dir or FIX_LIB_DIR) / f'{name}.sh'
+    if not path.is_file():
+        raise ValueError(
+            f"Fix script requires library '{name}', but {path} does not exist. "
+            'Cannot proceed: the fix would fail on the rescue VM.'
+        )
+    body = strip_shebang(path.read_text(encoding='utf-8'))
+    if not body.strip():
+        raise ValueError(f"Fix library '{name}' is empty: {path}")
+    return body
+
+
 def compose_startup_script(base_script: str, fix_scripts: List[str],
                            repair_targets: Optional[List[str]] = None,
                            failing_kernel: Optional[str] = None,
-                           root_device: Optional[str] = None) -> str:
+                           root_device: Optional[str] = None,
+                           os_flavor: Optional[str] = None,
+                           boot_mode: Optional[str] = None,
+                           selinux_findings: Optional[List[str]] = None) -> str:
     """Combine the base mount script with fix script(s) into one startup script.
 
     The base script's GCE-RESCUE-COMPLETE marker is relocated to the very end
@@ -112,6 +234,25 @@ def compose_startup_script(base_script: str, fix_scripts: List[str],
     (fsck) can run even when the disk would fail to mount. The remainder of
     each fix script is appended at the end as usual. Scripts without a
     pre-mount block are composed exactly as before.
+
+    A fix script that contains a "# gce-rescue-requires: <name>" line gets
+    startup_scripts/fixes/lib/<name>.sh inlined once, after the injected
+    variables and before the first fix body (see required_fix_libs). This
+    also works for custom --fix-script scripts.
+
+    Variables available to fix scripts (each is only defined when the
+    corresponding argument is not None):
+        OS_FLAVOR          OS of the affected disk from the Compute API: the
+                           boot disk's license name (debian-12-bookworm,
+                           rhel-9-server, ubuntu-2204-lts, ...), else the
+                           disk name, else 'unknown'. Exported; also visible
+                           to pre-mount blocks.
+        BOOT_MODE          Firmware the affected disk boots with: 'uefi',
+                           'bios' or 'unknown'. Exported; also visible to
+                           pre-mount blocks.
+        REPAIR_TARGETS     Newline-separated fstab identifiers from diagnosis.
+        GCE_FAILING_KERNEL Kernel release that failed to boot (may be empty).
+        GCE_BOOT_ROOT      root= of the failed boot (may be empty).
 
     Args:
         base_script: The mount script, with disk placeholder already resolved.
@@ -129,15 +270,41 @@ def compose_startup_script(base_script: str, fix_scripts: List[str],
             exists before rebuilding). Pass a string (possibly empty) to
             inject GCE_BOOT_ROOT; values failing is_safe_root_device() are
             injected as empty. None omits the variable.
+        os_flavor: OS flavor of the affected disk (detect_os_flavor()), so
+            fix scripts can pick distribution-specific tools (grub2-* vs
+            grub-*) without re-detecting it inside the chroot. Values not
+            matching a license/image name shape are injected as 'unknown'.
+            None omits the variable.
+        boot_mode: Firmware mode of the affected disk (detect_boot_mode()):
+            'uefi', 'bios' or 'unknown'. Anything else is injected as
+            'unknown'. Taken from the instance resource because
+            /sys/firmware/efi inside the rescue VM describes the rescue
+            image, not the broken disk. None omits the variable.
+        selinux_findings: Names of the diagnosed selinux patterns, for the
+            selinux fix script (it tells a failed relabel from a policy
+            load failure). Pass a list (possibly empty) to inject
+            GCE_SELINUX_FINDINGS; names that are not plain selinux_* rule
+            names are dropped. None omits the variable.
 
     Returns:
         The combined startup script.
 
     Raises:
-        ValueError: If a fix script has a malformed pre-mount block, or if a
+        ValueError: If a fix script has a malformed pre-mount block, if a
             pre-mount block is present but the base script lacks the
-            PREMOUNT_ANCHOR line (the block would silently never run).
+            PREMOUNT_ANCHOR line (the block would silently never run), or if
+            a fix script requires a library that does not exist.
     """
+    env_exports = _fix_env_exports(os_flavor, boot_mode)
+
+    # Load declared libraries before composing anything else. For
+    # diagnosis-driven repair this runs before the rescue starts; custom
+    # --fix-script declarations are also checked by read_fix_script() during
+    # CLI pre-flight, because custom scripts are composed only at rescue step
+    # 6, after the VM has been stopped and its boot disk swapped.
+    fix_libs = [(name, load_fix_lib(name))
+                for name in required_fix_libs(fix_scripts)]
+
     # Lift pre-mount blocks out of the fix scripts (order preserved)
     premount_blocks: List[str] = []
     fix_bodies: List[str] = []
@@ -175,6 +342,9 @@ def compose_startup_script(base_script: str, fix_scripts: List[str],
                 'The base script and the pre-mount hook are out of sync.'
             )
         injection = '# === GCE Repair Pre-Mount Fixes ===\n'
+        # Pre-mount blocks run before the main fix section, so they get
+        # their own copy of the fix script environment.
+        injection += env_exports
         injection += 'log "=== Running pre-mount repair fixes ==="\n'
         for block in premount_blocks:
             injection += block + '\n'
@@ -204,8 +374,16 @@ def compose_startup_script(base_script: str, fix_scripts: List[str],
         'fi\n\n'
     )
 
+    # Inject the affected disk's OS flavor and firmware mode so fix scripts
+    # do not have to re-detect the distribution or guess UEFI vs BIOS from
+    # inside the rescue VM. Exported so tools run from the fix (chroot,
+    # helper scripts) see them too.
+    if env_exports:
+        combined += env_exports + '\n'
+
     # Inject REPAIR_TARGETS variable for targeted fstab fixing (diagnosis mode)
     if repair_targets is not None:
+        repair_targets = [t for t in repair_targets if is_safe_repair_target(t)]
         if repair_targets:
             targets_str = '\n'.join(repair_targets)
             combined += '# Repair targets extracted from diagnosis\n'
@@ -231,6 +409,25 @@ def compose_startup_script(base_script: str, fix_scripts: List[str],
             root_device = ''
         combined += '# root= of the boot that failed (from diagnosis; may be empty)\n'
         combined += f'GCE_BOOT_ROOT="{root_device}"\n\n'
+
+    # Inject the diagnosed selinux pattern names, re-validated like the
+    # values above; anything else is dropped.
+    if selinux_findings is not None:
+        names = []
+        for name in selinux_findings:
+            if (isinstance(name, str)
+                    and _SAFE_SELINUX_FINDING_RE.fullmatch(name)
+                    and name not in names):
+                names.append(name)
+        combined += '# selinux patterns found by diagnosis (may be empty)\n'
+        combined += f'GCE_SELINUX_FINDINGS="{" ".join(names)}"\n\n'
+
+    # Shared libraries go after every injected variable and before the first
+    # fix body, once each, whatever number of fixes asked for them.
+    for name, body in fix_libs:
+        combined += f'# === GCE Repair Fix Library: {name} ===\n'
+        combined += body.rstrip('\n') + '\n'
+        combined += f'# === End of Fix Library: {name} ===\n\n'
 
     for fix_body in fix_bodies:
         combined += fix_body + '\n\n'
@@ -265,6 +462,11 @@ def compose_startup_script_windows(base_script: str,
     fix_block += 'Write-Log "=== Starting repair fixes ==="\n\n'
     for fix_script in fix_scripts:
         fix_block += fix_script + '\n\n'
+    fix_block += (
+        "Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveLetter -ne 'C' }"
+        ' | ForEach-Object { Write-VolumeCache -DriveLetter $_.DriveLetter'
+        ' -ErrorAction SilentlyContinue }\n'
+    )
     fix_block += 'Write-Log "=== Repair fixes completed ==="\n\n'
 
     if marker_line in base_script:

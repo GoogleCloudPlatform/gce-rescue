@@ -97,6 +97,15 @@ class TestComposeStartupScript:
         script = compose_startup_script(BASE_SCRIPT, ['fix'], repair_targets=[])
         assert 'REPAIR_TARGETS=""' in script
 
+    def test_unsafe_targets_are_never_written(self):
+        """Targets come from guest serial output: no shell characters pass."""
+        script = compose_startup_script(
+            BASE_SCRIPT, ['fix'],
+            repair_targets=['/data"; touch /pwned; echo "', '/x$(id)', '/y`id`',
+                            'UUID=abc-123', '/mnt/data'])
+        assert 'REPAIR_TARGETS="UUID=abc-123\n/mnt/data"' in script
+        assert 'pwned' not in script and '$(id)' not in script and '`id`' not in script
+
     def test_targets_injected_newline_separated(self):
         """Diagnosis-extracted targets are newline-joined into the variable."""
         script = compose_startup_script(
@@ -353,3 +362,11 @@ class TestComposeStartupScriptWindows:
         assert 'fix body' in script
         assert script.rindex(f'Write-Log "{RESCUE_COMPLETE_MARKER}"') > \
             script.index('fix body')
+
+    def test_flushes_volume_cache_before_marker(self):
+        """Windows composition flushes non-C volume caches before emitting completion marker."""
+        fix = 'Remove-Item D:\\badstartup.ps1 -Force'
+        script = compose_startup_script_windows(BASE_SCRIPT_WINDOWS, [fix])
+        marker_pos = script.index(f'Write-Log "{RESCUE_COMPLETE_MARKER}"')
+        assert 'Write-VolumeCache' in script
+        assert script.index(fix) < script.index('Write-VolumeCache') < marker_pos

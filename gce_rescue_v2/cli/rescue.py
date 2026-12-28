@@ -2,12 +2,14 @@
 
 import argparse
 import sys
+import time
 import uuid
 from datetime import datetime
 from ..core.config import RescueConfig, OS_TYPE_WINDOWS, build_user_agent
 from ..core.error_messages import get_error_suggestion
 from ..utils.colors import error_prefix, warning_prefix, note_prefix, clear_lines
 from ..utils.logger import setup_logging
+from ..utils.snapshots import safety_snapshot_prefix
 from ..orchestration.checkpoint import CheckpointManager
 from ..orchestration import RescueOrchestrator
 from .output import OutputFormatter
@@ -49,27 +51,35 @@ def handle_rescue(args: argparse.Namespace) -> int:
         print(f"{error_prefix()} Authentication failed: {e}", file=sys.stderr)
         return 1
 
-    # Check for incomplete operation (interactive mode only)
+    # Check for an incomplete rescue. Detection also runs in --quiet mode:
+    # starting a fresh rescue over a half-finished one fails later on the VM
+    # state and can orphan its disks. Quiet runs only report it and exit
+    # (never resume or roll back on their own), like repair --quiet (#212).
     checkpoint = None
     resuming = False
-    if not args.quiet:
-        checkpoint_mgr = CheckpointManager(compute, project, args.zone, args.instance_name)
-        checkpoint = checkpoint_mgr.detect_incomplete(operation_type='rescue')
+    checkpoint_mgr = CheckpointManager(compute, project, args.zone, args.instance_name)
+    checkpoint = checkpoint_mgr.detect_incomplete(operation_type='rescue')
+    checkpoint_ui._warn_ignored_checkpoint(checkpoint_mgr, args.instance_name)
+    if checkpoint and args.quiet:
+        checkpoint_ui._print_quiet_checkpoint_block(
+            checkpoint, 'rescue', args.instance_name, args.zone, project,
+        )
+        return 1
 
-        if checkpoint:
-            action = checkpoint_ui._prompt_incomplete_operation(checkpoint, 'rescue')
+    if checkpoint:
+        action = checkpoint_ui._prompt_incomplete_operation(checkpoint, 'rescue')
 
-            if action == 'abort':
-                return 0
-            elif action == 'rollback':
-                success = checkpoint_ui._handle_checkpoint_rollback(
-                    compute, project, args.zone, args.instance_name, checkpoint
-                )
-                return 0 if success else 1
-            # action == 'continue': proceed with resume
-            vm_info = None
-            has_local_ssd = False
-            resuming = True
+        if action == 'abort':
+            return 0
+        elif action == 'rollback':
+            success = checkpoint_ui._handle_checkpoint_rollback(
+                compute, project, args.zone, args.instance_name, checkpoint
+            )
+            return 0 if success else 1
+        # action == 'continue': proceed with resume
+        vm_info = None
+        has_local_ssd = False
+        resuming = True
 
     if not resuming:
         # Validate VM exists and state BEFORE confirmation
@@ -89,7 +99,7 @@ def handle_rescue(args: argparse.Namespace) -> int:
         # --force; the interactive path warns + confirms below.
         local_ssds, ssd_err = preflight.check_local_ssd_quiet_gate(
             vm_info, args.instance_name, args.zone, 'rescue',
-            args.quiet, args.force,
+            args.quiet, args.force, project,
         )
         has_local_ssd = bool(local_ssds)
         if ssd_err:
@@ -118,7 +128,7 @@ def handle_rescue(args: argparse.Namespace) -> int:
         )
         policy_err = preflight.check_image_org_policy(
             compute, project, image_project, command='rescue',
-            instance_name=args.instance_name,
+            instance_name=args.instance_name, zone=args.zone,
         )
         if policy_err:
             print(f"{error_prefix()} {policy_err}", file=sys.stderr)
@@ -180,10 +190,10 @@ def handle_rescue(args: argparse.Namespace) -> int:
 
     # Setup logging
     debug = args.verbosity == 'debug'
-    log_file = checkpoint.context.get('log_file') if checkpoint else None
-    if not log_file:
-        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        log_file = f"{args.instance_name}-rescue-{timestamp}.log"
+    # Always a new local file, also when resuming: the checkpoint comes
+    # from VM metadata and must not choose a path on this machine.
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    log_file = f"{args.instance_name}-rescue-{timestamp}.log"
     logger = setup_logging(
         level='DEBUG' if debug else 'INFO',
         log_file=log_file,
@@ -210,6 +220,8 @@ def handle_rescue(args: argparse.Namespace) -> int:
         # Set resume state if resuming from checkpoint
         if checkpoint:
             orchestrator.set_resume_state(checkpoint)
+            # Resume is interactive: ask about disks that cannot be confirmed.
+            orchestrator.confirm_disk = checkpoint_ui._confirm_disk
             logger.debug(f"Resuming from step {checkpoint.current_step + 1}")
 
         # Validate (skip if resuming)
@@ -219,6 +231,10 @@ def handle_rescue(args: argparse.Namespace) -> int:
 
         # Execute
         if not orchestrator.execute():
+            if checkpoint and orchestrator.rollback_from_checkpoint:
+                checkpoint_ui._roll_back_failed_resume(
+                    compute, project, zone, vm_name, 'rescue', logger
+                )
             logger.error("Rescue failed.")
             return 1
 
@@ -235,8 +251,27 @@ def handle_rescue(args: argparse.Namespace) -> int:
         logger.info(f"Affected disk mounted at: {mount_path}")
         if config.fix_script and orchestrator.verification_succeeded:
             logger.info(f"Custom fix script completed: {args.fix_script}")
-        if orchestrator.snapshot_name:
-            logger.info(f"Backup snapshot: {orchestrator.snapshot_name}")
+        snapshot_name = orchestrator.snapshot_name
+        snapshot_warning = getattr(orchestrator, 'snapshot_warning', None)
+        if snapshot_warning:
+            logger.info(f"{warning_prefix()} {snapshot_warning}")
+            if snapshot_name:
+                logger.info("         Check that it is READY before you"
+                            " change the disk:")
+                logger.info(f"         $ gcloud compute snapshots describe"
+                            f" {snapshot_name} --project={project}"
+                            f" --format='value(status)'")
+            else:
+                # Named like ours, so that `restore` finds it.
+                disk_name = orchestrator.original_disk_name
+                prefix = safety_snapshot_prefix(disk_name)
+                logger.info("         Create one before you change the disk:")
+                logger.info(f"         $ gcloud compute snapshots create"
+                            f" {prefix}{int(time.time())}"
+                            f" --source-disk={disk_name}"
+                            f" --source-disk-zone={zone} --project={project}")
+        elif snapshot_name:
+            logger.info(f"Backup snapshot: {snapshot_name}")
         logger.info("")
 
         if not orchestrator.verification_succeeded:
@@ -286,10 +321,13 @@ def handle_rescue(args: argparse.Namespace) -> int:
                 logger.info(f"   Tunnel: gcloud compute start-iap-tunnel {vm_name}"
                             f" 3389 --local-host-port=localhost:3389"
                             f" --zone={zone} --project={project}")
-            logger.info(f"   User: rescue_admin")
-            logger.info(  # lgtm[py/clear-text-logging-sensitive-data]
-                f"   Password: {orchestrator.windows_rescue_password}"
-            )  # Intentional: user needs temporary rescue password for RDP access
+            logger.info("   User: rescue_admin")
+            # The guest agent creates the account and returns its password
+            # encrypted to this command, so it never passes through metadata,
+            # serial output or this log.
+            logger.info("   Password: run this, then sign in with the password it shows:")
+            logger.info(f"   $ gcloud compute reset-windows-password {vm_name}"
+                        f" --user=rescue_admin --zone={zone} --project={project}")
             logger.info("")
             logger.info(
                 "2. Fix the issue (affected boot disk partitions are"

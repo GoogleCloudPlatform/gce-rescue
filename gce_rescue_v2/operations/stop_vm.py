@@ -5,7 +5,9 @@ Stops a Compute Engine VM instance, waiting until it reaches TERMINATED.
 Rollback restarts the VM only if it was originally running prior to execution.
 """
 
+from uuid import uuid4
 import time
+from typing import Optional
 from .base import BaseOperation, OperationResult, extract_error_message
 from ..core.error_messages import get_error_suggestion, VM_STOP_TIMEOUT, VM_NOT_FOUND
 
@@ -82,7 +84,7 @@ class StopVMOperation(BaseOperation):
 
                 # Use tracked client if tracking_label provided
                 compute = self._create_tracked_client(tracking_label) if tracking_label else self.compute
-                compute.instances().stop(**stop_params).execute()
+                compute.instances().stop(requestId=str(uuid4()), **stop_params).execute()
 
                 # Step 3: Wait for VM to stop
                 self._log_debug("Waiting for VM to stop...")
@@ -137,8 +139,46 @@ class StopVMOperation(BaseOperation):
                     }
                 )
 
+            elif original_status == 'STOPPING':
+                self._log_debug("VM is already STOPPING, waiting for TERMINATED...")
+                start_time = time.time()
+
+                def get_status():
+                    vm = self.compute.instances().get(
+                        project=self.project,
+                        zone=self.zone,
+                        instance=vm_name
+                    ).execute()
+                    return vm['status']
+
+                if not self._wait_for_status(get_status, 'TERMINATED', timeout):
+                    error_detail = VM_STOP_TIMEOUT.format(
+                        vm_name=vm_name,
+                        zone=self.zone,
+                        project=self.project
+                    )
+                    self._log_debug(error_detail)
+                    return OperationResult(
+                        operation_name=self.name,
+                        success=False,
+                        message=f"Timeout waiting for VM to stop (>{timeout}s)",
+                        error=error_detail
+                    )
+
+                duration = time.time() - start_time
+                self._log_debug(f"VM stopped in {duration:.2f}s")
+                return OperationResult(
+                    operation_name=self.name,
+                    success=True,
+                    message=f"VM stopped ({duration:.0f}s)",
+                    rollback_data={
+                        'vm_name': vm_name,
+                        'original_status': 'RUNNING'
+                    }
+                )
+
             else:
-                # VM is in some other state (STOPPING, SUSPENDING, etc.)
+                # VM is in some other state (SUSPENDING, etc.)
                 return OperationResult(
                     operation_name=self.name,
                     success=False,
@@ -168,13 +208,16 @@ class StopVMOperation(BaseOperation):
                 error=error_detail
             )
 
-    def rollback(self, rollback_data: dict) -> bool:
+    def rollback(self, rollback_data: dict,
+                 tracking_label: Optional[str] = None) -> bool:
         """
         Restart the VM if it was RUNNING before execution.
 
         Args:
             rollback_data (dict): Data from `execute()` with `vm_name` and
                 `original_status`.
+            tracking_label (str, optional): User-Agent for the rollback's
+                API call (see BaseOperation.rollback).
 
         Returns:
             bool: True if rollback succeeded or not needed; False otherwise.
@@ -194,7 +237,9 @@ class StopVMOperation(BaseOperation):
             if original_status == 'RUNNING':
                 self._log_info(f"  Restarting VM {vm_name}...")
 
-                self.compute.instances().start(
+                compute = self._rollback_client(tracking_label)
+                compute.instances().start(
+                    requestId=str(uuid4()),
                     project=self.project,
                     zone=self.zone,
                     instance=vm_name
