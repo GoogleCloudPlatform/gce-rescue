@@ -1,6 +1,8 @@
 """Tests for org-policy image pre-flight (issue #122, Layer 1)."""
 
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
+
+import pytest
 
 from gce_rescue_v2.cli import preflight
 
@@ -100,3 +102,45 @@ class TestCheckImageOrgPolicy:
             instance_name='vm-1', zone='us-central1-a')
         assert ('gce-rescue repair vm-1 --zone=us-central1-a --project=gokulr '
                 '--rescue-image=projects/my-approved/global/images/IMAGE') in err
+
+
+class TestCheckRescueImageFirmware:
+    """Runs of the commands are in test_simulated_vm.py."""
+
+    def _check(self, features, image=None, error=None, **vm):
+        compute = MagicMock()
+        for call in (compute.images().get, compute.images().getFromFamily):
+            call.reset_mock()
+            call.return_value.execute.return_value = image
+            call.return_value.execute.side_effect = error
+        vm_info = {**_vm(**vm)}
+        vm_info['disks'][0]['guestOsFeatures'] = [{'type': f} for f in features]
+        message = preflight.check_rescue_image_firmware(
+            compute, vm_info, 'p', 'z', 'vm-1', session_id='s',
+            command='rescue', mode='auto')
+        return message, compute.images().getFromFamily
+
+    def test_unknown_vm_firmware_skips_the_image_lookup(self):
+        message, lookup = self._check([])
+        assert message is None
+        lookup.assert_not_called()
+
+    def test_unreadable_image_does_not_block(self):
+        message, lookup = self._check(['GVNIC'], error=OSError('offline'))
+        assert message is None
+        lookup.assert_called_once()
+
+    def test_image_without_features_does_not_block(self):
+        assert self._check(['GVNIC'], image={'name': 'x'})[0] is None
+
+    @pytest.mark.parametrize('vm, project, family', [
+        ({}, 'debian-cloud', 'debian-12'),
+        ({'arch': 'arm64'}, 'debian-cloud', 'debian-12-arm64'),
+        ({'os_type': 'windows'}, 'windows-cloud', 'windows-2022'),
+    ])
+    def test_default_image_of_the_vm_is_checked(self, vm, project, family):
+        image = {'guestOsFeatures': [{'type': 'UEFI_COMPATIBLE'}]}
+        message, lookup = self._check(['GVNIC'], image=image, **vm)
+        lookup.assert_called_once_with(project=project, family=family)
+        assert 'VM boots with:    BIOS' in message
+        assert f'projects/{project}/global/images/family/{family}' in message

@@ -477,8 +477,10 @@ def _add_rescue_args(parser: argparse.ArgumentParser):
         dest='rescue_image',
         default=None,
         help=(
-            'Custom rescue disk image URL. Image OS family (linux/windows)'
-            ' and architecture (x86_64/arm64) must match the target VM,'
+            'Custom rescue disk image URL. Image OS family (linux/windows),'
+            ' architecture (x86_64/arm64) and firmware must match the target'
+            ' VM (a VM that boots with BIOS needs an image without'
+            ' UEFI_COMPATIBLE),'
             ' otherwise the rescue is blocked at pre-flight. Accepts a'
             ' specific image URL (projects/PROJECT/global/images/IMAGE)'
             ' or an image family URL'
@@ -534,8 +536,10 @@ def _add_repair_args(parser: argparse.ArgumentParser):
         dest='rescue_image',
         default=None,
         help=(
-            'Custom rescue disk image URL. Image OS family (linux/windows)'
-            ' and architecture (x86_64/arm64) must match the target VM,'
+            'Custom rescue disk image URL. Image OS family (linux/windows),'
+            ' architecture (x86_64/arm64) and firmware must match the target'
+            ' VM (a VM that boots with BIOS needs an image without'
+            ' UEFI_COMPATIBLE),'
             ' otherwise the rescue is blocked at pre-flight. Accepts a'
             ' specific image URL (projects/PROJECT/global/images/IMAGE)'
             ' or an image family URL'

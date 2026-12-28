@@ -134,6 +134,16 @@ def handle_rescue(args: argparse.Namespace) -> int:
             print(f"{error_prefix()} {policy_err}", file=sys.stderr)
             return 1
 
+        # Pre-flight: would Compute Engine accept the image for this VM?
+        firmware_err = preflight.check_rescue_image_firmware(
+            compute, vm_info, project, args.zone, args.instance_name,
+            session_id=session_id, command='rescue', mode=mode,
+            rescue_image_url=getattr(args, 'rescue_image', None),
+        )
+        if firmware_err:
+            print(f"{error_prefix()} {firmware_err}", file=sys.stderr)
+            return 1
+
     # Interactive confirmation (unless --quiet or resuming)
     if not args.quiet and not resuming:
         lines_printed = 0
