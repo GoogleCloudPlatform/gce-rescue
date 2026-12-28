@@ -44,15 +44,18 @@ log "Looking for affected disk: $disk"
 mkdir -p /mnt/sysroot
 log "Created mount point: /mnt/sysroot"
 
-# Wait for disk to appear
+# Wait for disk to appear. It is attached only after the safety snapshot is
+# ready and a planned resize is done, so this must outlast the time limits of
+# those steps in core/config.py (tests/test_disk_wait.py checks it).
+max_attempts=480  # x 5 seconds = 40 minutes
 log "Waiting for disk to appear..."
 attempt=0
 while [ ! -e /dev/disk/by-id/google-${disk} ]; do
     attempt=$((attempt + 1))
     log "Attempt $attempt: Disk not found yet, waiting 5 seconds..."
     sleep 5
-    if [ $attempt -gt 60 ]; then
-        log "ERROR: Disk not found after 5 minutes! Giving up."
+    if [ $attempt -ge $max_attempts ]; then
+        log "ERROR: Disk not found after 40 minutes! Giving up."
         echo "FAILED: Disk not found" > "$STATUS_FILE"
         exit 1
     fi

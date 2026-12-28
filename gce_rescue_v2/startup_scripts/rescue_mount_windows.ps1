@@ -27,9 +27,11 @@ Write-Log "=== GCE Rescue Mode - Windows ==="
 Write-Log "Affected disk: $diskName"
 Write-Log "Target drive letter: $mountLetter`:"
 
-# Wait for disk to appear
+# Wait for disk to appear. It is attached only after the safety snapshot is
+# ready and a planned resize is done, so this must outlast the time limits of
+# those steps in core/config.py (tests/test_disk_wait.py checks it).
 Write-Log "Waiting for affected disk to be available..."
-$maxAttempts = 60
+$maxAttempts = 480  # x 5 seconds = 40 minutes
 $attempt = 0
 $diskFound = $false
 

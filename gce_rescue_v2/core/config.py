@@ -150,8 +150,8 @@ class RescueConfig:
     disk_create_timeout: int = 600  # 10 minutes (50GB Windows images can take >5m)
     operation_timeout: int = 600  # 10 minutes
     # Startup-script verification (poll serial console for the completion marker).
-    # Linux/general default; Windows boots slower and the Windows mount script can
-    # wait up to 5 min just to detect the affected disk, so it gets a higher default.
+    # Linux/general default; Windows boots slower and needs more time to detect
+    # the affected disk, so it gets a higher default.
     startup_verification_timeout: int = 300  # 5 minutes (Linux/general)
     windows_startup_verification_timeout: int = 600  # 10 minutes (Windows)
     # Explicit override from the --verification-timeout CLI flag. When set, it wins

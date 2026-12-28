@@ -1421,8 +1421,8 @@ function Write-Log {{
 Write-Log "=== GCE Rescue Mode - Windows ==="
 Write-Log "Affected disk: $diskName"
 
-# Wait for disk
-$maxAttempts = 60
+# Wait for disk (as long as rescue_mount_windows.ps1)
+$maxAttempts = 480
 $attempt = 0
 $diskFound = $false
 
@@ -1499,7 +1499,7 @@ while [ ! -e /dev/disk/by-id/google-${{disk}} ]; do
     attempt=$((attempt + 1))
     log "Waiting for disk... attempt $attempt"
     sleep 5
-    [ $attempt -gt 60 ] && log "ERROR: Disk not found" && exit 1
+    [ $attempt -ge 480 ] && log "ERROR: Disk not found" && exit 1
 done
 
 log "Disk found, mounting..."

@@ -18,7 +18,7 @@ from ..utils.safe_text import safe_text
 # a stop, so these lines can only come from the CURRENT rescue boot.
 STARTUP_FAILURE_MARKERS = (
     'ERROR: All mount attempts failed',
-    'ERROR: Disk not found after 5 minutes',
+    'ERROR: Disk not found',
     'ERROR: No supported filesystem found!',
 )
 
