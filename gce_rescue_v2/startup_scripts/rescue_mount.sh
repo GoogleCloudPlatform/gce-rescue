@@ -63,7 +63,27 @@ log "Disk appears as: $(ls -l /dev/disk/by-id/google-${disk})"
 
 # Find filesystem and mount
 log "Detecting filesystem type..."
-disk_p=$(lsblk -rf /dev/disk/by-id/google-${disk} | egrep -i 'ext[3-4]|xfs|microsoft' | head -1)
+disk_p=""
+probe_dir=$(mktemp -d)
+
+while read -r line; do
+    name=$(echo "$line" | awk '{print $1}')
+    fstype=$(echo "$line" | awk '{print $2}')
+    opts=ro
+    [ "$fstype" = "xfs" ] && opts=ro,nouuid
+    mount -o "$opts" "/dev/$name" "$probe_dir" 2>/dev/null \
+        || mount -o "$opts,norecovery" "/dev/$name" "$probe_dir" 2>/dev/null \
+        || continue
+    if [ -d "$probe_dir/etc" ] && [ -d "$probe_dir/usr" ]; then
+        disk_p="$line"
+    fi
+    umount "$probe_dir"
+    if [ -n "$disk_p" ]; then
+        break
+    fi
+done < <(lsblk -rf /dev/disk/by-id/google-${disk} | grep -Ei 'ext[34]|xfs')
+
+rmdir "$probe_dir"
 
 if [ -n "$disk_p" ]; then
     fs_type=$(echo "$disk_p" | awk '{print $2}')
@@ -150,10 +170,10 @@ if [ -n "$disk_p" ]; then
     log "=== Startup script completed successfully ==="
 
 else
-    log "ERROR: No supported filesystem found!"
-    log "Supported: ext3, ext4, xfs, ntfs"
+    log "ERROR: No root filesystem found!"
+    log "The root may be on LVM, which is not supported."
     log "Detected partitions:"
     lsblk -rf /dev/disk/by-id/google-${disk} | tee -a "$LOGFILE"
-    echo "FAILED: Unsupported filesystem" > "$STATUS_FILE"
+    echo "FAILED: No root file system found" > "$STATUS_FILE"
     exit 1
 fi
