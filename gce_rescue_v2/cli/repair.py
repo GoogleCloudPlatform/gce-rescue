@@ -29,8 +29,8 @@ from .preflight import (
     check_local_ssd_quiet_gate,
 )
 from .checkpoint_ui import (
-    _handle_checkpoint_rollback, _print_quiet_checkpoint_block,
-    _read_vm, _warn_ignored_checkpoint,
+    _handle_checkpoint_rollback, _print_interrupted_restore,
+    _print_quiet_checkpoint_block, _read_vm, _warn_ignored_checkpoint,
 )
 
 # Human-readable labels for fix categories, shared by the repair plan
@@ -888,6 +888,38 @@ def _org_policy_blocks_rescue(args: argparse.Namespace, compute, vm,
     return False
 
 
+def _latest_boot_unknown(diagnosis: Dict[str, Any]) -> bool:
+    """Whether the latest boot shows no error but has not finished either."""
+    return (diagnosis.get('latest_boot') == 'not_completed'
+            and all(e.get('earlier_boot') for e in diagnosis['boot_errors']))
+
+
+def _show_earlier_errors(diagnosis: Dict[str, Any], stream=None) -> None:
+    """List the errors that only earlier boots show."""
+    earlier = diagnosis.get('earlier_boot_errors')
+    if not earlier:
+        return
+    print("  From an earlier boot (not repaired):", file=stream)
+    for err in earlier:
+        print(f"    [{err['category'].upper()}] {err['description']}",
+              file=stream)
+
+
+def _show_unknown_boot(diagnosis: Dict[str, Any], args: argparse.Namespace,
+                       project: str) -> None:
+    """Say that the latest boot neither finished nor failed in time."""
+    location = f"{args.instance_name} --zone={args.zone} --project={project}"
+    print(f"{error_prefix()} The latest boot of instance "
+          f"[{args.instance_name}] neither finished nor showed an error. "
+          "Nothing was changed.", file=sys.stderr)
+    _show_earlier_errors(diagnosis, sys.stderr)
+    print("", file=sys.stderr)
+    print("Run repair again in a few minutes:", file=sys.stderr)
+    print(f"  $ gce-rescue repair {location}", file=sys.stderr)
+    print("Or look at the disk in rescue mode:", file=sys.stderr)
+    print(f"  $ gce-rescue rescue {location}", file=sys.stderr)
+
+
 def handle_repair(args: argparse.Namespace) -> int:
     """Handle repair command."""
     from ..core.auth import AuthManager
@@ -938,7 +970,8 @@ def handle_repair(args: argparse.Namespace) -> int:
     # Create repair orchestrator. Custom-image resolved size (if any) is
     # mutated onto orchestrator.config after the pre-flight check below.
     from ..orchestration.repair import (
-        RepairOrchestrator, interrupted_machine_type_change,
+        LATEST_BOOT_WAIT_SECONDS, RepairOrchestrator,
+        interrupted_machine_type_change,
     )
     from . import args_to_rescue_config
     config = args_to_rescue_config(args)
@@ -976,6 +1009,19 @@ def handle_repair(args: argparse.Namespace) -> int:
         spinner.stop()
 
     if vm:
+        # An interrupted restore comes before everything else: it can leave
+        # the VM in rescue mode, stopped, or running with a rescue disk left
+        # over, and only 'restore' can finish it.
+        checkpoint_mgr = CheckpointManager(
+            compute, project, args.zone, args.instance_name, logger
+        )
+        checkpoint = checkpoint_mgr.detect_incomplete()
+        _warn_ignored_checkpoint(checkpoint_mgr, args.instance_name)
+        if checkpoint and checkpoint.operation == 'restore':
+            _print_interrupted_restore(
+                checkpoint, args.instance_name, args.zone, project)
+            return 1
+
         # Validate --rescue-image BEFORE any destructive ops. Same shared
         # helper used by handle_rescue. Resolved size is mutated onto the
         # orchestrator's config so the inner rescue phase uses it.
@@ -1010,16 +1056,11 @@ def handle_repair(args: argparse.Namespace) -> int:
         metadata_items = vm.get('metadata', {}).get('items', [])
         in_rescue = any(item.get('key') == 'rescue-mode' for item in metadata_items)
 
-        # Check for incomplete rescue checkpoint (from interrupted repair).
+        # Incomplete rescue checkpoint (from interrupted repair).
         # Detection also runs in --quiet mode: starting a fresh rescue over a
         # half-finished one would orphan its disks. Quiet runs only report it.
         # 'rescue-mode' is set before the original disk is attached again, so
         # a VM that has it can still be in the middle of a rescue.
-        checkpoint_mgr = CheckpointManager(
-            compute, project, args.zone, args.instance_name, logger
-        )
-        checkpoint = checkpoint_mgr.detect_incomplete(operation_type='rescue')
-        _warn_ignored_checkpoint(checkpoint_mgr, args.instance_name)
         if checkpoint and (not in_rescue or checkpoint.is_partial_rescue()):
             if checkpoint and args.quiet:
                 logger.warning(
@@ -1167,6 +1208,23 @@ def handle_repair(args: argparse.Namespace) -> int:
     if diagnosis is None:
         return 1
 
+    # Errors stay on the console after a restart. Only those of the latest
+    # boot are repaired, so an unfinished one has to show its result first.
+    if _latest_boot_unknown(diagnosis):
+        print("The latest boot has not finished yet. Waiting up to "
+              f"{LATEST_BOOT_WAIT_SECONDS} seconds for it...")
+        spinner = _Spinner("Waiting for the latest boot")
+        if not debug:
+            spinner.start()
+        diagnosis = orchestrator.diagnose_when_booted()
+        if not debug:
+            spinner.stop()
+        if diagnosis is None:
+            return 1
+        if _latest_boot_unknown(diagnosis):
+            _show_unknown_boot(diagnosis, args, project)
+            return 1
+
     # Analyze diagnosis results
     diagnosis['project'] = project
     boot_errors = diagnosis.get('boot_errors', [])
@@ -1179,6 +1237,7 @@ def handle_repair(args: argparse.Namespace) -> int:
         print(f"Repair: {args.instance_name} ({args.zone})")
         print("")
         print("  No boot issues found. Nothing to repair.")
+        _show_earlier_errors(diagnosis)
         print("  Run 'diagnose' for details.")
         return 0
 

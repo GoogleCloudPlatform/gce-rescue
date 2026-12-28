@@ -178,7 +178,7 @@ More info: [Application Default Credentials](https://cloud.google.com/docs/authe
 |------|-------------|
 | `--zone` | GCP zone (required) |
 | `--project` | GCP project (default: current gcloud config) |
-| `--no-snapshot` | Skip safety snapshot (faster) |
+| `--no-snapshot` | Skip safety snapshot (faster). `repair` refuses it for filesystem and disk-full repairs, which need the snapshot as their only way back. |
 | `--rescue-image` | Custom rescue disk image URL (must match VM's OS family + architecture). Useful for restricted-image org policies or hardened rescue environments. Available for `rescue` and `repair`. |
 | `--fix-script` | Path to a custom fix script (bash on Linux, PowerShell on Windows) to run against the affected disk after it is mounted — skips diagnosis. With `repair` the VM is restored and boot-verified afterwards; with `rescue` it stays in rescue mode for inspection. The affected disk is mounted at `/mnt/sysroot` on Linux; on Windows its partitions get drive letters from `D:` onward (iterate non-`C:` volumes rather than assuming `D:`). Linux scripts receive two exported environment variables describing the affected disk: `OS_FLAVOR` (the boot disk's license name, e.g. `debian-12-bookworm`, `rhel-9-server`, `ubuntu-2204-lts`; the disk name if it has no license, or `unknown`) and `BOOT_MODE` (`uefi`, `bios` or `unknown`, read from the VM's boot disk configuration before rescue, not from the rescue VM's firmware). The script must fit the VM's OS: a `.ps1` file is refused for Linux and a `.sh` file for Windows. The fix counts as failed if a bash script ends with an exit code other than 0, or if the script prints `GCE-REPAIR-RESULT:FAILED:<reason>`. A PowerShell script must not call `exit`, which would end the whole startup script. |
 | `--verification-timeout` | Seconds to wait for the rescue VM startup script to complete (serial console marker). Overrides the OS-aware default (Linux: 300, Windows: 600). Raise it for slow-booting VMs. Available for `rescue` and `repair`. |
@@ -249,7 +249,7 @@ gcloud projects add-iam-policy-binding PROJECT_ID \
 | `compute.snapshots.list` | | x | | x |
 | `compute.snapshots.delete` | | x* | x* | |
 
-\* Skippable with `--no-snapshot`
+\* Skippable with `--no-snapshot`, except for filesystem and disk-full repairs
 
 </details>
 

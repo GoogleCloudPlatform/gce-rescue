@@ -182,9 +182,18 @@ CATEGORY_FIX_SCRIPTS = {
 # always wins over these floors.
 REPAIR_VERIFICATION_FLOOR = {
     'filesystem': 1800,  # e2fsck -f / xfs_repair scale with disk size
+    'disk_full': 1800,   # e2fsck -f before resize2fs, same scale
     'initramfs': 900,    # rebuild + possible tool install
     'grub': 900,         # grub-install + config regeneration in chroot
     'selinux': 1200,     # policy reinstall: up to 3 package-manager runs
+}
+
+# Fixes that rewrite the filesystem of the original disk (fsck, resize). The
+# pre-rescue snapshot is the only way back from them, so they do not run
+# without one. The value names the fix in the error message.
+SNAPSHOT_REQUIRED_CATEGORIES = {
+    'filesystem': 'filesystem',
+    'disk_full': 'disk-full',
 }
 
 # Post-restore boot check after an initramfs repair: dracut waits about 180 s
@@ -251,6 +260,10 @@ RESTORE_SUBSTEP_LABELS = {
     'Starting': 'Starting VM',
 }
 
+
+# How long repair waits for a boot that just started to finish or to fail. A
+# mount that fails takes systemd 90 seconds, plus the start of the VM.
+LATEST_BOOT_WAIT_SECONDS = 120
 
 # Metadata of a VM whose machine type is being changed: 'PREVIOUS NEW'.
 MACHINE_TYPE_CHANGE_KEY = 'gce-rescue-machine-type-change'
@@ -436,19 +449,41 @@ class RepairOrchestrator:
         return True
 
     def diagnose(self) -> Optional[Dict[str, Any]]:
-        """Run diagnosis and return the diagnosis dict (or None on failure)."""
+        """Run diagnosis and return the diagnosis dict (or None on failure).
+
+        'boot_errors' holds what the latest boot shows, plus out-of-memory
+        kills of earlier boots (see oom_resize_blocker). Other errors of
+        earlier boots are in 'earlier_boot_errors': nothing is repaired for
+        them.
+        """
+        return self._diagnose(stabilize=True)
+
+    def diagnose_when_booted(self) -> Optional[Dict[str, Any]]:
+        """diagnose(), once the latest boot has finished or failed.
+
+        Waits LATEST_BOOT_WAIT_SECONDS at most.
+        """
+        return self._diagnose(wait_for_boot=LATEST_BOOT_WAIT_SECONDS)
+
+    def _diagnose(self, **options) -> Optional[Dict[str, Any]]:
         diagnose_op = DiagnoseOperation(
             self.compute, self.project, self.zone, self.logger
         )
         result = diagnose_op.execute(
-            self.vm_name, tracking_label=self._ua('diagnose'), stabilize=True
+            self.vm_name, tracking_label=self._ua('diagnose'), **options
         )
 
         if not result.success:
             self._log_error(f"Diagnosis failed: {result.message}")
             return None
 
-        return result.rollback_data
+        diagnosis = result.rollback_data
+        earlier = [e for e in diagnosis['boot_errors']
+                   if e.get('earlier_boot') and e['category'] != 'oom']
+        return dict(
+            diagnosis, earlier_boot_errors=earlier,
+            boot_errors=[e for e in diagnosis['boot_errors']
+                         if e not in earlier])
 
     def _filesystem_errors_on_boot_disk(self, diagnosis: Dict[str, Any]) -> bool:
         """Whether the filesystem findings could concern the boot disk.
@@ -668,17 +703,22 @@ class RepairOrchestrator:
         # get_fixable_categories() already returns FIX_EXECUTION_ORDER order.
         self._fix_label = '+'.join(fixable)
 
-        # Destructive-fix guard: filesystem repair runs fsck/xfs_repair on
-        # the user's original disk - the pre-rescue snapshot is the ONLY
-        # rollback for whatever fsck rewrites, so it is non-negotiable here.
-        if 'filesystem' in fixable and not self.config.create_snapshot:
+        # Destructive-fix guard: these repairs run fsck on the user's
+        # original disk - the pre-rescue snapshot is the ONLY rollback for
+        # whatever fsck rewrites, so it is non-negotiable here.
+        needs_snapshot = next(
+            (SNAPSHOT_REQUIRED_CATEGORIES[c] for c in fixable
+             if c in SNAPSHOT_REQUIRED_CATEGORIES), None)
+        if needs_snapshot and not self.config.create_snapshot:
             self._log_error(
-                "Filesystem repair runs a destructive fsck on the original "
-                "disk and requires the pre-rescue snapshot as its rollback. "
-                "Re-run without --no-snapshot."
+                f"{needs_snapshot.capitalize()} repair runs a destructive "
+                "fsck on the original disk and requires the pre-rescue "
+                "snapshot as its rollback. Re-run without --no-snapshot."
+                + (" To leave the disk size alone, use --resize-disk-gb=0."
+                   if 'disk_full' in fixable else "")
             )
             return {'status': 'error', 'fixed_count': 0, 'fix_lines': [],
-                    'error': 'filesystem repair requires a snapshot '
+                    'error': f'{needs_snapshot} repair requires a snapshot '
                              '(--no-snapshot was given)',
                     'snapshot_name': None, 'duration_seconds': 0}
 
@@ -1021,7 +1061,7 @@ class RepairOrchestrator:
             # fsck rewrites the original disk in place; if the snapshot step
             # fails there is no rollback, so its failure must abort the
             # rescue instead of being logged and skipped.
-            if 'filesystem' in categories:
+            if any(c in SNAPSHOT_REQUIRED_CATEGORIES for c in categories):
                 rescue_config.require_snapshot = True
             # Raise the verification budget for long-running fix categories
             # (fsck, initramfs rebuild) unless the user set an explicit
@@ -2100,7 +2140,10 @@ class RepairOrchestrator:
                     for e in diagnosis.boot_errors if not e.earlier_boot
                 ]
                 if not error_descs:
-                    return {'verified': True, 'errors': []}
+                    if diagnosis.latest_boot == 'completed':
+                        return {'verified': True, 'errors': []}
+                    error_descs = [
+                        f"boot: the VM has not finished booting after {waited}s"]
                 self._log_debug(
                     f"Boot verification: {len(error_descs)} error(s) still detected"
                 )
