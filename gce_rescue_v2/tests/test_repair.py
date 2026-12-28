@@ -779,6 +779,35 @@ class TestRepairHardening:
         assert result is sentinel
         assert flow.called
 
+    @pytest.mark.parametrize('categories', [
+        ['disk_full'], ['fstab', 'disk_full']])
+    def test_disk_full_repair_refuses_no_snapshot(self, categories):
+        """It runs fsck and resizes the filesystem of the original disk."""
+        config = RescueConfig(create_snapshot=False, resize_disk_gb=5)
+        orch = self._make_orchestrator(config=config)
+        orch._log_error = MagicMock()
+        diagnosis = {'boot_errors': [
+            {'category': c, 'severity': 'critical', 'detected_pattern': 'x'}
+            for c in categories]}
+        with patch.object(orch, '_run_repair_flow') as flow:
+            result = orch.execute(diagnosis)
+        flow.assert_not_called()
+        assert result['status'] == 'error'
+        assert 'disk-full repair requires a snapshot' in result['error']
+        assert '--resize-disk-gb=0' in orch._log_error.call_args.args[0]
+
+    def test_skipped_resize_allows_no_snapshot(self):
+        config = RescueConfig(create_snapshot=False, resize_disk_gb=0)
+        orch = self._make_orchestrator(config=config)
+        diagnosis = {'boot_errors': [
+            {'category': c, 'severity': 'critical', 'detected_pattern': 'x'}
+            for c in ('fstab', 'disk_full')]}
+        with patch.object(orch, '_generate_repair_script',
+                          return_value='script'):
+            with patch.object(orch, '_run_repair_flow') as flow:
+                orch.execute(diagnosis)
+        flow.assert_called_once()
+
     # --- verification-timeout floors and require_snapshot propagation ---
 
     def _run_flow_capture_config(self, config=None, categories=None):
@@ -805,6 +834,12 @@ class TestRepairHardening:
         cfg = self._run_flow_capture_config(
             categories=['filesystem', 'fstab', 'grub']
         )
+        assert cfg.verification_timeout_override == 1800
+        assert cfg.require_snapshot is True
+
+    def test_disk_full_gets_the_same_floor_and_requires_snapshot(self):
+        """It also runs e2fsck -f on the whole original disk."""
+        cfg = self._run_flow_capture_config(categories=['disk_full'])
         assert cfg.verification_timeout_override == 1800
         assert cfg.require_snapshot is True
 

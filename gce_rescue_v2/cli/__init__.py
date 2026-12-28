@@ -523,7 +523,8 @@ def _add_repair_args(parser: argparse.ArgumentParser):
         '--no-snapshot',
         dest='snapshot',
         action='store_false',
-        help='Skip snapshot creation (faster but riskier)'
+        help='Skip snapshot creation (faster but riskier). Not possible for'
+             ' filesystem and disk-full repairs'
     )
 
     image_group = parser.add_argument_group('IMAGE FLAGS')
