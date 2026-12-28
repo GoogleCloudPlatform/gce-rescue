@@ -1,8 +1,11 @@
 """The Linux mount script must pick the root partition, not the first one."""
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+
+from gce_rescue_v2.orchestration.rescue import RescueOrchestrator
 
 SCRIPT = Path(__file__).parents[1] / 'startup_scripts' / 'rescue_mount.sh'
 
@@ -31,3 +34,16 @@ def test_picks_root_partition(second, root_dev, expected):
         capture_output=True, text=True, check=True)
 
     assert result.stdout.strip() == expected
+
+
+def test_fallback_script_picks_root_partition():
+    text = RescueOrchestrator._get_linux_fallback_script(
+        SimpleNamespace(original_disk_name='test'))
+    block = 'disk_p=""' + text.split('disk_p=""')[1].split('rmdir "$probe_dir"')[0]
+
+    result = subprocess.run(
+        ['bash', '-c', FAKES + block + 'echo "$disk_p"'],
+        env={'PATH': '/usr/bin:/bin', 'SECOND': 'sdb2 xfs', 'ROOT_DEV': 'sdb2'},
+        capture_output=True, text=True, check=True)
+
+    assert result.stdout.strip() == 'sdb2 xfs'
