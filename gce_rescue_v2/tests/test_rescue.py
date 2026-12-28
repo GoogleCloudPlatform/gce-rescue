@@ -40,27 +40,27 @@ class FakeInstances:
         value = self._get_responses.pop(0) if self._get_responses else {}
         return _Exec(value)
 
-    def stop(self, project=None, zone=None, instance=None):
+    def stop(self, project=None, zone=None, instance=None, requestId=None):
         return _Exec({})
 
-    def start(self, project=None, zone=None, instance=None):
+    def start(self, project=None, zone=None, instance=None, requestId=None):
         return _Exec({})
 
-    def detachDisk(self, project=None, zone=None, instance=None, deviceName=None):
+    def detachDisk(self, project=None, zone=None, instance=None, deviceName=None, requestId=None):
         return _Exec({})
 
-    def attachDisk(self, project=None, zone=None, instance=None, body=None):
+    def attachDisk(self, project=None, zone=None, instance=None, body=None, requestId=None):
         return _Exec({})
 
-    def setMetadata(self, project=None, zone=None, instance=None, body=None):
+    def setMetadata(self, project=None, zone=None, instance=None, body=None, requestId=None):
         return _Exec({})
 
 
 class FakeDisks:
-    def insert(self, project=None, zone=None, body=None):
+    def insert(self, project=None, zone=None, body=None, requestId=None):
         return _Exec({})
 
-    def createSnapshot(self, project=None, zone=None, disk=None, body=None):
+    def createSnapshot(self, project=None, zone=None, disk=None, body=None, requestId=None):
         return _Exec({})
 
 
@@ -397,6 +397,27 @@ def test_rescue_async_snapshot_failure_required_aborts(stub_rescue, monkeypatch)
     assert orch.execute() is False
 
 
+@pytest.mark.parametrize("status", ["FAILED", "CREATING"])
+def test_rescue_unusable_required_snapshot_aborts(stub_rescue, monkeypatch,
+                                                  capsys, status):
+    """A required snapshot that never gets ready -> abort and say why."""
+    def _snapshot_execute(self, *args, **kwargs):
+        return OperationResult(
+            operation_name=self.name, success=True, message="OK",
+            rollback_data={"snapshot_name": "snap-123",
+                           "created_by_operation": True},
+        )
+    monkeypatch.setattr(CreateSnapshotOperation, "execute", _snapshot_execute)
+    monkeypatch.setattr(FakeSnapshots, "get",
+                        lambda self, **kwargs: _Exec({"status": status}))
+
+    config = RescueConfig(create_snapshot=True, require_snapshot=True,
+                          snapshot_timeout=0)
+    orch = _make_orch(config)
+    assert orch.execute() is False
+    assert "snapshot" in capsys.readouterr().err
+
+
 # ===================================================================
 # Checkpoint cleared after rollback
 # ===================================================================
@@ -711,9 +732,19 @@ class TestFixScriptComposition:
         assert fix in script
         marker_pos = script.index('Write-Log "GCE-RESCUE-COMPLETE"')
         assert script.index(fix) < marker_pos
-        # Post-marker content (RDP credentials) is preserved
-        assert 'RDP CONNECTION CREDENTIALS' in script
-        assert script.index('RDP CONNECTION CREDENTIALS') > marker_pos
+        # Post-marker content (RDP access instructions) is preserved
+        assert 'RDP ACCESS' in script
+        assert script.index('RDP ACCESS') > marker_pos
+
+    def test_windows_script_carries_no_password(self):
+        """The RDP password comes from reset-windows-password, never the script."""
+        orch = self._make_orchestrator(fix_script=None, os_type='windows')
+        script = orch._generate_startup_script()
+        assert 'Password' not in script
+        assert 'rescue_credentials' not in script
+        assert 'New-LocalUser' not in script
+        assert 'reset-windows-password' in script
+        assert not hasattr(orch, 'windows_rescue_password')
 
     def test_windows_fix_script_placeholders_resolved(self):
         """Windows composition still resolves disk + password placeholders."""

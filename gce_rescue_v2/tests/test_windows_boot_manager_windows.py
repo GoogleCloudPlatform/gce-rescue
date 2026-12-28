@@ -54,14 +54,87 @@ FAIL_0XC000000E = (
     "ENTER=OS Selection                 ESC=UEFI Firmware Settings "
 )
 
+# Verbatim (ANSI-stripped) UEFI Server 2022 captures (win22-bcd-lab, ports 1 & 2,
+# after removing EFI\Microsoft\Recovery\BCD fallback so Boot Manager halts).
+# Note how OVMF ConOut ANSI cursor escapes concatenate tokens when stripped.
 FAIL_0XC0000225 = (
-    "Windows Boot Manager\n"
-    "Windows failed to start.\n"
-    "File: \\Windows\\system32\\winload.efi\n"
-    "Status: 0xc0000225\n"
-    "Info: The boot selection failed because a required device is inaccessible."
+    'Windows Boot Manager Windows failed to start. A recent hardware or '
+    'software change might be thecause. To fix the problem: 1. Insert your '
+    'Windows installation disc and restart your computer.2. Choose your '
+    'language settings, and then click "Next."3. Click "Repair your '
+    'computer."If you do not have this disc, contact your system '
+    'administrator or computermanufacturer for assistance. '
+    'File: \\Windows\\system32\\winload.efiStatus: 0xc0000225Info: '
+    "The application or operating system couldn't be loaded because "
+    'arequired file is missing or contains errors. '
+    'ENTER=OS Selection ESC=Recovery'
 )
 
+FAIL_0XC000000F_WINLOAD = (
+    'Windows Boot Manager Windows failed to start. A recent hardware or '
+    'software change might be thecause. To fix the problem: 1. Insert your '
+    'Windows installation disc and restart your computer.2. Choose your '
+    'language settings, and then click "Next."3. Click "Repair your '
+    'computer."If you do not have this disc, contact your system '
+    'administrator or computermanufacturer for assistance. '
+    'File: \\Windows\\system32\\winload.efiStatus: 0xc000000fInfo: '
+    "The application or operating system couldn't be loaded because "
+    'arequired file is missing or contains errors. '
+    'ENTER=OS Selection ESC=Recovery'
+)
+
+FAIL_0XC000000F_BCD = (
+    'Windows Boot Manager Windows failed to start. A recent hardware or '
+    'software change might be thecause. To fix the problem: 1. Insert your '
+    'Windows installation disc and restart your computer.2. Choose your '
+    'language settings, and then click "Next."3. Click "Repair your '
+    'computer."If you do not have this disc, contact your system '
+    'administrator or computermanufacturer for assistance. '
+    'File: \\EFI\\Microsoft\\Boot\\BCDStatus: 0xc000000fInfo: '
+    'The Boot Configuration Data for your PC is missing or containserrors. '
+    'ESC=UEFI Firmware Settings'
+)
+
+FAIL_0X8000002A_BCD = (
+    'Windows Boot Manager Windows failed to start. A recent hardware or '
+    'software change might be thecause. To fix the problem: 1. Insert your '
+    'Windows installation disc and restart your computer.2. Choose your '
+    'language settings, and then click "Next."3. Click "Repair your '
+    'computer."If you do not have this disc, contact your system '
+    'administrator or computermanufacturer for assistance. '
+    'File: \\EFI\\Microsoft\\Boot\\BCDStatus: 0x8000002aInfo: '
+    'The Boot Configuration Data for your PC is missing or containserrors. '
+    'ESC=UEFI Firmware Settings'
+)
+
+FAIL_0XC0000034 = (
+    'Windows Boot Manager Windows failed to start. A recent hardware or '
+    'software change might be thecause. To fix the problem: 1. Insert your '
+    'Windows installation disc and restart your computer.2. Choose your '
+    'language settings, and then click "Next."3. Click "Repair your '
+    'computer."If you do not have this disc, contact your system '
+    'administrator or computermanufacturer for assistance. '
+    'Status: 0xc0000034Info: An unexpected error has occurred. '
+    'ESC=UEFI Firmware Settings'
+)
+
+# Verbatim port 2 capture from Legacy BIOS/MBR Server 2016 (win16-mbr-bcd-broken).
+FAIL_0XC0000098_BIOS = (
+    "Windows Boot Manager\n"
+    "Windows failed to start. A recent hardware or software change might be the\n"
+    "cause. To fix the problem:\n"
+    "  1. Insert your Windows installation disc and restart your computer.\n"
+    "  2. Choose your language settings, and then click \"Next.\"\n"
+    "  3. Click \"Repair your computer.\"\n"
+    "If you do not have this disc, contact your system administrator or computer\n"
+    "manufacturer for assistance.\n"
+    "    File: \\Boot\\BCD\n"
+    "    Status: 0xc0000098\n"
+    "    Info: The Boot Configuration Data file doesn't contain valid information\n"
+    "          for an operating system.\n"
+)
+
+# Synthetic fixture for still-unverified 0xc000014c code.
 FAIL_BCD_CORRUPT = (
     "Windows Boot Manager\n"
     "Windows failed to start.\n"
@@ -70,6 +143,7 @@ FAIL_BCD_CORRUPT = (
     "information."
 )
 
+# Defensive fixture (GCE SeaBIOS emits 0 serial bytes when C:\bootmgr is missing).
 FAIL_BOOTMGR_MISSING = "BOOTMGR is missing\nPress Ctrl+Alt+Del to restart"
 
 
@@ -173,6 +247,29 @@ class TestPositiveMatches:
     def test_0xc0000225_needs_repair(self, regexes):
         assert any(_matches(r, FAIL_0XC0000225) for r in regexes)
 
+    def test_0xc000000f_needs_repair_and_bcd_corrupt(self, patterns):
+        needs_repair = next(
+            p for p in patterns if p.name == 'windows_boot_manager_needs_repair'
+        )
+        bcd_corrupt = next(
+            p for p in patterns if p.name == 'windows_boot_manager_bcd_corrupt'
+        )
+        assert any(_matches(r, FAIL_0XC000000F_WINLOAD) for r in needs_repair.patterns)
+        assert any(_matches(r, FAIL_0XC000000F_BCD) for r in bcd_corrupt.patterns)
+
+    def test_0x8000002a_and_0xc0000034_and_0xc0000098_bcd_corrupt(self, patterns):
+        bcd_corrupt = next(
+            p for p in patterns if p.name == 'windows_boot_manager_bcd_corrupt'
+        )
+        for sample in (
+            FAIL_0X8000002A_BCD,
+            FAIL_0XC0000034,
+            FAIL_0XC0000098_BIOS,
+        ):
+            assert any(_matches(r, sample) for r in bcd_corrupt.patterns), (
+                f"bcd_corrupt missed capture: {sample[:80]!r}"
+            )
+
     def test_winload_path(self, regexes):
         assert any(
             _matches(r, "File: \\Windows\\system32\\winload.efi") for r in regexes
@@ -190,13 +287,14 @@ class TestPositiveMatches:
         fixtures = [
             FAIL_0XC000000E,
             FAIL_0XC0000225,
+            FAIL_0XC000000F_WINLOAD,
+            FAIL_0XC000000F_BCD,
+            FAIL_0X8000002A_BCD,
+            FAIL_0XC0000034,
+            FAIL_0XC0000098_BIOS,
             FAIL_BCD_CORRUPT,
             FAIL_BOOTMGR_MISSING,
-            # Remaining knowledge-based status codes covered by the
-            # needs_repair / bcd_corrupt alternations.
-            "Windows failed to start.\nStatus: 0xc000000f\nFile: \\Boot\\BCD",
-            "Windows failed to start.\nStatus: 0xc0000034",
-            "Windows failed to start.\nStatus: 0xc0000098",
+            # Remaining unverified status code in windows_boot_manager_bcd_corrupt.
             "Windows failed to start.\nStatus: 0xc0000102",
         ]
         for r in regexes:
@@ -212,6 +310,13 @@ class TestNoCrossFire:
         for r in regexes:
             assert not _matches(r, HEALTHY_WINDOWS), (
                 f"Regex cross-fired on a healthy Windows boot: {r}"
+            )
+
+    def test_no_match_hex_prefix_substring(self, regexes):
+        # Longer hex pointers/addresses must not trigger short-code matches.
+        for r in regexes:
+            assert not _matches(r, "BUG: pointer 0x8000002abc000000 invalid"), (
+                f"Regex cross-fired on longer hex address: {r}"
             )
 
     def test_no_match_linux_emergency(self, regexes):

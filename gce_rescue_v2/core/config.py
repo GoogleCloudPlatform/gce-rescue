@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 # Version for usage tracking (SemVer: MAJOR.MINOR.PATCH-PRERELEASE)
-VERSION = '2.7.0'
+VERSION = '2.7.1'
 
 
 def _sanitize_ua_value(value: str) -> str:
@@ -105,6 +105,10 @@ class RescueConfig:
     # 0 = skip GCE disk resize (reclaim space in-guest only);
     # >0 = increase original boot disk capacity by this many GiB.
     resize_disk_gb: Optional[int] = None
+
+    # Machine type for the oom repair (--machine-type). None = not decided
+    # (CLI prompts interactively; --quiet skips the oom repair).
+    machine_type: Optional[str] = None
 
     # Custom rescue image (overrides all auto-selection when set)
     # Accepts full image URL: projects/PROJECT/global/images/IMAGE

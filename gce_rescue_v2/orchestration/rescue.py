@@ -9,9 +9,10 @@ Coordinates the rescue workflow:
 5. Rolls back on failure
 """
 
+import secrets
 import time
 import uuid
-from typing import Optional
+from typing import List, Optional
 
 from ..core.config import RescueConfig, OS_TYPE_WINDOWS, OS_TYPE_LINUX, build_user_agent
 from .compose import (
@@ -40,12 +41,17 @@ from ..operations import (
 )
 from ..operations.set_metadata import (
     RESCUE_BOOT_ATTACHMENT_KEY,
+    WINDOWS_KEYS_KEY,
     capture_boot_attachment,
     encode_boot_attachment,
 )
 from .state import StateTracker
 from .rollback import RollbackHandler
-from .checkpoint import CheckpointManager, CheckpointData
+from .checkpoint import CheckpointManager, CheckpointData, boot_disk_info
+from .ownership import (
+    RESCUE_DISK_NAME, OwnershipChecker, attach_disk_command,
+    rescue_disk_description, snapshot_description,
+)
 
 # User-Agent step of each rescue operation (the tracking_label passed to its
 # execute()), keyed by its operations_map name. Rollback calls are tagged
@@ -101,7 +107,8 @@ class RescueOrchestrator:
                  config: RescueConfig = None, logger=None, log_file: str = None,
                  startup_script_override: str = None, suppress_progress: bool = False,
                  progress_callback=None, session_id: str = None, mode: str = None,
-                 fix_label: Optional[str] = None):
+                 fix_label: Optional[str] = None,
+                 interrupt_hint: Optional[List[str]] = None):
         """
         Initialize rescue orchestrator.
 
@@ -112,7 +119,7 @@ class RescueOrchestrator:
             vm_name: Name of VM to rescue
             config: Optional rescue configuration
             logger: Optional logger
-            log_file: Log file path (for checkpoint persistence)
+            log_file: Log file path of this session
             startup_script_override: Custom startup script (replaces default)
             suppress_progress: Suppress progress spinner (for embedding in repair)
             progress_callback: Optional callback(phase_label) invoked on each step
@@ -120,6 +127,8 @@ class RescueOrchestrator:
             mode: Execution mode ('interactive' or 'auto')
             fix_label: Fix set of the repair run this rescue belongs to
                 (fix/ in the User-Agent); None outside repair.
+            interrupt_hint: Lines printed after Ctrl+C, saying how to go on.
+                Set by repair, whose own run cannot resume this one.
         """
         self.compute = compute
         self.project = project
@@ -141,6 +150,9 @@ class RescueOrchestrator:
         self.session_id = session_id
         self.mode = mode
         self.fix_label = fix_label
+        self.interrupt_hint = interrupt_hint or [
+            "Run the same command again to resume or rollback."
+        ]
 
         # State tracking
         self.state_tracker = StateTracker()
@@ -165,14 +177,15 @@ class RescueOrchestrator:
         self.original_disk_size_gb = None
 
         # Windows rescue credentials (generated for RDP access)
-        self.windows_rescue_password = None
 
         # Verification status (set after startup verification)
         self.verification_succeeded = None
         self.verification_result = None  # Full OperationResult (timeout details, etc.)
 
-        # Snapshot name (set if snapshot created successfully)
+        # Snapshot name (None if there is no usable snapshot)
         self.snapshot_name = None
+        # Shown to the user when there is no snapshot, or none that is ready
+        self.snapshot_warning = None
 
         # Rescue disk name (set during execution)
         self.rescue_disk_name = None
@@ -195,6 +208,18 @@ class RescueOrchestrator:
         # Resume state (set when resuming from checkpoint)
         self._resume_from_step = 0  # 0 = fresh start, >0 = resume from this step
         self._resumed_context = None  # Context from checkpoint
+        # VM status before the rescue; a resumed run finds the VM stopped.
+        self.original_status = None
+        # Resumed run that finds the boot disk detached, but not saved.
+        self._boot_disk_already_detached = False
+        # A resumed run failed: undo it from the saved progress, which also
+        # has the steps of the runs before it.
+        self.rollback_from_checkpoint = False
+        # Asks the operator about a disk named in the checkpoint that
+        # cannot be shown to be this VM's (set by the CLI when resuming
+        # interactively). None: such a resume stops instead.
+        self.confirm_disk = None
+        self._original_unproven = False
 
     def _init_progress(self):
         """Initialize spinner with phases display."""
@@ -395,10 +420,17 @@ class RescueOrchestrator:
             self.rescue_disk_name = self._resumed_context.get('rescue_disk_name')
             self.os_type = self._resumed_context.get('os_type')
             self.architecture = self._resumed_context.get('architecture')
+            self.original_status = self._resumed_context.get('original_status')
             self.original_disk_size_gb = self._resumed_context.get(
                 'original_disk_size_gb',
                 self._resumed_context.get('previous_size_gb')
             )
+            # If saving the snapshot step failed, it was saved with the next
+            # one, but its name is not in the context.
+            for op in checkpoint.completed_operations:
+                if op.name == "Create Snapshot":
+                    self._resumed_context.setdefault(
+                        'snapshot_name', op.rollback_data.get('snapshot_name'))
 
         self._log_debug(f"Resume state set: continuing from step {self._resume_from_step + 1}")
 
@@ -539,8 +571,9 @@ class RescueOrchestrator:
             'rescue_disk_name': self.rescue_disk_name,
             'os_type': self.os_type,
             'architecture': self.architecture,
-            'log_file': self.log_file
         }
+        if self.original_status:
+            ctx['original_status'] = self.original_status
         if self.original_disk_size_gb is not None:
             ctx['original_disk_size_gb'] = self.original_disk_size_gb
         if self.original_boot_attachment:
@@ -579,7 +612,7 @@ class RescueOrchestrator:
 
         # Add validators with tracking labels
         runner.add(CredentialsValidator(self.compute, self.project, self.zone))
-        runner.add(IAMPermissionsValidator(self.compute, self.project, self.zone, self.vm_name, tracking_label=self._ua('val-iam')))
+        runner.add(IAMPermissionsValidator(self.compute, self.project, self.zone, self.vm_name, tracking_label=self._ua('val-iam'), check_resize=bool(self.config.resize_disk_gb)))
         vm_validator = VMStateValidator(self.compute, self.project, self.zone, self.vm_name, tracking_label=self._ua('val-vm-state'))
         runner.add(vm_validator)
 
@@ -614,20 +647,35 @@ class RescueOrchestrator:
         self._log_debug(f"Rescuing instance '{self.vm_name}'...")
         self._log_debug(f"Config: {self.config}")
 
-        # Initialize progress display
-        self._init_progress()
-
         # Total internal steps for checkpoint tracking
         total_checkpoint_steps = 9  # Stop, Detach, Snapshot, CreateDisk, AttachRescue, SetMeta, Start, AttachOrig, Verify
 
         try:
-            # Get original disk info if not resuming (or if not already set)
-            if not self._resume_from_step or not self.original_disk_name:
+            # Get original disk info from the VM unless it was already
+            # detached in the interrupted run. The checkpoint copy is only
+            # used when the VM can no longer tell us.
+            if (not self._resume_from_step or not self.original_disk_name
+                    or not self._should_skip_step(2)):
                 self._get_original_disk_info()
 
+            # Names from a checkpoint must be shown to belong to this VM
+            # before anything is attached (see orchestration.ownership).
+            # Before the progress display starts: this may ask the operator.
+            if self._resume_from_step and not self._verify_resumed_disks():
+                return False
+
+            # Initialize progress display
+            self._init_progress()
+
             # Generate rescue disk name if not resuming
-            if not self._resume_from_step or not self.rescue_disk_name:
+            new_rescue_disk = not self._resume_from_step or not self.rescue_disk_name
+            if new_rescue_disk:
                 rescue_disk_name = f"rescue-disk-{int(time.time())}"
+                if self._disk_exists(rescue_disk_name):
+                    # Another rescue in this zone started in the same second,
+                    # or someone created a disk with this name. Never reuse it.
+                    rescue_disk_name = (f"rescue-disk-{int(time.time())}"
+                                        f"{secrets.randbelow(10**6):06d}")
                 self.rescue_disk_name = rescue_disk_name
             else:
                 rescue_disk_name = self.rescue_disk_name
@@ -673,6 +721,8 @@ class RescueOrchestrator:
                     discard_local_ssd=self.config.force,
                     tracking_label=self._ua('vm-stop')
                 )
+                if self._resumed_context and self.original_status and result.rollback_data:
+                    result.rollback_data['original_status'] = self.original_status
                 self.state_tracker.add_operation("Stop VM", result.success, result.message, result.rollback_data, step_number=1)
                 if not result.success:
                     self._finish_progress(False, error=result.error)
@@ -688,7 +738,18 @@ class RescueOrchestrator:
                 self._log_debug("Skipping Step 1 (Stop VM) - already completed")
 
             # Step 2: Detach boot disk
-            if not self._should_skip_step(2):
+            if self._boot_disk_already_detached:
+                self._log_debug("Skipping Step 2 (Detach Boot Disk) - disk already detached")
+                self.checkpoint_manager.update_checkpoint(
+                    step=2, operation_name="Detach Boot Disk",
+                    rollback_data={
+                        'vm_name': self.vm_name,
+                        'disk_info': boot_disk_info(
+                            self._get_checkpoint_context(), self.project,
+                            self.zone)
+                    }
+                )
+            elif not self._should_skip_step(2):
                 self._log_debug("Detaching boot disk...")
                 result = detach_boot.execute(
                     vm_name=self.vm_name,
@@ -716,7 +777,11 @@ class RescueOrchestrator:
                 result = create_snapshot.execute(
                     disk_name=self.original_disk_name,
                     snapshot_name=None,
-                    description=f"Pre-rescue safety snapshot of {self.vm_name}",
+                    description=snapshot_description(
+                        self.vm_name,
+                        None if self._original_unproven
+                        else self._instance_id(),
+                        self._original_auto_delete()),
                     timeout=self.config.snapshot_timeout,
                     wait=not self.config.async_snapshot,
                     tracking_label=self._ua('disk-snapshot')
@@ -724,6 +789,7 @@ class RescueOrchestrator:
                 self.state_tracker.add_operation("Create Snapshot", result.success, result.message, result.rollback_data, step_number=3)
 
                 if not result.success:
+                    self._no_snapshot(result.message)
                     if self.config.require_snapshot:
                         self._finish_progress(False, error=result.error)
                         self._rollback()
@@ -743,12 +809,17 @@ class RescueOrchestrator:
                 if self._resumed_context:
                     pending_snapshot_name = self._resumed_context.get('snapshot_name')
                     self.snapshot_name = pending_snapshot_name
+                    if self.config.create_snapshot and not self.snapshot_name:
+                        self._no_snapshot(
+                            "The interrupted run did not create one")
 
             # Step 4: Create rescue disk
             if not self._should_skip_step(4):
                 self._update_progress("Creating rescue disk")
-                # Idempotency check: skip if rescue disk already exists
-                if self._disk_exists(rescue_disk_name):
+                # Idempotency check: skip if rescue disk already exists. Only
+                # when resuming: a disk this run did not create is never used
+                # (creating it then fails, and the rescue rolls back).
+                if not new_rescue_disk and self._disk_exists(rescue_disk_name):
                     self._log_debug("Skipping Step 4 (Create Rescue Disk) - disk already exists")
                     # Update checkpoint to record this step as done
                     self.checkpoint_manager.update_checkpoint(
@@ -816,7 +887,12 @@ class RescueOrchestrator:
                         disk_type=self.config.rescue_disk_type,
                         source_image=source_image,
                         timeout=self.config.disk_create_timeout,
-                        tracking_label=self._ua('disk-create-rescue')
+                        tracking_label=self._ua('disk-create-rescue'),
+                        description=rescue_disk_description(
+                            self._instance_id(),
+                            None if self._original_unproven
+                            else self.original_disk_name,
+                            self._original_auto_delete())
                     )
                     self.state_tracker.add_operation("Create Rescue Disk", result.success, result.message, result.rollback_data, step_number=4)
                     if not result.success:
@@ -899,30 +975,36 @@ class RescueOrchestrator:
                         'key': RESCUE_BOOT_ATTACHMENT_KEY,
                         'value': encode_boot_attachment(self.original_boot_attachment),
                     })
+                saved_items = []
+
+                def save_step(rollback_data):
+                    saved_items.extend(self.checkpoint_manager.completed_step_item(
+                        6, "Set Metadata", rollback_data,
+                        rollback_data['original_metadata']))
+                    return saved_items
+
                 result = set_metadata.execute(
                     vm_name=self.vm_name,
                     metadata_items=metadata_items,
-                    tracking_label=self._ua('meta-set-rescue-keys')
+                    saved_with=save_step,
+                    tracking_label=self._ua('meta-set-rescue-keys'),
+                    # RDP access adds a rescue_admin key; restore must
+                    # put windows-keys back as it was before rescue.
+                    record_keys=([WINDOWS_KEYS_KEY]
+                                 if self.os_type == OS_TYPE_WINDOWS else ())
                 )
                 self.state_tracker.add_operation("Set Metadata", result.success, result.message, result.rollback_data, step_number=6)
                 if not result.success:
                     self._finish_progress(False, error=result.error)
                     self._rollback()
                     return False
-                # Update checkpoint - include Windows password if set
-                context_updates = {}
-                if self.os_type == OS_TYPE_WINDOWS and self.windows_rescue_password:
-                    context_updates['windows_rescue_password'] = self.windows_rescue_password
-                self.checkpoint_manager.update_checkpoint(
-                    step=6, operation_name="Set Metadata",
-                    rollback_data=result.rollback_data,
-                    context_updates=context_updates if context_updates else None
-                )
+                if not saved_items:
+                    self.checkpoint_manager.update_checkpoint(
+                        step=6, operation_name="Set Metadata",
+                        rollback_data=result.rollback_data
+                    )
             else:
                 self._log_debug("Skipping Step 6 (Set Metadata) - already completed")
-                # Restore Windows password from checkpoint context if resuming
-                if self._resumed_context and self.os_type == OS_TYPE_WINDOWS:
-                    self.windows_rescue_password = self._resumed_context.get('windows_rescue_password')
 
             # Step 7: Start VM in rescue mode
             if not self._should_skip_step(7):
@@ -959,45 +1041,19 @@ class RescueOrchestrator:
             # Wait for snapshot completion (if async mode) - not a numbered step
             if pending_snapshot_name and self.config.async_snapshot:
                 self._log_debug("Waiting for async snapshot to complete...")
-                snapshot_start_time = time.time()
-                snapshot_timeout = self.config.snapshot_timeout
-
-                while True:
-                    elapsed = time.time() - snapshot_start_time
-                    if elapsed > snapshot_timeout:
-                        self._log_debug(f"Snapshot timeout after {snapshot_timeout}s")
-                        if self.config.require_snapshot:
-                            self._log_error("Snapshot required but timed out. Aborting.")
-                            self._rollback()
-                            return False
-                        else:
-                            self._log_debug("Continuing without verified snapshot.")
-                            break
-
-                    try:
-                        snapshot = self.compute.snapshots().get(
-                            project=self.project,
-                            snapshot=pending_snapshot_name
-                        ).execute()
-
-                        status = snapshot.get('status', 'UNKNOWN')
-
-                        if status == 'READY':
-                            self._log_debug(f"Snapshot ready: {pending_snapshot_name}")
-                            break
-                        elif status == 'FAILED':
-                            self._log_debug(f"Snapshot failed: {pending_snapshot_name}")
-                            if self.config.require_snapshot:
-                                self._rollback()
-                                return False
-                            break
-                        else:
-                            # Still creating, show progress
-                            self._log_debug(f"Snapshot status: {status} ({elapsed:.0f}s)")
-                    except Exception as e:
-                        self._log_debug(f"Checking snapshot... ({elapsed:.0f}s)")
-
-                    time.sleep(5)
+                result = create_snapshot.wait_until_ready(
+                    pending_snapshot_name, self.original_disk_name,
+                    self.config.snapshot_timeout
+                )
+                if not result.success:
+                    if result.details['timed_out']:
+                        self.snapshot_warning = result.message
+                    else:
+                        self._no_snapshot(result.message)
+                    if self.config.require_snapshot:
+                        self._finish_progress(False, error=result.error)
+                        self._rollback()
+                        return False
 
             # Resize original boot disk if requested (e.g. disk_full repair)
             # Runs after the safety snapshot is ready and before attaching the
@@ -1100,15 +1156,95 @@ class RescueOrchestrator:
             self._log_error(
                 "\nOperation interrupted. Progress has been saved."
             )
-            self._log_error(
-                "Run the same command again to resume or rollback."
-            )
+            for line in self.interrupt_hint:
+                self._log_error(line)
             raise
         except Exception as e:
             self._finish_progress(False)
             self._log_error(f"Unexpected error during rescue: {str(e)}")
             self._rollback()
             return False
+
+    def _verify_resumed_disks(self) -> bool:
+        """Check the disks named in the checkpoint before resuming.
+
+        Returns:
+            True if every disk the remaining steps would attach belongs to
+            this VM. Otherwise explains what was found and returns False;
+            nothing has been changed at that point.
+        """
+        checker = OwnershipChecker(self.compute, self.project, self.zone,
+                                   self.vm_name, self.logger)
+        context = self._resumed_context or {}
+        flags = f"--zone={self.zone} --project={self.project}"
+        problems = []
+        commands = []
+
+        name = self.rescue_disk_name
+        if name and (not RESCUE_DISK_NAME.match(name)
+                     or (self._disk_exists(name)
+                         and not checker.is_rescue_disk(name))):
+            problems.append(f"rescue disk [{name}]")
+
+        # The boot disk is detached, so only the checkpoint names it.
+        detached = self._should_skip_step(2) or self._boot_disk_already_detached
+        if detached and not checker.is_original_disk(
+                self.original_disk_name, rescue_disk=self.rescue_disk_name):
+            if checker.confirm_original_disk(
+                    self.original_disk_name, self.confirm_disk,
+                    "Continue the rescue with it",
+                    rescue_disk=self.rescue_disk_name,
+                    snapshot=context.get('snapshot_name')):
+                # Only the operator vouches for it: keep it out of the
+                # ownership markers, which later runs treat as proof.
+                self._original_unproven = True
+            else:
+                problems.append(f"boot disk [{self.original_disk_name}]")
+                commands.append(attach_disk_command(
+                    self.vm_name, self.zone, self.project,
+                    self.original_disk_name, boot=True))
+
+        if not problems:
+            return True
+        self._log_error(
+            f"Cannot resume: gce-rescue could not confirm that the "
+            f"{' and the '.join(problems)} named in the interrupted run "
+            f"belong to instance [{self.vm_name}]. Nothing was changed.")
+        self._log_error("Check the instance and its disks:")
+        self._log_error(f"  $ gcloud compute instances describe {self.vm_name} {flags}")
+        for command in commands:
+            self._log_error("If that disk is this instance's boot disk, re-attach it yourself:")
+            self._log_error(f"  $ {command}")
+        self._log_error("To undo the other completed steps, run the command again "
+                        "and choose Rollback.")
+        return False
+
+    def _original_auto_delete(self) -> Optional[bool]:
+        """Auto-delete of the boot disk before rescue, if read in this run.
+
+        Recorded in the ownership marker so that restore never has to take
+        it from metadata. Unknown (None) when the boot disk was already
+        detached before this run, since the checkpoint copy is metadata.
+        """
+        if self._resume_from_step and (self._should_skip_step(2)
+                                       or self._boot_disk_already_detached):
+            return None
+        value = (self.original_boot_attachment or {}).get('autoDelete')
+        return value if isinstance(value, bool) else None
+
+    def _instance_id(self) -> Optional[str]:
+        """Instance ID of the VM, for the ownership marker on new resources."""
+        vm_info = getattr(self, 'vm_info', None) or {}
+        if not vm_info.get('id'):
+            try:
+                vm_info = self.compute.instances().get(
+                    project=self.project, zone=self.zone,
+                    instance=self.vm_name).execute()
+            except Exception as e:  # pylint: disable=broad-except
+                self._log_debug(f"Could not read instance ID: {e}")
+                return None
+        value = vm_info.get('id') if isinstance(vm_info, dict) else None
+        return str(value) if value else None
 
     def _get_original_disk_info(self):
         """Get original boot disk information and detect OS type."""
@@ -1124,6 +1260,12 @@ class RescueOrchestrator:
         self.os_flavor = detect_os_flavor(self.vm_info)
         self.boot_mode = detect_boot_mode(self.vm_info)
         self._log_debug(f"Detected OS: {get_os_display_name(self.os_type)}, Architecture: {self.architecture}")
+
+        if not self.original_status:
+            self.original_status = self.vm_info.get('status')
+        self._boot_disk_already_detached = bool(
+            self._resume_from_step and self.original_disk_name
+            and not any(d.get('boot') for d in self.vm_info.get('disks', [])))
 
         # Auto-detect rescue disk type based on machine family
         detected_disk_type = get_rescue_disk_type(self.vm_info, self.config.rescue_disk_type)
@@ -1211,8 +1353,6 @@ class RescueOrchestrator:
     def _generate_startup_script(self) -> str:
         """Generate startup script for rescue mode based on OS type."""
         import re
-        import secrets
-        import string
         from pathlib import Path
 
         # Use override if provided (e.g., repair command injects fix scripts)
@@ -1229,11 +1369,6 @@ class RescueOrchestrator:
         if self.os_type == OS_TYPE_WINDOWS:
             script_file = Path(__file__).parent.parent / 'startup_scripts' / 'rescue_mount_windows.ps1'
             fallback_script = self._get_windows_fallback_script()
-
-            # Generate secure password for Windows rescue admin account
-            # 16 chars: uppercase, lowercase, digits, special chars (Windows complexity)
-            alphabet = string.ascii_letters + string.digits + "!@#$%^&*"
-            self.windows_rescue_password = ''.join(secrets.choice(alphabet) for _ in range(16))
         else:
             script_file = Path(__file__).parent.parent / 'startup_scripts' / 'rescue_mount.sh'
             fallback_script = self._get_linux_fallback_script()
@@ -1243,9 +1378,6 @@ class RescueOrchestrator:
                 script = f.read()
                 # Replace disk name placeholder
                 script = script.replace('DISK_NAME_PLACEHOLDER', self.original_disk_name)
-                # Replace password placeholder for Windows
-                if self.os_type == OS_TYPE_WINDOWS and self.windows_rescue_password:
-                    script = script.replace('PASSWORD_PLACEHOLDER', self.windows_rescue_password)
                 # Combine with the custom fix script (--fix-script) so the
                 # fix runs after the mount part, and verification only
                 # succeeds after the fix has run.
@@ -1388,21 +1520,32 @@ else
 fi
 """
 
+    def _no_snapshot(self, reason: str) -> None:
+        """Remember, for the user, that this rescue has no backup."""
+        self.snapshot_name = None
+        self.snapshot_warning = f"No usable backup snapshot. {reason}"
+
     def _rollback(self):
         """Rollback all operations."""
+        if self._resume_from_step:
+            self.rollback_from_checkpoint = True
+            self._log_error("")
+            self._log_error("Operation failed. The progress is still saved.")
+            return
         self._log_error("")
         self._log_error("Operation failed, rolling back...")
         rollback_success = self.rollback_handler.rollback(
             self.state_tracker, self.operations_map,
             label_for=self._rollback_label
         )
+        if "Create Snapshot" not in self.rollback_handler.failed_rollbacks:
+            self.snapshot_name = None  # deleted by the rollback
 
-        # Clear checkpoint after rollback regardless of success/failure.
-        # Success: VM is back to original state, no checkpoint needed.
-        # Failure: state is inconsistent, stale checkpoint won't help recovery.
-        self.checkpoint_manager.clear_checkpoint()
-
-        if not rollback_success:
+        # After a failed rollback the saved progress is what the next run
+        # needs to finish it.
+        if rollback_success:
+            self.checkpoint_manager.clear_checkpoint()
+        else:
             self._log_error("")
             self._log_error("=" * 60)
             self._log_error("CRITICAL: ROLLBACK FAILED!")
@@ -1411,14 +1554,22 @@ fi
             self._log_error("Manual intervention is required!")
             self._log_error("")
             self._log_error("Check the following:")
-            self._log_error(f"  1. VM state: gcloud compute instances describe {self.vm_name} --zone={self.zone}")
-            self._log_error(f"  2. Attached disks: gcloud compute disks list --filter='users:{self.vm_name}'")
-            self._log_error(f"  3. Rescue disk: gcloud compute disks list --filter='name~rescue-disk'")
+            self._log_error(
+                f"  1. VM state: gcloud compute instances describe {self.vm_name} "
+                f"--zone={self.zone} --project={self.project}")
+            self._log_error(
+                f"  2. Attached disks: gcloud compute disks list --project={self.project}"
+                f" --filter='users:{self.vm_name}'")
+            self._log_error(
+                f"  3. Rescue disk: gcloud compute disks list --project={self.project}"
+                f" --filter='name~rescue-disk'")
             self._log_error("")
             self._log_error("You may need to manually:")
             self._log_error("  - Detach/attach disks")
             self._log_error("  - Delete rescue disk")
             self._log_error("  - Start/stop VM")
+            self._log_error("")
+            self._log_error("Or run the same command again and choose Rollback.")
             self._log_error("=" * 60)
 
     def rollback(self) -> bool:

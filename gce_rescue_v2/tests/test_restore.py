@@ -33,24 +33,24 @@ class FakeInstances:
         value = self._get_responses.pop(0) if self._get_responses else {}
         return _Exec(value)
 
-    def stop(self, project=None, zone=None, instance=None):
+    def stop(self, project=None, zone=None, instance=None, requestId=None):
         return _Exec({})
 
-    def start(self, project=None, zone=None, instance=None):
+    def start(self, project=None, zone=None, instance=None, requestId=None):
         return _Exec({})
 
-    def detachDisk(self, project=None, zone=None, instance=None, deviceName=None):
+    def detachDisk(self, project=None, zone=None, instance=None, deviceName=None, requestId=None):
         return _Exec({})
 
-    def attachDisk(self, project=None, zone=None, instance=None, body=None):
+    def attachDisk(self, project=None, zone=None, instance=None, body=None, requestId=None):
         return _Exec({})
 
-    def setMetadata(self, project=None, zone=None, instance=None, body=None):
+    def setMetadata(self, project=None, zone=None, instance=None, body=None, requestId=None):
         return _Exec({})
 
 
 class FakeDisks:
-    def delete(self, project=None, zone=None, disk=None):
+    def delete(self, project=None, zone=None, disk=None, requestId=None):
         return _Exec({})
 
 
@@ -133,6 +133,8 @@ def stub_restore(monkeypatch):
         self.rescue_device_name = "disk-rescue"
         self.original_disk_name = "orig-disk"
         self.original_device_name = "sda"
+        # The real method finds the rescue disk attached, which proves it.
+        self._rescue_disk_owned = True
 
     monkeypatch.setattr(RestoreOrchestrator, "_get_disk_info", _fake_get_disk_info)
 
@@ -374,6 +376,8 @@ def test_restore_rollback_clears_checkpoint(stub_restore, monkeypatch):
         self.rescue_device_name = "disk-rescue"
         self.original_disk_name = "orig-disk"
         self.original_device_name = "sda"
+        # The real method finds the rescue disk attached, which proves it.
+        self._rescue_disk_owned = True
 
     monkeypatch.setattr(RestoreOrchestrator, "_get_disk_info", _fake_get_disk_info)
     monkeypatch.setattr(
@@ -668,6 +672,110 @@ def test_linux_startup_script_untouched_on_windows_rescue():
 
 
 # ===================================================================
+# Only the keys that this rescue set are removed (#324)
+# ===================================================================
+
+def _merge(before, rescue_items, record_keys=()):
+    op = SetMetadataOperation(FakeCompute(), "p", "z", None)
+    return op._merge_with_backup(before, rescue_items, record_keys)
+
+
+@pytest.mark.parametrize("rescue_items, other_key", [
+    (_RESCUE_ITEMS, "windows-startup-script-ps1"),
+    (_WINDOWS_RESCUE_ITEMS, "startup-script"),
+])
+@pytest.mark.parametrize("attempts", [1, 2])
+def test_script_of_the_other_os_survives_restore(rescue_items, other_key, attempts):
+    items = [{"key": other_key, "value": "user script"}]
+    for _ in range(attempts):  # 2: the rescue was interrupted and continued
+        items = _merge(items, rescue_items)
+
+    assert _clean_metadata(items) == {other_key: "user script"}
+
+
+@pytest.mark.parametrize("os_type", [None, "", "plan9"])
+def test_both_scripts_removed_when_rescued_os_is_unknown(os_type):
+    """rescue's own script must never stay on the restored VM."""
+    items = [
+        {"key": "rescue-mode", "value": "12345"},
+        {"key": "startup-script", "value": "script"},
+        {"key": "windows-startup-script-ps1", "value": "script"},
+        {"key": "ssh-keys", "value": "user:key"},
+    ]
+    if os_type is not None:
+        items.append({"key": "rescue-os-type", "value": os_type})
+
+    assert _clean_metadata(items) == {"ssh-keys": "user:key"}
+
+
+class _MetadataServer:
+    """Compute client that keeps the metadata of one VM."""
+
+    def __init__(self, items):
+        self.items = dict(items)
+
+    def instances(self):
+        return self
+
+    def get(self, **_):
+        return self._request({"metadata": {"fingerprint": "fp", "items": [
+            {"key": k, "value": v} for k, v in self.items.items()]}})
+
+    def setMetadata(self, body, **_):
+        self.items = _as_map(body["items"])
+        return self._request({"name": "op"})
+
+    @staticmethod
+    def _request(result):
+        return type("Request", (), {"execute": lambda self: result})()
+
+
+def _rescue_then_roll_back(before, during, rescue_items=_RESCUE_ITEMS,
+                           record_keys=(), forget_changed_keys=False):
+    """Set the rescue metadata, let the user change it, and roll back."""
+    server = _MetadataServer(before)
+    op = SetMetadataOperation(server, "p", "z", None)
+    op._wait_for_operation = lambda *a, **k: True
+    result = op.execute("vm", rescue_items, record_keys=record_keys)
+    assert result.success
+    if forget_changed_keys:
+        result.rollback_data.pop("changed_keys", None)
+    server.items.update(during)
+    assert op.rollback(result.rollback_data) is True
+    return server.items
+
+
+def test_rollback_restores_only_what_rescue_changed():
+    before = {"startup-script": "user script", "startup-script-url": "gs://b/s.sh",
+              "owner": "me"}
+
+    after = _rescue_then_roll_back(
+        before, during={"ssh-keys": "user:key", "owner": "you"})
+
+    assert after == {**before, "ssh-keys": "user:key", "owner": "you"}
+
+
+@pytest.mark.parametrize("before", [{}, {"windows-keys": "alice"}])
+def test_rollback_removes_the_rescue_admin_key(before):
+    """reset-windows-password changes windows-keys after rescue recorded it."""
+    after = _rescue_then_roll_back(
+        before, during={"windows-keys": "alice, rescue_admin"},
+        rescue_items=_WINDOWS_RESCUE_ITEMS, record_keys=["windows-keys"])
+
+    assert after == before
+
+
+def test_rollback_of_a_run_saved_by_an_older_version():
+    """No changed_keys: the metadata from before the rescue is written back."""
+    before = {"startup-script": "user script", "owner": "me"}
+
+    after = _rescue_then_roll_back(before, during={"ssh-keys": "user:key"},
+                                   forget_changed_keys=True)
+
+    assert after == before
+
+
+# ===================================================================
 # Original boot attachment on restore (#170)
 # ===================================================================
 
@@ -727,10 +835,21 @@ def test_restore_get_disk_info_reads_boot_attachment():
     assert orch._get_checkpoint_context()["original_boot_attachment"] == orch.original_boot_attachment
 
 
+def _rescue_disk_marked(monkeypatch, auto_delete):
+    """Make the rescue disk carry gce-rescue's ownership marker."""
+    from gce_rescue_v2.orchestration import ownership
+
+    match = ownership._MARKER.search(ownership.rescue_disk_description(
+        "1", "my-orig-disk", auto_delete))
+    monkeypatch.setattr(ownership.OwnershipChecker, "rescue_disk_marker",
+                        lambda self, name: match)
+
+
 def test_restore_reattaches_boot_with_original_settings(stub_restore, monkeypatch):
     """The boot re-attach uses the pre-rescue values, not the secondary attachment."""
     # Use the real disk-info lookup so the record is read from VM metadata.
     monkeypatch.setattr(RestoreOrchestrator, "_get_disk_info", _REAL_GET_DISK_INFO)
+    _rescue_disk_marked(monkeypatch, True)
     calls = _capture_attach(monkeypatch)
 
     orch = RestoreOrchestrator(
@@ -745,8 +864,27 @@ def test_restore_reattaches_boot_with_original_settings(stub_restore, monkeypatc
     assert calls[0]["disk_name"] == "my-orig-disk"
     assert calls[0]["device_name"] == "persistent-disk-0"
     assert calls[0]["auto_delete"] is True
-    assert calls[0]["read_only"] is False
+    # A boot disk is always attached read-write.
+    assert "read_only" not in calls[0]
     assert calls[0]["interface"] == "NVME"
+
+
+def test_restore_auto_delete_needs_the_rescue_disk_record(stub_restore, monkeypatch):
+    """autoDelete in metadata alone (writable by others) is not applied."""
+    monkeypatch.setattr(RestoreOrchestrator, "_get_disk_info", _REAL_GET_DISK_INFO)
+    calls = _capture_attach(monkeypatch)
+    from gce_rescue_v2.orchestration import ownership
+    monkeypatch.setattr(ownership.OwnershipChecker, "rescue_disk_marker",
+                        lambda self, name: None)
+
+    orch = RestoreOrchestrator(
+        compute=FakeCompute([_rescued_vm(), {"disks": []}]), project="p", zone="z",
+        vm_name="vm", config=RestoreConfig(delete_rescue_disk=False), logger=None,
+        suppress_progress=True,
+    )
+    assert orch.execute() is True
+    assert "auto_delete" not in calls[0]
+    assert calls[0]["device_name"] == "persistent-disk-0"
 
 
 def test_restore_without_record_uses_default_attach(stub_restore, monkeypatch):
@@ -761,7 +899,7 @@ def test_restore_without_record_uses_default_attach(stub_restore, monkeypatch):
         assert key not in calls[0]
 
 
-def test_restore_boot_attach_kwargs_from_resumed_checkpoint(stub_restore):
+def test_restore_boot_attach_kwargs_from_resumed_checkpoint(stub_restore, monkeypatch):
     """A resumed restore takes the attachment from the checkpoint context."""
     from gce_rescue_v2.orchestration.checkpoint import CheckpointData
 
@@ -776,7 +914,10 @@ def test_restore_boot_attach_kwargs_from_resumed_checkpoint(stub_restore):
     )
     orch = _make_orch()
     orch.set_resume_state(checkpoint)
-
+    # Auto-delete comes from an ownership marker (set while verifying the
+    # resume), never from the checkpoint alone.
+    assert orch._boot_attach_kwargs() == {"device_name": "persistent-disk-0"}
+    orch._marker_auto_delete = True
     assert orch._boot_attach_kwargs() == {"device_name": "persistent-disk-0", "auto_delete": True}
 
 
@@ -797,7 +938,7 @@ def test_restore_attach_rollback_detaches_original_device_name(monkeypatch):
     detached = []
 
     class _Instances(FakeInstances):
-        def detachDisk(self, project=None, zone=None, instance=None, deviceName=None):
+        def detachDisk(self, project=None, zone=None, instance=None, deviceName=None, requestId=None):
             detached.append(deviceName)
             return _Exec({})
 

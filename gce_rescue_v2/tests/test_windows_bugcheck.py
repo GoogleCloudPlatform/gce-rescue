@@ -28,7 +28,63 @@ YAML_PATH = (
 
 # --- Negative fixtures (must never match a windows_bugcheck regex) ---------
 
-# A healthy Windows Server 2022 GCE boot: firmware BdsDxe lines (which print
+# Verbatim live GCE Windows Server 2022 port 2 captures (EMS enabled).
+LIVE_BSOD_0X7B_PORT2 = (
+    '   <?xml> <BP>\n'
+    '<INSTANCE CLASSNAME="BLUESCREEN">\n'
+    '<PROPERTY NAME="STOPCODE" TYPE="string"><VALUE>"0x7B"</VALUE></PROPERTY>'
+    '<machine-info>\n'
+    '<name>WIN-TEOBPH38E3F</name>\n'
+    '<guid>80e7e92a-247e-f960-7af0-015d3af6a8d6</guid>\n'
+    '<processor-architecture>AMD64</processor-architecture>\n'
+    '<os-version>10.0</os-version>\n'
+    '<os-build-number>20348</os-build-number>\n'
+    '<os-product>Windows Server Datacenter</os-product>\n'
+    '<os-service-pack>None</os-service-pack>\n'
+    '</machine-info>\n\n'
+    '</INSTANCE>\n'
+    '</BP> \n'
+    '!SAC>\n'
+    'INACCESSIBLE_BOOT_DEVICE\n\n\n'
+    '0xFFFF818250006838\n'
+    '0xFFFFFFFFC0000034\n'
+    '0x0000000000000000\n'
+    '0x0000000000000001\n'
+)
+
+LIVE_BSOD_0XDEADDEAD_PORT2 = (
+    '   <?xml> <BP>\n'
+    '<INSTANCE CLASSNAME="BLUESCREEN">\n'
+    '<PROPERTY NAME="STOPCODE" TYPE="string">'
+    '<VALUE>"0xDEADDEAD"</VALUE></PROPERTY><machine-info>\n'
+    '<name>WIN-TEOBPH38E3F</name>\n'
+    '<guid>80e7e92a-247e-f960-7af0-015d3af6a8d6</guid>\n'
+    '<processor-architecture>AMD64</processor-architecture>\n'
+    '<os-version>10.0</os-version>\n'
+    '<os-build-number>20348</os-build-number>\n'
+    '<os-product>Windows Server Datacenter</os-product>\n'
+    '<os-service-pack>None</os-service-pack>\n'
+    '</machine-info>\n\n'
+    '</INSTANCE>\n'
+    '</BP> \n'
+    '!SAC>\n'
+    '0xdeaddead\n\n'
+    '0x0000000000000000\n'
+    '0x0000000000000000\n'
+    '0x0000000000000000\n'
+    '0x0000000000000000\n\n'
+    '  5% 100%\n'
+)
+
+LIVE_PVPANIC_PORT1 = (
+    'Dumping stack trace: \n'
+    '0xFFFFF803348A17DF (pvpanic.sys+0x17DF)\n'
+    '0xFFFFF803348A16EB (pvpanic.sys+0x16EB)\n'
+    '0xFFFFF8032D958E63 (ntoskrnl.exe+0x558E63)\n'
+    'Current Process: powershell.exe\n'
+)
+
+# Healthy Windows Server 2022 GCE boot: firmware BdsDxe lines (which print
 # the literal "Windows Boot Manager"), GCEGuestAgent output, and benign
 # warnings containing the words error/failed/Offline/not found.
 HEALTHY_WINDOWS = (
@@ -166,6 +222,63 @@ class TestWindowsBugcheckPositiveMatches:
             for rx in pattern.patterns
         )
         assert matched
+
+    def test_live_0x7b_ems_xml_matches_specific_and_generic(self):
+        result = analyze_serial_output(
+            LIVE_BSOD_0X7B_PORT2, 'win22', 'us-central1-a', 'RUNNING',
+            os_type='windows',
+        )
+        names = {e.name for e in result.boot_errors}
+        assert 'windows_bugcheck_inaccessible_boot_device' in names
+        assert 'windows_bugcheck_generic' in names
+
+    def test_live_0xdeaddead_ems_xml_matches_generic(self):
+        # Regression: unpadded XML STOPCODE without a symbolic name must not
+        # be misclassified as healthy on Windows Server 2022.
+        result = analyze_serial_output(
+            LIVE_BSOD_0XDEADDEAD_PORT2, 'win22', 'us-central1-a', 'RUNNING',
+            os_type='windows',
+        )
+        assert result.diagnosis_status == 'boot_errors_detected'
+        names = {e.name for e in result.boot_errors}
+        assert 'windows_bugcheck_generic' in names
+
+    def test_live_pvpanic_port1_matches_generic(self):
+        result = analyze_serial_output(
+            LIVE_PVPANIC_PORT1, 'win22', 'us-central1-a', 'RUNNING',
+            os_type='windows',
+        )
+        assert result.diagnosis_status == 'boot_errors_detected'
+        names = {e.name for e in result.boot_errors}
+        assert 'windows_bugcheck_generic' in names
+
+    def test_every_regex_matches_something(self):
+        """Every individual regex across all windows_bugcheck patterns fires
+        on at least one realistic fixture (no dead rules)."""
+        fixtures = [
+            LIVE_BSOD_0X7B_PORT2,
+            LIVE_BSOD_0XDEADDEAD_PORT2,
+            LIVE_PVPANIC_PORT1,
+            'Your device ran into a problem and needs to restart.\n'
+            '<PROPERTY NAME="STOPCODE" TYPE="string"><VALUE>"0xED"</VALUE></PROPERTY>\n'
+            'UNMOUNTABLE_BOOT_VOLUME\n',
+            'Your PC ran into a problem and needs to restart.\n'
+            '<PROPERTY NAME="STOPCODE" TYPE="string"><VALUE>"0xEF"</VALUE></PROPERTY>\n'
+            'CRITICAL_PROCESS_DIED\n',
+            '<PROPERTY NAME="STOPCODE" TYPE="string"><VALUE>"0x7E"</VALUE></PROPERTY>\n'
+            'SYSTEM_THREAD_EXCEPTION_NOT_HANDLED\n',
+            '<INSTANCE CLASSNAME="BLUESCREEN"></INSTANCE>\n',
+            'A problem has been detected and Windows has been shut down to '
+            'prevent damage to your computer.\n'
+            '*** STOP: 0x0000007B\nSTOP: 0x000000ED\nSTOP: 0x000000EF\n'
+            'STOP: 0x1000007E\n',
+        ]
+        for p in _bugcheck_patterns():
+            for rx in p.patterns:
+                assert any(
+                    re.search(rx, f, re.MULTILINE | re.IGNORECASE)
+                    for f in fixtures
+                ), f"Regex never matched any fixture in {p.name}: {rx}"
 
 
 class TestWindowsBugcheckNoFalsePositives:

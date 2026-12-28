@@ -1,6 +1,7 @@
 """Tests for DiagnoseOperation: serial console analysis, error handling, edge cases."""
 
 import logging
+import time
 from unittest.mock import Mock, patch, MagicMock
 
 import pytest
@@ -9,6 +10,7 @@ from googleapiclient.errors import HttpError
 from gce_rescue_v2.core.diagnosis import analyze_serial_output
 from gce_rescue_v2.operations.diagnose import DiagnoseOperation
 from gce_rescue_v2.operations.base import OperationResult
+from gce_rescue_v2.utils.report_formatter import DiagnosisReportFormatter
 
 
 # ---------------------------------------------------------------------------
@@ -927,6 +929,70 @@ class TestDiagnoseDiskFull:
         assert data['diagnosis_status'] == 'healthy'
         assert data['boot_errors'] == []
 
+    def test_enospc_followed_by_closing_quote_detected(self):
+        """Go agents wrap the OS error in a quoted message ending in '"'."""
+        serial = (
+            "[  241.693421] EXT4-fs (sda1): mounted filesystem with ordered data mode\n"
+            'OSConfigAgent Error: write /var/lib/google_osconfig/state.tmp: '
+            'no space left on device"\n'
+        )
+        data = _diagnose(serial)
+        assert data['diagnosis_status'] == 'boot_errors_detected'
+        names = [e['name'] for e in data['boot_errors']]
+        assert 'disk_full_no_space' in names
+
+    def test_enospc_followed_by_period_detected(self):
+        """A message terminated with a period is still an ENOSPC report."""
+        serial = (
+            "[  241.693421] EXT4-fs (sda1): mounted filesystem with ordered data mode\n"
+            "systemd-journald[312]: Failed to write entry: "
+            "No space left on device.\n"
+        )
+        data = _diagnose(serial)
+        assert data['diagnosis_status'] == 'boot_errors_detected'
+        names = [e['name'] for e in data['boot_errors']]
+        assert 'disk_full_no_space' in names
+
+    def test_enospc_followed_by_closing_paren_detected(self):
+        """Python OSError text ends with ')' after the phrase."""
+        serial = (
+            "[  241.693421] EXT4-fs (sda1): mounted filesystem with ordered data mode\n"
+            "OSError: [Errno 28] (28, No space left on device)\n"
+        )
+        data = _diagnose(serial)
+        assert data['diagnosis_status'] == 'boot_errors_detected'
+        names = [e['name'] for e in data['boot_errors']]
+        assert 'disk_full_no_space' in names
+
+    def test_enospc_inotify_with_trailing_punctuation_not_flagged(self):
+        """The inotify/cgroup exclusions still apply to punctuated lines."""
+        serial = (
+            "[    0.000000] Linux version 6.1.0-18-cloud-amd64 (debian-kernel)\n"
+            "[   12.000000] systemd[1]: Startup finished in 4.2s (kernel) "
+            "+ 8.1s (userspace) = 12.3s.\n"
+            'tail: inotify cannot be used, reverting to polling: '
+            'no space left on device"\n'
+            "kubelet[1543]: mkdir /sys/fs/cgroup/memory/kubepods/pod9f3: "
+            "no space left on device.\n"
+        )
+        data = _diagnose(serial)
+        assert data['diagnosis_status'] == 'healthy'
+        assert data['boot_errors'] == []
+
+    def test_enospc_followed_by_text_not_flagged(self):
+        """The phrase followed by more words (or a long run) must not match."""
+        serial = (
+            "[    0.000000] Linux version 6.1.0-18-cloud-amd64 (debian-kernel)\n"
+            "[   12.000000] systemd[1]: Startup finished in 4.2s (kernel) "
+            "+ 8.1s (userspace) = 12.3s.\n"
+            'startup-script[900]: INFO: alert on "No space left on device", '
+            'then page oncall\n'
+            'startup-script[900]: INFO: grep for No space left on device"""".\n'
+        )
+        data = _diagnose(serial)
+        assert data['diagnosis_status'] == 'healthy'
+        assert data['boot_errors'] == []
+
     def test_enospc_noise_does_not_mask_fstab_finding(self):
         """inotify ENOSPC noise must not dedupe away a real fstab failure.
 
@@ -1720,6 +1786,41 @@ class TestDiagnoseFilesystemRedTeamRegressions:
         categories = {e['category'] for e in data['boot_errors']}
         assert 'cpu_lockup' in categories
         assert 'fstab' in categories
+
+    @pytest.mark.parametrize("marker, expected", [
+        ("systemd[1]: Startup finished in 5s.", True),
+        ("[  400.101332] systemd[1]: Startup finished in 5s.", True),
+        ("Startup finished in 5s.", True),
+        (
+            "Dec 27 10:00:00 vm systemd[1]: Startup finished in 5s.",
+            True,
+        ),
+        (
+            "Dec 27 10:00:00 vm systemd[1781]: Startup finished in 107ms.",
+            False,
+        ),
+        ("[  OK  ] Startup finished in 5s.", True),
+        ("systemd[1781]: Startup finished in 107ms.", False),
+        ("[  400.101332] systemd[1781]: Startup finished in 107ms.", False),
+    ])
+    def test_boot_success_marker_formats(self, marker, expected):
+        """Only genuine system startup markers indicate boot completion."""
+        from gce_rescue_v2.core.diagnosis import latest_boot_completed
+
+        assert latest_boot_completed(marker + "\n") == expected
+
+    def test_user_session_does_not_hide_cpu_lockup(self):
+        """User session startup must not suppress CPU lockup findings."""
+        serial = (
+            "[  241.693421] watchdog: BUG: soft lockup - "
+            "CPU#0 stuck for 22s! [stress-ng-cpu:1523]\n"
+            "[  400.101332] systemd[1781]: Startup finished in 107ms.\n"
+        )
+        data = _diagnose(serial)
+        assert data['diagnosis_status'] == 'boot_errors_detected'
+        assert 'cpu_lockup_soft_lockup' in [
+            e['name'] for e in data['boot_errors']
+        ]
 
     def test_recovered_lockup_before_boot_success_is_suppressed(self):
         """A lockup that happened BEFORE the last successful boot marker on a
@@ -2892,6 +2993,34 @@ class TestCryptDetection:
         names = [e['name'] for e in data['boot_errors']]
         assert 'crypt_unlock_wait' in names
 
+    @pytest.mark.parametrize('last_line, waiting', [
+        ('', True),
+        ('[  OK  ] Finished Cryptography Setup for luks-2f4c8e11.\n', False),
+    ], ids=['waiting', 'finished'])
+    def test_crypt_start_job_large_console(self, last_line, waiting):
+        """A 1 MB console of spinner lines used to take minutes."""
+        spinner = (
+            "[ ***  ] A start job is running for Cryptography Setup for "
+            "luks-2f4c8e11 (1min 30s / no limit)\n"
+        )
+        serial = spinner * (1_000_000 // len(spinner)) + last_line
+        start = time.monotonic()
+        data = _diagnose(serial)
+        assert time.monotonic() - start < 30
+        names = [e['name'] for e in data['boot_errors']]
+        assert ('crypt_unlock_wait' in names) == waiting
+
+    def test_crypt_start_job_after_other_spinner_on_one_line(self):
+        serial = (
+            "[ ***  ] A start job is running for Raise network interfaces "
+            "(5s / 5min)\r"
+            "[  *** ] A start job is running for Cryptography Setup for "
+            "luks-2f4c8e11 (6s / no limit)\n"
+        )
+        data = _diagnose(serial)
+        assert [e['detected_pattern'] for e in data['boot_errors']] == [
+            'A start job is running for Cryptography Setup for luks']
+
     def test_benign_start_job_not_flagged(self):
         """FP guard: 'A start job is running for' is a benign transient on
         every boot -- it must ONLY match when bound to crypt/LUKS wording,
@@ -3259,6 +3388,38 @@ class TestFstabDistroBroadening:
         assert 'fstab_mount_failed' in names
         # Root cause wins; the generic emergency catch-all stays demoted.
         assert 'fstab_emergency_mode' not in names
+
+    def test_snap_auto_import_flag_is_not_a_mount_failure(self):
+        """Ubuntu 22.04 with snapd: systemd-udevd logs a routine exit code 1
+        for 'snap auto-import --mount=/dev/sda1'. On a boot stalled for
+        another reason, the flag matched 'mount.*failed' and `repair` went
+        after an fstab that is fine (#276)."""
+        serial = (
+            "Jan 01 00:00:05 vm-1 systemd-udevd[439]: sda1: Process "
+            "'/usr/bin/unshare -m /usr/bin/snap auto-import "
+            "--mount=/dev/sda1' failed with exit code 1.\n"
+            "systemd[1]: Starting systemd-networkd-wait-online.service - "
+            "Wait for Network to be Configured...\n"
+        )
+        data = _diagnose(serial)
+        names = [e['name'] for e in data['boot_errors']]
+        assert 'fstab_mount_failed' not in names
+        assert data['diagnosis_status'] == 'healthy'
+
+    def test_snap_auto_import_flag_does_not_replace_a_real_failure(self):
+        """The last match wins, so the flag also hid an earlier real one."""
+        serial = (
+            "Jan 01 00:00:04 vm-1 mount[430]: mount failed for /opt\n"
+            "Jan 01 00:00:05 vm-1 systemd-udevd[439]: sda1: Process "
+            "'/usr/bin/unshare -m /usr/bin/snap auto-import "
+            "--mount=/dev/sda1' failed with exit code 1.\n"
+        )
+        data = _diagnose(serial)
+        patterns = [
+            e['detected_pattern'] for e in data['boot_errors']
+            if e['name'] == 'fstab_mount_failed'
+        ]
+        assert patterns == ['mount[430]: mount failed']
 
 
 # ---------------------------------------------------------------------------
@@ -3829,6 +3990,59 @@ class TestKernelEarlyFaultDetection:
         names = [e.name for e in result.boot_errors]
         assert 'kernel_bug_oops' in names
 
+    @pytest.mark.parametrize("message", [
+        "Oops: Oops: 0000 [#1]",
+        "[  184.123456] Oops: Oops: 0000 [#1]",
+        "general protection fault, probably for non-canonical address",
+        "[  184.123456] general protection fault, probably for non-canonical address",
+        (
+            "Oops: general protection fault, "
+            "probably for non-canonical address 0x1234"
+        ),
+        (
+            "[  184.123456] Oops: general protection fault, "
+            "probably for non-canonical address 0x1234"
+        ),
+        "general protection fault, maybe for address 0x1234",
+        "[  184.123456] general protection fault, maybe for address 0x1234",
+        "Oops: general protection fault, maybe for address 0x1234",
+        (
+            "[  184.123456] Oops: general protection fault, "
+            "maybe for address 0x1234"
+        ),
+        "Oops: 0002 [#1] SMP PTI",
+        "[  184.123456] Oops: 0002 [#1] SMP PTI",
+    ])
+    def test_kernel_oops_message_formats(self, message):
+        """Detect newer kernel crash formats and preserve classic Oops detection."""
+        serial = (
+            "[    0.000000] Linux version 6.10.0-cloud-amd64\n"
+            f"{message}\n"
+        )
+        result = analyze_serial_output(
+            serial, 'test-vm', 'zone-a', 'TERMINATED'
+        )
+        names = [e.name for e in result.boot_errors]
+        assert 'kernel_bug_oops' in names
+
+    @pytest.mark.parametrize("message", [
+        "myapp[123]: Oops: Oops: 0000 [#1]",
+        "myapp[123]: general protection fault, probably for non-canonical address",
+        "Oops: Oops: upload failed",
+    ])
+    def test_new_kernel_oops_prose_not_flagged(self, message):
+        """Ordinary application output must not match kernel crash patterns."""
+        serial = (
+            "[    0.000000] Linux version 6.10.0-cloud-amd64\n"
+            f"{message}\n"
+        )
+        result = analyze_serial_output(
+            serial, 'test-vm', 'zone-a', 'TERMINATED'
+        )
+        assert 'kernel_bug_oops' not in [
+            e.name for e in result.boot_errors
+        ]
+
     def test_oops_in_prose_not_flagged(self):
         """Bare 'Oops'/'oops' in ordinary log prose must never match - the
         pattern requires the Oops header with a 4-digit error code."""
@@ -4286,6 +4500,49 @@ class TestOomDetection:
         assert err['name'] == 'oom_killed_process'
         assert err['severity'] == 'warning'
         assert err['category'] == 'oom'
+
+    def test_earlier_boot_oom_does_not_suggest_repair(self):
+        data = _diagnose(
+            "Out of memory: Killed process 812 (java)\n"
+            "Linux version 6.1.0-28-cloud-amd64 (x) #1\n"
+            "Startup finished in 5s\n"
+        )
+        report = DiagnosisReportFormatter().format_report(data)
+        assert data['boot_errors'][0]['category'] == 'oom'
+        assert 'earlier boot' in report
+        assert (
+            'No action needed: the VM has not run out of memory since it last '
+            'started.'
+        ) in report
+        assert 'If it happens again, run diagnose again.' in report
+        assert 'gce-rescue repair' not in report
+        assert 'set-machine-type' not in report
+        assert 'larger machine type' not in report
+
+    def test_earlier_boot_oom_with_other_finding_omits_no_action_needed(self):
+        data = _diagnose(
+            "Out of memory: Killed process 812 (java)\n"
+            "Linux version 6.1.0-28-cloud-amd64 (x) #1\n"
+            "Kernel panic - not syncing: VFS: Unable to mount root fs\n"
+        )
+        report = DiagnosisReportFormatter().format_report(data)
+        assert any(
+            e['category'] == 'oom' and e.get('earlier_boot')
+            for e in data['boot_errors']
+        )
+        assert any(e['category'] != 'oom' for e in data['boot_errors'])
+        assert 'No action needed' not in report
+
+    def test_new_oom_after_reset_still_suggests_repair(self):
+        data = _diagnose(
+            "Out of memory: Killed process 812 (java)\n"
+            "Linux version 6.1.0-28-cloud-amd64 (x) #1\n"
+            "python invoked oom-killer: gfp_mask=0x140cca\n"
+        )
+        report = DiagnosisReportFormatter().format_report(data)
+        assert 'earlier boot' not in report
+        assert 'No action needed' not in report
+        assert 'gce-rescue repair test-vm --zone=zone-a' in report
 
     def test_invoked_oom_killer_line_alone_detected(self):
         """The invocation header alone (kill line lost to buffer rotation)
@@ -5147,6 +5404,34 @@ class TestDiagnoseWindowsSerialPort2:
         names = [e['name'] for e in result.rollback_data['boot_errors']]
         assert 'windows_boot_manager_failed_to_start' in names
 
+    @pytest.mark.parametrize("case, expected", [
+        ("recovered", "healthy"),
+        ("still_booting", "boot_errors_detected"),
+        ("failed_again", "boot_errors_detected"),
+        ("stopped", "boot_errors_detected"),
+    ])
+    def test_windows_previous_port2_error(self, case, expected):
+        """Only a completed new boot can clear the old EMS error."""
+        banner = 'BdsDxe: loading Boot0003 "Windows Boot Manager"\n'
+        ready = "GCEGuestAgent: GCE Agent Started\n"
+        error = "Windows failed to start. Status: 0xc000000f\n"
+        port1 = banner + ready
+        port2 = error + banner + "SAC>\n"
+        if case == "still_booting":
+            port1 += "UEFI: Attempting to start image.\n" + banner
+        if case == "failed_again":
+            port2 += error
+        status = "TERMINATED" if case == "stopped" else "RUNNING"
+        compute = _make_dual_port_compute(
+            dict(_WINDOWS_VM_INFO, status=status), port1=port1, port2=port2
+        )
+        op = DiagnoseOperation(compute, 'proj', 'zone-a', _make_logger())
+
+        data = op.execute('test-vm').rollback_data
+
+        assert data['diagnosis_status'] == expected
+        assert bool(data['boot_errors']) == (case != "recovered")
+
     def test_linux_fetches_port_1_only(self):
         """Linux VM must not request serial port 2 (no regression)."""
         serial = (
@@ -5338,3 +5623,199 @@ class TestDiagnoseCliWindowsUnblocked:
         exit_code, calls = self._run_cli(monkeypatch, _WINDOWS_VM_INFO)
         assert exit_code == 0
         assert calls == ['win-vm']
+
+
+# ---------------------------------------------------------------------------
+# Boot boundaries: syslog copies of the kernel log and firmware banners
+# ---------------------------------------------------------------------------
+
+_SYSLOG_PREFIXES = [
+    "Dec 26 09:00:00 host kernel: ",
+    "2026-12-26T09:00:00.123456+00:00 host kernel: ",
+]
+_DISK_FULL_LINE = (
+    "[  242.104233] systemd-journald[312]: Failed to write entry "
+    "(23 items, 812 bytes), ignoring: No space left on device\n"
+)
+_OOM_LINE = (
+    "[ 1000.209972] Out of memory: Killed process 1234 (java) "
+    "total-vm:8388608kB, anon-rss:3145728kB, file-rss:0kB\n"
+)
+
+
+def _syslog_copy(prefix, eol="\n"):
+    """The kernel log printed a second time by rsyslog to the console."""
+    return (
+        f"{prefix}[    0.000000] Linux version 6.1.0-18-cloud-amd64 (x){eol}"
+        f"{prefix}[    0.000000] Kernel command line: "
+        f"BOOT_IMAGE=/boot/vmlinuz-6.1.0-18-cloud-amd64 root=/dev/sda1 ro{eol}"
+    )
+
+
+class TestSyslogCopyOfKernelLog:
+    """A repeated kernel log is not a reboot."""
+
+    BOOT = "[    0.000000] Linux version 6.1.0-18-cloud-amd64 (x)\n"
+
+    @pytest.mark.parametrize('prefix', _SYSLOG_PREFIXES)
+    @pytest.mark.parametrize('eol', ['\n', '\r\n'])
+    def test_disk_full_before_syslog_copy_still_reported(self, prefix, eol):
+        data = _diagnose(
+            self.BOOT + _DISK_FULL_LINE + _syslog_copy(prefix, eol)
+        )
+        names = [e['name'] for e in data['boot_errors']]
+        assert 'disk_full_no_space' in names
+        assert data['diagnosis_status'] == 'boot_errors_detected'
+
+    @pytest.mark.parametrize('prefix', _SYSLOG_PREFIXES)
+    def test_disk_full_before_real_reboot_still_cleared(self, prefix):
+        data = _diagnose(
+            self.BOOT + _DISK_FULL_LINE + _syslog_copy(prefix)
+            + self.BOOT + "login: \n"
+        )
+        assert data['diagnosis_status'] == 'healthy'
+
+    @pytest.mark.parametrize('prefix', _SYSLOG_PREFIXES)
+    def test_syslog_prefixed_resize_marker_still_clears_disk_full(self, prefix):
+        data = _diagnose(
+            self.BOOT + _DISK_FULL_LINE
+            + f"{prefix}gce-disk-expand: Done\n"
+        )
+        assert data['diagnosis_status'] == 'healthy'
+
+    @pytest.mark.parametrize('prefix', _SYSLOG_PREFIXES)
+    def test_oom_before_syslog_copy_belongs_to_latest_boot(self, prefix):
+        data = _diagnose(self.BOOT + _OOM_LINE + _syslog_copy(prefix))
+        oom = [e for e in data['boot_errors'] if e['category'] == 'oom']
+        assert oom and not any(e.get('earlier_boot') for e in oom)
+
+    def test_oom_before_real_reboot_is_earlier_boot(self):
+        data = _diagnose(
+            self.BOOT + _OOM_LINE + _syslog_copy(_SYSLOG_PREFIXES[0])
+            + self.BOOT
+        )
+        oom = [e for e in data['boot_errors'] if e['category'] == 'oom']
+        assert oom and all(e.get('earlier_boot') for e in oom)
+
+    @pytest.mark.parametrize('prefix', _SYSLOG_PREFIXES)
+    def test_latest_boot_output_ignores_syslog_copy(self, prefix):
+        from gce_rescue_v2.core.diagnosis import latest_boot_output
+        serial = self.BOOT + "marker-a\n" + _syslog_copy(prefix, "\r\n")
+        assert latest_boot_output(serial) == serial[
+            serial.index('Linux version'):]
+        # a direct console banner after the copy is still a boundary
+        assert latest_boot_output(serial + self.BOOT + "b\n") == (
+            self.BOOT.split('] ')[1] + "b\n")
+
+    @pytest.mark.parametrize('prefix', _SYSLOG_PREFIXES)
+    def test_version_and_root_ignore_syslog_copy(self, prefix):
+        from gce_rescue_v2.core.diagnosis import (
+            extract_kernel_version, extract_root_device,
+        )
+        serial = (
+            "[    0.000000] Linux version 6.1.0-18-cloud-amd64 (x)\n"
+            "[    0.000000] Kernel command line: BOOT_IMAGE=/vmlinuz-6.1.0-18-cloud-amd64"
+            " root=UUID=abc ro\n"
+            + _syslog_copy(prefix).replace('6.1.0-18', '9.9.9-copy').replace(
+                'root=/dev/sda1', 'root=/dev/copy')
+            + "error here\n"
+        )
+        pos = serial.index("error here")
+        assert extract_kernel_version(serial, pos) == '6.1.0-18-cloud-amd64'
+        assert extract_root_device(serial, pos) == 'UUID=abc'
+
+
+class TestFirmwareBootStart:
+    """A boot with a firmware banner starts at the firmware block."""
+
+    SEABIOS = "SeaBIOS (version 1.16.2)\nBooting from Hard Disk...\n"
+    KERNEL = "[    0.000000] Linux version 6.1.0-18-cloud-amd64 (x)\n"
+
+    def _latest(self, serial):
+        from gce_rescue_v2.core.diagnosis import latest_boot_output
+        return latest_boot_output(serial)
+
+    def test_boot_starts_at_firmware_not_at_kernel(self):
+        boot = self.SEABIOS + "GRUB error\n" + self.KERNEL + "late\n"
+        assert self._latest("old\n" + self.KERNEL + boot) == boot
+
+    def test_consecutive_firmware_lines_are_one_boot(self):
+        boot = (
+            "BdsDxe: loading Boot0001 \"UEFI\"\n"
+            "BdsDxe: starting Boot0001 \"UEFI\"\n"
+            "UEFI: Attempting to start image.\n" + self.KERNEL
+        )
+        assert self._latest("old\n" + self.KERNEL + boot) == boot
+
+    def test_second_seabios_banner_is_new_boot(self):
+        second = self.SEABIOS + "only second\n"
+        assert self._latest(self.SEABIOS + "first\n" + second) == second
+
+    def test_firmware_after_kernel_is_new_boot(self):
+        second = "Booting from Hard Disk...\nnew\n"
+        assert self._latest(self.SEABIOS + self.KERNEL + second) == second
+
+    def test_uefi_boot_after_completed_uefi_boot_is_new_boot(self):
+        first = (
+            'BdsDxe: loading Boot0001 "UEFI"\n'
+            'BdsDxe: starting Boot0001 "UEFI"\n'
+            'GCEInstanceSetup: Instance setup finished. vm is ready to use.\n'
+        )
+        second = (
+            'BdsDxe: loading Boot0001 "UEFI"\n'
+            'BdsDxe: starting Boot0001 "UEFI"\n'
+        )
+        from gce_rescue_v2.core.diagnosis import latest_boot_completed
+        assert self._latest(first + second) == second
+        assert not latest_boot_completed(first + second)
+
+    def test_failed_boot_option_then_next_option_is_one_boot(self):
+        boot = (
+            'BdsDxe: loading Boot0001 "A"\n'
+            'BdsDxe: failed to load Boot0001 "A"\n'
+            'BdsDxe: loading Boot0002 "B"\n'
+            'BdsDxe: starting Boot0002 "B"\n'
+        )
+        assert self._latest("old\n" + boot) == boot
+
+    def test_second_booting_from_is_new_boot(self):
+        second = "Booting from Hard Disk 0...\nnew\n"
+        assert self._latest(
+            "Booting from Hard Disk 0...\nold\n" + second) == second
+
+    def test_without_firmware_linux_version_is_boundary(self):
+        banner = self.KERNEL.split('] ')[1]
+        assert self._latest(self.KERNEL + "a\n" + self.KERNEL + "b\n") == (
+            banner + "b\n")
+
+    def test_oom_in_firmware_prefixed_boot_is_latest_boot(self):
+        data = _diagnose(
+            self.KERNEL + _OOM_LINE + self.SEABIOS + self.KERNEL
+            + _OOM_LINE
+        )
+        oom = [e for e in data['boot_errors'] if e['category'] == 'oom']
+        assert oom and not any(e.get('earlier_boot') for e in oom)
+
+
+class TestSyslogCopyOnly:
+    """Only a syslog copy of the kernel log is in the buffer."""
+
+    @pytest.mark.parametrize('prefix', _SYSLOG_PREFIXES)
+    def test_version_and_root_found_in_syslog_copy(self, prefix):
+        from gce_rescue_v2.core.diagnosis import (
+            extract_kernel_version, extract_root_device,
+        )
+        serial = _syslog_copy(prefix) + "error here\n"
+        pos = serial.index("error here")
+        assert extract_kernel_version(serial, pos) == '6.1.0-18-cloud-amd64'
+        assert extract_root_device(serial, pos) == '/dev/sda1'
+
+    def test_console_cmdline_of_earlier_boot_not_given_to_new_boot(self):
+        from gce_rescue_v2.core.diagnosis import extract_root_device
+        serial = (
+            "[    0.000000] Kernel command line: root=UUID=old ro\n"
+            "[    0.000000] Linux version 6.1.0-18-cloud-amd64 (x)\n"
+            + _syslog_copy(_SYSLOG_PREFIXES[0]) + "error here\n"
+        )
+        assert extract_root_device(
+            serial, serial.index("error here")) == '/dev/sda1'

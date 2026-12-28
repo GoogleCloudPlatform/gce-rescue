@@ -28,7 +28,7 @@ import time
 import logging
 import re
 from pathlib import Path
-from typing import Dict, Any, Optional, List, Set
+from typing import Dict, Any, Optional, List, Set, Tuple
 
 from googleapiclient import discovery
 import google_auth_httplib2
@@ -36,20 +36,35 @@ import httplib2
 
 from ..core.auth import RetryingHttpRequest
 from ..core.config import RescueConfig, RestoreConfig, VERSION, build_user_agent
-from ..core.diagnosis import initramfs_kernel_versions, is_safe_root_device
+from ..core.diagnosis import (
+    failed_mount_point, has_oom_kill, initramfs_kernel_versions,
+    is_safe_root_device, latest_boot_output, merge_windows_serial_output,
+    oom_kills_only_memcg,
+)
 from ..core.fix_catalog import (
     INITRAMFS_REBUILD_PATTERNS, SUPPORTED_FIX_CATEGORIES,
     grub_findings_only_missing_initrd, selinux_findings_only_relabel,
 )
-from ..operations import DiagnoseOperation
+from ..core.machine_types import (
+    in_place_change_blocker, machine_type_name, next_larger_machine_type,
+)
+from ..operations import (
+    DiagnoseOperation, SetMachineTypeOperation, StartVMOperation,
+    StopVMOperation,
+)
 from ..utils.colors import green, red
-from ..utils.os_detection import detect_boot_mode, detect_os_flavor
+from ..utils.snapshots import find_safety_snapshots
+from ..utils.os_detection import (
+    detect_boot_mode, detect_os_flavor, managed_by_mig,
+)
 # Composition helpers shared with the rescue orchestrator (re-exported here
 # for backward compatibility; RESCUE_COMPLETE_MARKER is the marker used by
 # the rescue startup script).
 from .compose import (
-    RESCUE_COMPLETE_MARKER, compose_startup_script, strip_shebang,
+    RESCUE_COMPLETE_MARKER, compose_startup_script, is_safe_repair_target,
+    strip_shebang,
 )
+from .checkpoint import CheckpointManager
 from .rescue import RescueOrchestrator
 from .restore import RestoreOrchestrator
 
@@ -84,6 +99,7 @@ _BY_DIR_FSTAB_PREFIX = {
     'by-uuid': 'UUID=',
     'by-label': 'LABEL=',
     'by-partuuid': 'PARTUUID=',
+    'by-partlabel': 'PARTLABEL=',
 }
 
 
@@ -237,6 +253,33 @@ RESTORE_SUBSTEP_LABELS = {
 }
 
 
+# How long repair waits for a boot that just started to finish or to fail. A
+# mount that fails takes systemd 90 seconds, plus the start of the VM.
+LATEST_BOOT_WAIT_SECONDS = 120
+
+# Metadata of a VM whose machine type is being changed: 'PREVIOUS NEW'.
+MACHINE_TYPE_CHANGE_KEY = 'gce-rescue-machine-type-change'
+_MACHINE_TYPE_CHANGE_RE = re.compile(r'([a-z0-9-]{1,63}) ([a-z0-9-]{1,63})')
+
+
+def interrupted_machine_type_change(
+        vm: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    """The machine type change that an earlier run did not finish.
+
+    Args:
+        vm: The VM as returned by the API.
+
+    Returns:
+        Tuple of (previous type, new type), or None.
+    """
+    for item in vm.get('metadata', {}).get('items', []):
+        if item.get('key') == MACHINE_TYPE_CHANGE_KEY:
+            match = _MACHINE_TYPE_CHANGE_RE.fullmatch(
+                str(item.get('value', '')))
+            return (match.group(1), match.group(2)) if match else None
+    return None
+
+
 class RepairOrchestrator:
     """Orchestrates diagnose -> rescue (with fix) -> restore."""
 
@@ -319,19 +362,31 @@ class RepairOrchestrator:
             cache_discovery=False, requestBuilder=_request_builder
         )
 
-    def validate(self) -> bool:
-        """Run pre-flight validation (credentials, IAM, VM state) and OS detection."""
+    def validate_rescue_permissions(self) -> bool:
+        """Check disk and instance permissions only for rescue-based repairs."""
+        from ..validators import IAMPermissionsValidator, ValidationRunner
+
+        runner = ValidationRunner()
+        runner.add(IAMPermissionsValidator(
+            self.compute, self.project, self.zone, self.vm_name,
+            tracking_label=self._ua('val-iam'),
+            check_resize=bool(self.config.resize_disk_gb)
+        ))
+        results = runner.run_all(self.logger)
+        if not results.all_passed():
+            results.print_failures()
+            return False
+        return True
+
+    def validate(self, *, defer_rescue_permissions: bool = False) -> bool:
+        """Check credentials, VM state and OS before selecting a repair."""
         from ..validators import (
             ValidationRunner, CredentialsValidator,
-            IAMPermissionsValidator, VMStateValidator,
+            VMStateValidator,
         )
 
         runner = ValidationRunner()
         runner.add(CredentialsValidator(self.compute, self.project, self.zone))
-        runner.add(IAMPermissionsValidator(
-            self.compute, self.project, self.zone, self.vm_name,
-            tracking_label=self._ua('val-iam')
-        ))
         runner.add(VMStateValidator(
             self.compute, self.project, self.zone, self.vm_name,
             tracking_label=self._ua('val-vm-state')
@@ -340,6 +395,9 @@ class RepairOrchestrator:
         results = runner.run_all(self.logger)
         if not results.all_passed():
             results.print_failures()
+            return False
+
+        if not defer_rescue_permissions and not self.validate_rescue_permissions():
             return False
 
         # Detect the target VM's OS for repair composition and post-repair
@@ -383,19 +441,41 @@ class RepairOrchestrator:
         return True
 
     def diagnose(self) -> Optional[Dict[str, Any]]:
-        """Run diagnosis and return the diagnosis dict (or None on failure)."""
+        """Run diagnosis and return the diagnosis dict (or None on failure).
+
+        'boot_errors' holds what the latest boot shows, plus out-of-memory
+        kills of earlier boots (see oom_resize_blocker). Other errors of
+        earlier boots are in 'earlier_boot_errors': nothing is repaired for
+        them.
+        """
+        return self._diagnose(stabilize=True)
+
+    def diagnose_when_booted(self) -> Optional[Dict[str, Any]]:
+        """diagnose(), once the latest boot has finished or failed.
+
+        Waits LATEST_BOOT_WAIT_SECONDS at most.
+        """
+        return self._diagnose(wait_for_boot=LATEST_BOOT_WAIT_SECONDS)
+
+    def _diagnose(self, **options) -> Optional[Dict[str, Any]]:
         diagnose_op = DiagnoseOperation(
             self.compute, self.project, self.zone, self.logger
         )
         result = diagnose_op.execute(
-            self.vm_name, tracking_label=self._ua('diagnose'), stabilize=True
+            self.vm_name, tracking_label=self._ua('diagnose'), **options
         )
 
         if not result.success:
             self._log_error(f"Diagnosis failed: {result.message}")
             return None
 
-        return result.rollback_data
+        diagnosis = result.rollback_data
+        earlier = [e for e in diagnosis['boot_errors']
+                   if e.get('earlier_boot') and e['category'] != 'oom']
+        return dict(
+            diagnosis, earlier_boot_errors=earlier,
+            boot_errors=[e for e in diagnosis['boot_errors']
+                         if e not in earlier])
 
     def _filesystem_errors_on_boot_disk(self, diagnosis: Dict[str, Any]) -> bool:
         """Whether the filesystem findings could concern the boot disk.
@@ -663,6 +743,268 @@ class RepairOrchestrator:
         self._fix_label = 'custom'
         return self._run_repair_flow(fix_script=self.config.fix_script)
 
+    def oom_resize_blocker(self, diagnosis: Dict[str, Any]) -> Optional[str]:
+        """Return why a larger machine type cannot fix the oom findings.
+
+        Returns None when the machine type repair applies: the diagnosis
+        has an oom finding, the latest boot has a kill, at least one kill
+        in that boot was VM-wide (not a memory cgroup hitting its own
+        limit), no managed instance group would revert the change from
+        its template, and Compute Engine supports the change for this VM.
+
+        Kills stay in the serial buffer across reboots, so only the latest
+        boot is looked at, the same as the check after the change
+        (_verify_boot_after_repair with latest_boot_only=True).
+        """
+        if not any(e.get('category') == 'oom'
+                   for e in diagnosis.get('boot_errors', [])):
+            return "no out-of-memory kill was detected"
+        if managed_by_mig(self._vm_info or {}):
+            return (
+                "the VM belongs to a managed instance group, which recreates "
+                "it from its instance template; change the machine type in "
+                "the template instead"
+            )
+        compute = self._create_tracked_client(self._ua('oom-serial'))
+        serial_output = compute.instances().getSerialPortOutput(
+            project=self.project, zone=self.zone, instance=self.vm_name
+        ).execute().get('contents', '')
+        latest_boot = latest_boot_output(serial_output)
+        if not has_oom_kill(latest_boot):
+            return (
+                "the out-of-memory kill is from an earlier boot; the VM has "
+                "not run out of memory since it last started"
+            )
+        if oom_kills_only_memcg(latest_boot):
+            return (
+                "every kill hit a memory cgroup limit (container or service), "
+                "not the VM's memory; raise that limit instead"
+            )
+        # Checked before the VM is stopped: the stop alone would already
+        # discard the data on a Local SSD.
+        vm_info = self._vm_info or {}
+        unsupported = in_place_change_blocker(
+            {'name': machine_type_name(vm_info.get('machineType', ''))})
+        if unsupported is None and any(
+                disk.get('type') == 'SCRATCH'
+                for disk in vm_info.get('disks', [])):
+            unsupported = "the VM has Local SSD attached"
+        if unsupported:
+            return (
+                f"{unsupported}, and Compute Engine cannot change the machine "
+                f"type of such a VM in place; move the workload to a new, "
+                f"larger VM instead"
+            )
+        return None
+
+    def missing_machine_type_permission(self) -> Optional[str]:
+        """Return the permission the machine type change needs, if missing.
+
+        Checked before the VM is stopped: without it the change fails
+        with a 403 only once the VM is down.
+        """
+        permissions = [
+            'compute.instances.get', 'compute.instances.stop',
+            'compute.instances.start', 'compute.instances.setMachineType',
+        ]
+        compute = self._create_tracked_client(self._ua('val-set-machine-type'))
+        granted = compute.instances().testIamPermissions(
+            project=self.project, zone=self.zone, resource=self.vm_name,
+            body={'permissions': permissions}
+        ).execute().get('permissions', [])
+        return next((p for p in permissions if p not in granted), None)
+
+    def propose_machine_type(self) -> Dict[str, Any]:
+        """Return the current machine type and the proposed larger one.
+
+        Returns:
+            Dict with 'current' (machine type name), 'proposed' (the
+            machineTypes item, or None for custom types and types already
+            at the largest size of their series) and 'machine_types' (the
+            zone's machineTypes items by name).
+        """
+        current = machine_type_name((self._vm_info or {}).get('machineType', ''))
+        compute = self._create_tracked_client(self._ua('machine-types'))
+        machine_types = []
+        request = compute.machineTypes().list(project=self.project, zone=self.zone)
+        while request is not None:
+            response = request.execute()
+            machine_types.extend(response.get('items', []))
+            request = compute.machineTypes().list_next(
+                previous_request=request, previous_response=response
+            )
+        return {
+            'current': current,
+            'proposed': next_larger_machine_type(current, machine_types),
+            'machine_types': {mt.get('name'): mt for mt in machine_types},
+        }
+
+    def save_machine_type_change(self, value: Optional[str]) -> bool:
+        """Save the machine type change in progress, or remove it with None.
+
+        A failure is not an error for the caller: it only means that an
+        interrupted change cannot be finished by the next run.
+        """
+        metadata = CheckpointManager(self.compute, self.project, self.zone,
+                                     self.vm_name, self.logger)
+        try:
+            items, fingerprint = metadata._get_vm_metadata()
+            if items.get(MACHINE_TYPE_CHANGE_KEY) == value:
+                return True
+            if value is None:
+                del items[MACHINE_TYPE_CHANGE_KEY]
+            else:
+                items[MACHINE_TYPE_CHANGE_KEY] = value
+            return metadata._set_vm_metadata(items, fingerprint)
+        except Exception as e:  # pylint: disable=broad-except
+            self._log_debug(f"Could not save the machine type change: {e}")
+            return False
+
+    def execute_machine_type_change(
+            self, machine_type: str,
+            previous_type: Optional[str] = None) -> Dict[str, Any]:
+        """Change the machine type; an interrupted run can be finished later.
+
+        See _change_machine_type for the steps. The change is saved in the
+        VM metadata until the VM runs again.
+
+        Args:
+            machine_type: The new machine type.
+            previous_type: The type before the change, when this finishes the
+                change of an interrupted run.
+        """
+        try:
+            if previous_type is None and not self._save_new_change(machine_type):
+                self._log_error(
+                    "Warning: the progress could not be saved. If this run is "
+                    "interrupted, start the VM yourself.")
+            return self._change_machine_type(machine_type, previous_type)
+        except KeyboardInterrupt:
+            self._log_error(
+                "\nInterrupted: the VM may be stopped. Run the same repair "
+                "command again to finish the change and start the VM.")
+            raise
+
+    def _save_new_change(self, machine_type: str) -> bool:
+        try:
+            vm = self.compute.instances().get(
+                project=self.project, zone=self.zone, instance=self.vm_name
+            ).execute()
+            current = machine_type_name(vm['machineType'])
+        except Exception as e:  # pylint: disable=broad-except
+            self._log_debug(f"Could not read the VM: {e}")
+            return False
+        return self.save_machine_type_change(f"{current} {machine_type}")
+
+    def _machine_type_change_done(self) -> None:
+        """Forget the saved change, unless the VM still has to be started."""
+        try:
+            vm = self.compute.instances().get(
+                project=self.project, zone=self.zone, instance=self.vm_name
+            ).execute()
+        except Exception as e:  # pylint: disable=broad-except
+            self._log_debug(f"Could not read the VM: {e}")
+            return
+        if (vm.get('status') == 'RUNNING'
+                and not self.save_machine_type_change(None)):
+            self._log_debug("The saved machine type change was not removed")
+
+    def _change_machine_type(self, machine_type: str,
+                             previous_type: Optional[str]) -> Dict[str, Any]:
+        """Repair oom findings by moving the VM to a larger machine type.
+
+        API-only flow, no rescue mode: stop -> set machine type -> start ->
+        boot verification on the latest boot only (the serial buffer can
+        still hold the kills of earlier boots). If the type change fails,
+        the VM is started again unchanged; if the VM fails to start with the
+        new type (e.g. no capacity in the zone), the original type is set
+        back and the VM started with it.
+
+        Returns:
+            Dict with the same keys as execute(), plus new_machine_type,
+            previous_machine_type once the type was changed, and restored
+            (whether the VM runs again with its original type) when it
+            failed to start with the new one.
+        """
+        self._fix_label = 'oom'
+        start_time = time.time()
+
+        def result(status: str, error: Optional[str] = None, **extra):
+            if status != 'success':
+                self._machine_type_change_done()
+            return {
+                'status': status,
+                'fixed_count': 1 if status == 'success' else 0,
+                'fix_lines': extra.pop('fix_lines', []),
+                'error': error,
+                'snapshot_name': None,
+                'duration_seconds': time.time() - start_time,
+                'new_machine_type': machine_type,
+                **extra,
+            }
+
+        stop_vm = StopVMOperation(self.compute, self.project, self.zone, self.logger)
+        set_type = SetMachineTypeOperation(self.compute, self.project, self.zone, self.logger)
+        start_vm = StartVMOperation(self.compute, self.project, self.zone, self.logger)
+
+        stopped = stop_vm.execute(
+            vm_name=self.vm_name, timeout=self.config.vm_stop_timeout,
+            discard_local_ssd=self.config.force,
+            tracking_label=self._ua('vm-stop')
+        )
+        if not stopped.success:
+            return result('failed', stopped.error or stopped.message)
+
+        changed = set_type.execute(
+            vm_name=self.vm_name, machine_type=machine_type,
+            tracking_label=self._ua('set-machine-type')
+        )
+        if not changed.success:
+            stop_vm.rollback(stopped.rollback_data,
+                             tracking_label=self._ua('rollback-vm-stop'))
+            return result('failed', changed.error or changed.message)
+        if previous_type:
+            changed.rollback_data['previous_machine_type'] = previous_type
+        previous_type = changed.rollback_data['previous_machine_type']
+
+        started = start_vm.execute(
+            vm_name=self.vm_name, timeout=self.config.vm_start_timeout,
+            tracking_label=self._ua('vm-start')
+        )
+        if not started.success:
+            self._log_error(
+                f"VM did not start with {machine_type}; restoring "
+                f"{previous_type}"
+            )
+            restored = (
+                set_type.rollback(changed.rollback_data,
+                                  tracking_label=self._ua('rollback-set-machine-type'))
+                and start_vm.execute(
+                    vm_name=self.vm_name, timeout=self.config.vm_start_timeout,
+                    tracking_label=self._ua('vm-start-original')
+                ).success
+            )
+            if not restored:
+                self._log_error(
+                    f"Could not start the VM with its original machine type "
+                    f"{previous_type}. Check it with: gcloud compute instances "
+                    f"describe {self.vm_name} --zone={self.zone} "
+                    f"--project={self.project}"
+                )
+            return result('failed', started.error or started.message,
+                          previous_machine_type=previous_type,
+                          restored=restored)
+
+        self._machine_type_change_done()
+        boot_check = self._verify_boot_after_repair(latest_boot_only=True)
+        return result(
+            'success',
+            fix_lines=[f"Machine type changed {previous_type} -> {machine_type}"],
+            previous_machine_type=previous_type,
+            boot_verified=boot_check.get('verified'),
+            boot_errors_after=boot_check.get('errors', []),
+        )
+
     def _run_repair_flow(self, repair_script: Optional[str] = None,
                          fix_script: Optional[str] = None,
                          fixable_categories: Optional[List[str]] = None
@@ -732,7 +1074,13 @@ class RepairOrchestrator:
                     "Rescue", RESCUE_SUBSTEP_LABELS
                 ),
                 session_id=self.session_id, mode=self.mode,
-                fix_label=self._fix_label
+                fix_label=self._fix_label,
+                interrupt_hint=[
+                    "To roll back, or to continue if the VM is already in "
+                    "rescue mode, run:",
+                    f"  $ gce-rescue repair {self.vm_name} "
+                    f"--zone={self.zone} --project={self.project}",
+                ]
             )
             # Skip validation (already done)
             if not rescue.execute():
@@ -746,6 +1094,7 @@ class RepairOrchestrator:
                 }
 
             snapshot_name = rescue.snapshot_name
+            snapshot_warning = getattr(rescue, 'snapshot_warning', None)
 
             # Phase 2: Parse repair results from serial console
             self._update_progress("Repair")
@@ -837,6 +1186,7 @@ class RepairOrchestrator:
                     'status': 'mount_failed', 'fixed_count': 0,
                     'fix_lines': [], 'error': 'Disk mount did not complete',
                     'snapshot_name': snapshot_name,
+                    'snapshot_warning': snapshot_warning,
                     'duration_seconds': time.time() - start_time
                 }
 
@@ -853,7 +1203,8 @@ class RepairOrchestrator:
                     "Restore", RESTORE_SUBSTEP_LABELS
                 ),
                 session_id=self.session_id, mode=self.mode,
-                fix_label=self._fix_label
+                fix_label=self._fix_label,
+                interrupt_hint=self._restore_interrupt_hint()
             )
             if not restore.execute():
                 self._finish_progress(False)
@@ -871,6 +1222,7 @@ class RepairOrchestrator:
                     'fix_lines': repair_results.get('fix_lines', []),
                     'error': 'Restore phase failed',
                     'snapshot_name': snapshot_name,
+                    'snapshot_warning': snapshot_warning,
                     'duration_seconds': time.time() - start_time
                 }
 
@@ -879,11 +1231,15 @@ class RepairOrchestrator:
             # Post-restore boot verification
             boot_check = self._verify_boot_after_repair(categories)
             repair_results['snapshot_name'] = snapshot_name
+            repair_results['snapshot_warning'] = snapshot_warning
             repair_results['duration_seconds'] = time.time() - start_time
             repair_results['boot_verified'] = boot_check.get('verified')
             repair_results['boot_errors_after'] = boot_check.get('errors', [])
             return repair_results
 
+        except KeyboardInterrupt:
+            self._stop_interrupted_progress()
+            raise
         except Exception as e:
             self._finish_progress(False)
             self._log_error(f"Unexpected error during repair: {e}")
@@ -898,11 +1254,10 @@ class RepairOrchestrator:
         """Find the pre-rescue snapshot name from VM metadata.
 
         During rescue, the original disk name is stored in metadata as
-        'rescue-original-disk'. Snapshots follow the naming pattern
-        'pre-rescue-{disk_name}-{timestamp}'.
+        'rescue-original-disk'; utils.snapshots finds its snapshots.
 
         Returns:
-            Snapshot name if found, None otherwise.
+            Name of the newest snapshot, None if there is none or it failed.
         """
         try:
             compute = self._create_tracked_client(self._ua('snapshot-lookup'))
@@ -921,20 +1276,16 @@ class RepairOrchestrator:
                 self._log_debug("No rescue-original-disk in metadata")
                 return None
 
-            # Find matching snapshot (most recent first)
-            snapshots = compute.snapshots().list(
-                project=self.project,
-                filter=f'name:pre-rescue-{original_disk}-*'
-            ).execute()
-
-            items = snapshots.get('items', [])
-            if not items:
-                self._log_debug(f"No snapshots found matching pre-rescue-{original_disk}-*")
+            snapshots = find_safety_snapshots(
+                compute, self.project, self.zone, original_disk)
+            if not snapshots:
+                self._log_debug(f"No safety snapshot of {original_disk} found")
                 return None
 
-            # Return the most recent one (highest timestamp suffix)
-            items.sort(key=lambda s: s.get('creationTimestamp', ''), reverse=True)
-            name = items[0].get('name')
+            name = snapshots[0].get('name')
+            if snapshots[0].get('status') == 'FAILED':
+                self._log_debug(f"Rescue snapshot {name} failed")
+                return None
             self._log_debug(f"Found rescue snapshot: {name}")
             return name
 
@@ -1018,6 +1369,28 @@ class RepairOrchestrator:
 
         return False
 
+    def _stop_interrupted_progress(self):
+        """End the progress display after Ctrl+C.
+
+        Its thread would write over the messages that follow, and can crash
+        Python while it exits. In the final boot check the display has
+        already ended, with a restored VM, so nothing is reported as failed.
+        """
+        if not self._spinner_stop:
+            self._finish_progress(False)
+
+    def _restore_interrupt_hint(self) -> List[str]:
+        """What to do after Ctrl+C in the restore phase.
+
+        Only restore knows how to finish an interrupted restore; another
+        repair would start over on a VM with its disks half exchanged.
+        """
+        return [
+            "To finish restoring the VM, run:",
+            f"  $ gce-rescue restore {self.vm_name} "
+            f"--zone={self.zone} --project={self.project}",
+        ]
+
     def resume(self) -> Dict[str, Any]:
         """Resume an interrupted repair: parse results from serial console + restore.
 
@@ -1100,7 +1473,8 @@ class RepairOrchestrator:
                     "Restore", RESTORE_SUBSTEP_LABELS
                 ),
                 session_id=self.session_id, mode=self.mode,
-                fix_label=self._fix_label
+                fix_label=self._fix_label,
+                interrupt_hint=self._restore_interrupt_hint()
             )
             if not restore.execute():
                 self._finish_progress(False)
@@ -1131,6 +1505,9 @@ class RepairOrchestrator:
             repair_results['boot_errors_after'] = boot_check.get('errors', [])
             return repair_results
 
+        except KeyboardInterrupt:
+            self._stop_interrupted_progress()
+            raise
         except Exception as e:
             self._finish_progress(False)
             self._log_error(f"Unexpected error during resume: {e}")
@@ -1149,36 +1526,35 @@ class RepairOrchestrator:
         This prevents false-positive commenting of legitimate secondary disk entries.
 
         Returns:
-            Deduplicated list of identifier strings (UUIDs, device names, mount paths).
+            Deduplicated list of identifiers as fstab writes them (UUID=...,
+            LABEL=..., /dev/..., mount paths). The fix script compares whole
+            fields, so each value keeps its type.
         """
         targets = []
         seen = set()
 
+        # (regex, prefix that makes the captured value an fstab identifier)
         extraction_patterns = [
-            # UUID from "UUID=xxx" or "can't find UUID=xxx"
-            (r'UUID=([\w-]+)', 1),
+            # UUID from "UUID=xxx" or "can't find UUID=xxx" (not PARTUUID=)
+            (r'(?<!PART)UUID=([\w-]+)', 'UUID='),
             # UUID from /dev/disk/by-uuid/xxx paths
-            (r'/by-uuid/([\w-]+)', 1),
-            # Systemd escaped device path: dev-disk-by\x2duuid-UUID.device
-            # systemd replaces / with - and escapes special chars
-            (r'dev-disk-by\\x2duuid-([\w-]+)\.device', 1),
-            # Systemd escaped device path (already unescaped): dev-disk-by-uuid-UUID.device
-            (r'dev-disk-by-uuid-([\w-]+)\.device', 1),
-            # PARTUUID from "PARTUUID=xxx"
-            (r'PARTUUID=([\w-]+)', 1),
-            # Systemd escaped PARTUUID: dev-disk-by\x2dpartuuid-UUID.device
-            (r'dev-disk-by\\x2dpartuuid-([\w-]+)\.device', 1),
-            (r'dev-disk-by-partuuid-([\w-]+)\.device', 1),
+            (r'/by-uuid/([\w-]+)', 'UUID='),
+            # Systemd device unit, already decoded: dev-disk-by-uuid-UUID.device
+            (r'dev-disk-by-uuid-([\w-]+)\.device', 'UUID='),
+            # PARTUUID from "PARTUUID=xxx", by-partuuid path or systemd unit
+            (r'PARTUUID=([\w-]+)', 'PARTUUID='),
+            (r'/by-partuuid/([\w-]+)', 'PARTUUID='),
+            (r'dev-disk-by-partuuid-([\w-]+)\.device', 'PARTUUID='),
             # Raw device like /dev/sdb1
-            (r'/dev/(sd[a-z]+\d*)', 1),
+            (r'/dev/(sd[a-z]+\d*)', '/dev/'),
             # Raw NVMe devices (e.g. /dev/nvme0n1, /dev/nvme1n1p2)
-            (r'/dev/(nvme\d+n\d+(?:p\d+)?)', 1),
-            # Systemd unit name -> mount point (e.g., "mnt-data.mount" -> /mnt/data)
-            (r'for ([\w.-]+)\.mount', 1),
-            # Disk label from /dev/disk/by-label/xxx
-            (r'/by-label/([\w-]+)', 1),
-            # LABEL= entries
-            (r'LABEL=([\w-]+)', 1),
+            (r'/dev/(nvme\d+n\d+(?:p\d+)?)', '/dev/'),
+            # Filesystem label from "LABEL=xxx" (not PARTLABEL=) or by-label path
+            (r'(?<!PART)LABEL=([\w-]+)', 'LABEL='),
+            (r'/by-label/([\w-]+)', 'LABEL='),
+            # Partition label from "PARTLABEL=xxx" or by-partlabel path
+            (r'PARTLABEL=([\w-]+)', 'PARTLABEL='),
+            (r'/by-partlabel/([\w-]+)', 'PARTLABEL='),
         ]
 
         for err in diagnosis.get('boot_errors', []):
@@ -1195,13 +1571,10 @@ class RepairOrchestrator:
                 pattern_text
             )
 
-            for regex, group in extraction_patterns:
+            for regex, prefix in extraction_patterns:
                 match = re.search(regex, pattern_text, re.IGNORECASE)
                 if match:
-                    value = match.group(group)
-                    # Convert systemd unit name to mount path: mnt-data -> /mnt/data
-                    if regex.startswith(r'for '):
-                        value = '/' + value.replace('-', '/')
+                    value = prefix + match.group(1)
                     if value not in seen:
                         seen.add(value)
                         targets.append(value)
@@ -1210,6 +1583,15 @@ class RepairOrchestrator:
                 if value not in seen:
                     seen.add(value)
                     targets.append(value)
+
+        unsafe = [t for t in targets if not is_safe_repair_target(t)]
+        if unsafe:
+            # Serial console text is guest-controlled; such a value would
+            # be written into the rescue VM's startup script.
+            self._log_debug(
+                f"Ignoring {len(unsafe)} repair target(s) with unexpected "
+                f"characters")
+            targets = [t for t in targets if is_safe_repair_target(t)]
 
         if not targets:
             self._log_debug(
@@ -1254,13 +1636,16 @@ class RepairOrchestrator:
                 if value:
                     targets.append(value)
 
+        mount_points = [failed_mount_point(pattern_text)]
         for line in err.get('context_lines') or []:
             if not isinstance(line, str):
                 continue
             match = _DEPENDENCY_MOUNT_RE.search(line)
-            if not match:
-                continue
-            mount_point = match.group(1).rstrip('/')
+            if match:
+                mount_points.append(match.group(1))
+
+        for mount_point in mount_points:
+            mount_point = mount_point.rstrip('/')
             if (not mount_point or mount_point == '/sysroot'
                     or mount_point.startswith('/sysroot/')):
                 continue
@@ -1612,7 +1997,8 @@ class RepairOrchestrator:
         return serial_output
 
     def _verify_boot_after_repair(
-            self, categories: Optional[List[str]] = None) -> Dict[str, Any]:
+            self, categories: Optional[List[str]] = None,
+            latest_boot_only: bool = False) -> Dict[str, Any]:
         """Check if the VM boots successfully after repair.
 
         Waits for the VM to generate new serial console output after restore,
@@ -1623,12 +2009,15 @@ class RepairOrchestrator:
         (about three minutes), which a fixed 45 s wait would call healthy.
         After an SELinux repair it is longer still: the scheduled relabel
         runs, then reboots (see REPAIR_BOOT_WAIT_SECONDS). After a Windows
-        Boot Manager repair it waits longer for Windows startup and
-        GCEInstanceSetup to emit completion markers on serial port 1.
+        Boot Manager repair it waits longer for Windows startup and guest
+        agent / metadata script completion markers on serial port 1.
 
         Args:
             categories: Fix categories that were applied (None for custom
                 fix scripts).
+            latest_boot_only: Analyze only the latest boot, for findings
+                that survive a successful boot (e.g. oom kills of the
+                boots before the repair).
 
         Returns:
             Dict with: verified (bool/None), errors (list of error descriptions)
@@ -1651,11 +2040,15 @@ class RepairOrchestrator:
                 project=self.project, zone=self.zone,
                 instance=self.vm_name
             ).execute()
-            serial_output = serial_response.get('contents', '')
+            port1_output = serial_response.get('contents', '')
+            serial_output = port1_output
 
             # Windows boot-manager / EMS errors surface on serial port 2, not
             # the default port 1. Merge port 2 for Windows so post-repair
-            # verification sees the same buffer diagnose analyzed.
+            # diagnosis sees the same buffer diagnose analyzed, while keeping
+            # port 1 separate for latest_boot_completed() because port 2 also
+            # begins with OVMF BdsDxe/UEFI banners that would otherwise look
+            # like a later boot after port 1.
             if self._os_type == 'windows':
                 try:
                     port2_response = compute.instances().getSerialPortOutput(
@@ -1663,13 +2056,14 @@ class RepairOrchestrator:
                         instance=self.vm_name, port=2
                     ).execute()
                     port2_output = port2_response.get('contents', '')
-                    if port2_output:
-                        serial_output = f"{serial_output}\n{port2_output}"
+                    serial_output = merge_windows_serial_output(
+                        port1_output, port2_output, 'RUNNING'
+                    )
                 except Exception as e:
                     self._log_debug(
                         f"Could not fetch serial port 2 for boot verify: {e}"
                     )
-            return serial_output
+            return port1_output, serial_output
 
         try:
             serial_output = ''
@@ -1686,18 +2080,20 @@ class RepairOrchestrator:
                 waited += step
                 # The first look happens at the classic 45 s mark so short
                 # waits behave as before; later looks only end the wait early
-                # when the boot has visibly completed.
+                # when the boot has visibly completed on serial port 1.
                 if waited >= deadline:
-                    serial_output = _fetch_serial()
+                    _, serial_output = _fetch_serial()
                     break
                 if waited >= BOOT_WAIT_SECONDS:
-                    serial_output = _fetch_serial()
-                    if latest_boot_completed(serial_output):
+                    port1_output, serial_output = _fetch_serial()
+                    if latest_boot_completed(port1_output):
                         self._log_debug(
                             f"Boot completed after {waited}s; verifying now"
                         )
                         break
 
+            if latest_boot_only:
+                serial_output = latest_boot_output(serial_output)
             if not serial_output or len(serial_output.strip()) < 50:
                 sys.stdout.write("\r" + " " * 60 + "\r")
                 sys.stdout.flush()
@@ -1721,8 +2117,13 @@ class RepairOrchestrator:
             elif diagnosis.diagnosis_status == 'boot_errors_detected':
                 error_descs = [
                     f"{e.category}: {e.description}"
-                    for e in diagnosis.boot_errors
+                    for e in diagnosis.boot_errors if not e.earlier_boot
                 ]
+                if not error_descs:
+                    if diagnosis.latest_boot == 'completed':
+                        return {'verified': True, 'errors': []}
+                    error_descs = [
+                        f"boot: the VM has not finished booting after {waited}s"]
                 self._log_debug(
                     f"Boot verification: {len(error_descs)} error(s) still detected"
                 )

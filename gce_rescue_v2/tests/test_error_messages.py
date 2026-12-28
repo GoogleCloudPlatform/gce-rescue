@@ -1,9 +1,14 @@
 """Tests for error-message suggestion mapping (core/error_messages.py)."""
 
+from gce_rescue_v2.core import error_messages
 from gce_rescue_v2.core.error_messages import (
+    ErrorSuggestion,
     get_error_suggestion,
     TRUSTED_IMAGE_BLOCKED,
     PERMISSION_DENIED,
+    MACHINE_TYPE_CHANGE_FAILED,
+    DISK_CREATE_FAILED,
+    VM_NOT_FOUND,
 )
 
 
@@ -36,3 +41,36 @@ class TestTrustedImagePolicyMapping:
     def test_plain_permission_error_unaffected(self):
         """A normal permission error still maps to PERMISSION_DENIED (no regression)."""
         assert get_error_suggestion("Permission denied", operation='create_disk') is PERMISSION_DENIED
+
+
+class TestMachineTypeChangeMapping:
+    """Issue #204: machine type change errors are not reported as disk errors."""
+
+    def test_cpu_quota(self):
+        err = "Quota 'CPUS' exceeded. Limit: 24.0 in region us-central1."
+        assert (get_error_suggestion(err, operation='set_machine_type')
+                is MACHINE_TYPE_CHANGE_FAILED)
+
+    def test_unknown_machine_type(self):
+        err = ("The resource 'projects/p/zones/us-central1-a/machineTypes/"
+               "e2-huge' was not found")
+        assert (get_error_suggestion(err, operation='set_machine_type')
+                is MACHINE_TYPE_CHANGE_FAILED)
+
+    def test_missing_vm_still_maps_to_vm_not_found(self):
+        err = "The resource 'projects/p/zones/z/instances/vm-1' was not found"
+        assert get_error_suggestion(err, operation='set_machine_type') is VM_NOT_FOUND
+
+    def test_other_operations_unaffected(self):
+        err = "Quota 'CPUS' exceeded. Limit: 24.0 in region us-central1."
+        assert get_error_suggestion(err, operation='create_disk') is DISK_CREATE_FAILED
+
+
+def test_every_command_names_the_project():
+    """Without --project, gcloud would use the project of its own config."""
+    commands = [command for value in vars(error_messages).values()
+                if isinstance(value, ErrorSuggestion)
+                for command in value.commands
+                if command.startswith(('gcloud compute', 'gce-rescue'))]
+    assert commands
+    assert [c for c in commands if '--project={project}' not in c] == []

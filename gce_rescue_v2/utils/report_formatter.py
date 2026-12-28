@@ -7,9 +7,25 @@ following gcloud conventions and trivy/kubectl-style design.
 import re
 import textwrap
 from typing import Dict, Any, List, Optional
-from ..core.diagnosis import SEVERITY_ORDER
+from ..core.diagnosis import SEVERITY_ORDER, failed_mount_point
 from ..core.fix_catalog import CATEGORY_FIX_GUIDANCE
 from .colors import red, yellow, green, bold, dim
+from .safe_text import safe_text
+
+
+def _location_flags(diagnosis: Dict[str, Any]) -> str:
+    """Return the flags that point a printed command at this VM."""
+    flags = f"--zone={diagnosis['zone']}"
+    if diagnosis.get('project'):
+        flags += f" --project={diagnosis['project']}"
+    return flags
+
+
+def _fill_placeholders(text: str, diagnosis: Dict[str, Any]) -> str:
+    """Fill the VM_NAME and ZONE placeholders of a diagnose rule text."""
+    text = text.replace('VM_NAME', diagnosis['vm_name'])
+    text = text.replace('--zone=ZONE', _location_flags(diagnosis))
+    return text.replace('ZONE', diagnosis['zone'])
 
 
 class DiagnosisReportFormatter:
@@ -87,6 +103,12 @@ class DiagnosisReportFormatter:
         if total == 0:
             return f"Result:    {green('No boot issues detected')}"
 
+        earlier = sum(1 for e in errors if e.get('earlier_boot'))
+        if earlier == total:
+            return (f"Result:    No issues in the latest boot, {earlier} from "
+                    f"earlier boots")
+        errors = [e for e in errors if not e.get('earlier_boot')]
+        total = len(errors)
         counts = {}
         for err in errors:
             sev = err['severity']
@@ -101,8 +123,9 @@ class DiagnosisReportFormatter:
         issue_word = "issue" if total == 1 else "issues"
         breakdown = ", ".join(parts)
         summary = f"{total} {issue_word} found ({breakdown})"
+        history = f", {earlier} from earlier boots" if earlier else ""
 
-        return f"Result:    {red(summary)}"
+        return f"Result:    {red(summary)}{history}"
 
     def _format_errors_report(self, diagnosis: Dict[str, Any],
                               skip_fix_section: bool = False) -> str:
@@ -122,7 +145,14 @@ class DiagnosisReportFormatter:
 
         # Format each issue
         for error in errors:
-            lines.append(self._format_single_issue(error, diagnosis))
+            if not error.get('earlier_boot'):
+                lines.append(self._format_single_issue(error, diagnosis))
+        earlier = [e for e in errors if e.get('earlier_boot')]
+        if earlier:
+            lines.append("From earlier boots (for information only):")
+            lines.append("")
+            for error in earlier:
+                lines.append(self._format_single_issue(error, diagnosis))
 
         # Consolidated fix section (omitted when repair command handles it)
         if not skip_fix_section:
@@ -170,9 +200,8 @@ class DiagnosisReportFormatter:
             for i, ctx_line in enumerate(context):
                 if not ctx_line.strip():
                     continue
-                ctx_line = _decode_systemd_escapes(ctx_line)
-                if len(ctx_line) > max_width:
-                    ctx_line = ctx_line[:max_width] + "..."
+                ctx_line = safe_text(_decode_systemd_escapes(ctx_line),
+                                     max_len=max_width, keep_tabs=True)
                 if i == matched_idx:
                     lines.append(f"{indent}  {dim(ctx_line)}  {red('<--')}")
                 else:
@@ -186,8 +215,21 @@ class DiagnosisReportFormatter:
     def _format_fix_section(self, diagnosis: Dict[str, Any]) -> str:
         """Format the consolidated fix section at the bottom."""
         vm_name = diagnosis['vm_name']
-        zone = diagnosis['zone']
-        errors = diagnosis.get('boot_errors', [])
+        flags = _location_flags(diagnosis)
+        all_errors = diagnosis.get('boot_errors', [])
+        errors = [e for e in all_errors if not e.get('earlier_boot')]
+        if not errors:
+            if all_errors and all(e.get('category') == 'oom'
+                                  for e in all_errors):
+                return (
+                    "No action needed: the VM has not run out of memory since "
+                    "it last started.\n"
+                    "If it happens again, run diagnose again."
+                )
+            if diagnosis.get('latest_boot') == 'completed':
+                return "No action needed: the latest boot finished."
+            return ("The latest boot has not finished yet. Run diagnose again "
+                    "in a few minutes.")
 
         issue_word = "this issue" if len(errors) == 1 else "these issues"
         lines = [f"To fix {issue_word}:", ""]
@@ -227,7 +269,7 @@ class DiagnosisReportFormatter:
         # rescue/restore workflow (rescue mode would not help here).
         if not disk_categories:
             lines.extend(self._format_detect_only_steps(
-                detect_only, detect_only_errors, vm_name, zone))
+                detect_only, detect_only_errors, diagnosis))
             return "\n".join(lines)
 
         categories = disk_categories
@@ -261,20 +303,20 @@ class DiagnosisReportFormatter:
                 if detect_only:
                     lines.append("")
                     lines.extend(self._format_detect_only_steps(
-                        detect_only, detect_only_errors, vm_name, zone))
+                        detect_only, detect_only_errors, diagnosis))
                 return "\n".join(lines)
 
         # Check if auto-repair is available AND can identify targets
         auto_fixable = [c for c in categories if c in SUPPORTED_FIX_CATEGORIES]
 
         # Auto-repair for fstab needs extractable identifiers to target specific
-        # entries; disk_full, grub and selinux are repaired as a whole, and
-        # initramfs only needs a finding that a rebuild can fix.
+        # entries, and initramfs needs a finding that a rebuild can fix. Every
+        # other fixable category is repaired as a whole.
         if auto_fixable:
             has_targets = grub_as_initramfs or any(
                 (err.get('name') in INITRAMFS_REBUILD_PATTERNS)
                 if err['category'] == 'initramfs'
-                else (err['category'] in ('disk_full', 'grub', 'selinux')
+                else (err['category'] != 'fstab'
                       or _extract_identifier(err.get('detected_pattern', '')))
                 for err in errors
                 if err['category'] in SUPPORTED_FIX_CATEGORIES
@@ -286,13 +328,13 @@ class DiagnosisReportFormatter:
         # Lead with auto-repair when available
         if auto_fixable:
             lines.append("  Auto-repair (recommended):")
-            lines.append(f"    $ gce-rescue repair {vm_name} --zone={zone}")
+            lines.append(f"    $ gce-rescue repair {vm_name} {flags}")
             lines.append("")
             lines.append("  Or fix manually:")
 
         # Manual steps
         lines.append("    1. Enter rescue mode:")
-        lines.append(f"       $ gce-rescue rescue {vm_name} --zone={zone}")
+        lines.append(f"       $ gce-rescue rescue {vm_name} {flags}")
 
         # Category-aware fix guidance + per-issue fix suggestions
         if len(categories) == 1:
@@ -301,12 +343,14 @@ class DiagnosisReportFormatter:
             if guidance:
                 label = _category_label(cat)
                 lines.append(f"    2. {label}:")
+                guidance = _fill_placeholders(guidance, diagnosis)
                 lines.append(f"       $ {guidance}")
         else:
             lines.append("    2. Repair boot configuration:")
             for cat in categories:
                 guidance = CATEGORY_FIX_GUIDANCE.get(cat)
                 if guidance:
+                    guidance = _fill_placeholders(guidance, diagnosis)
                     lines.append(f"       - {guidance}")
 
         # Add per-issue fix suggestions under step 2
@@ -314,7 +358,7 @@ class DiagnosisReportFormatter:
         seen_fixes = set()
         for err in errors:
             for fix in err.get('suggested_fixes', []):
-                fix = fix.replace('VM_NAME', vm_name).replace('ZONE', zone)
+                fix = _fill_placeholders(fix, diagnosis)
                 if fix not in seen_fixes:
                     seen_fixes.add(fix)
                     all_fixes.append(fix)
@@ -323,7 +367,7 @@ class DiagnosisReportFormatter:
                 lines.append(f"       - {fix}")
 
         lines.append("    3. Restore the VM:")
-        lines.append(f"       $ gce-rescue restore {vm_name} --zone={zone}")
+        lines.append(f"       $ gce-rescue restore {vm_name} {flags}")
 
         if relabel_wait:
             lines.append("")
@@ -335,13 +379,13 @@ class DiagnosisReportFormatter:
         if detect_only:
             lines.append("")
             lines.extend(self._format_detect_only_steps(
-                detect_only, detect_only_errors, vm_name, zone))
+                detect_only, detect_only_errors, diagnosis))
 
         return "\n".join(lines)
 
     def _format_detect_only_steps(
         self, categories: List[str], errors: List[Dict[str, Any]],
-        vm_name: str, zone: str
+        diagnosis: Dict[str, Any]
     ) -> List[str]:
         """Format guidance for detect-only categories (no rescue workflow).
 
@@ -355,15 +399,14 @@ class DiagnosisReportFormatter:
             seen = set()
             guidance = CATEGORY_FIX_GUIDANCE.get(cat)
             if guidance:
-                guidance = guidance.replace(
-                    'VM_NAME', vm_name).replace('ZONE', zone)
+                guidance = _fill_placeholders(guidance, diagnosis)
                 seen.add(guidance)
                 lines.append(f"    - {guidance}")
             for err in errors:
                 if err['category'] != cat:
                     continue
                 for fix in err.get('suggested_fixes', []):
-                    fix = fix.replace('VM_NAME', vm_name).replace('ZONE', zone)
+                    fix = _fill_placeholders(fix, diagnosis)
                     if fix not in seen:
                         seen.add(fix)
                         lines.append(f"    - {fix}")
@@ -384,7 +427,8 @@ class DiagnosisReportFormatter:
             lines.append("")
             lines.append("Note: VM is currently stopped. Start it with:")
             lines.append(
-                f"  $ gcloud compute instances start {vm_name} --zone={zone}"
+                f"  $ gcloud compute instances start {vm_name} "
+                f"{_location_flags(diagnosis)}"
             )
 
         lines.append("")
@@ -394,10 +438,8 @@ class DiagnosisReportFormatter:
         categories = sorted({p.category for p in BOOT_ERROR_PATTERNS})
         lines.append(dim(f"Note: Currently checks: {', '.join(categories)}. "
                          "If the VM still won't boot, check the serial console:"))
-        gcloud_cmd = f"  $ gcloud compute instances get-serial-port-output {vm_name} --zone={zone}"
-        if project:
-            gcloud_cmd += f" --project={project}"
-        lines.append(dim(gcloud_cmd))
+        lines.append(dim(f"  $ gcloud compute instances get-serial-port-output "
+                         f"{vm_name} {_location_flags(diagnosis)}"))
         if project:
             lines.append(dim(
                 f"  Console: https://console.cloud.google.com/compute/instancesDetail"
@@ -409,7 +451,6 @@ class DiagnosisReportFormatter:
     def _format_unable(self, diagnosis: Dict[str, Any]) -> str:
         """Format an unable-to-diagnose report."""
         vm_name = diagnosis['vm_name']
-        zone = diagnosis['zone']
         recommendations = diagnosis.get('recommendations', [])
 
         lines = []
@@ -420,22 +461,33 @@ class DiagnosisReportFormatter:
         # Show the first recommendation as the main error detail
         if recommendations:
             for rec in recommendations:
-                rec = rec.replace('VM_NAME', vm_name).replace('ZONE', zone)
+                rec = _fill_placeholders(rec, diagnosis)
                 lines.append(rec)
         else:
             lines.append("No diagnostic information available.")
 
         lines.append("")
         lines.append("Then run diagnosis again:")
-        lines.append(f"  $ gce-rescue diagnose {vm_name} --zone={zone}")
+        lines.append(f"  $ gce-rescue diagnose {vm_name} "
+                     f"{_location_flags(diagnosis)}")
 
         return "\n".join(lines)
 
 
 def _decode_systemd_escapes(text: str) -> str:
-    """Decode systemd hex escape sequences (e.g. \\x2d -> '-') for readability."""
-    import re
-    return re.sub(r'\\x([0-9a-fA-F]{2})', lambda m: chr(int(m.group(1), 16)), text)
+    """Decode systemd hex escape sequences (e.g. \\x2d -> '-') for readability.
+
+    Only printable ASCII (0x20-0x7e) is decoded. Any other escape, such as
+    \\x1b, stays as literal text: serial output is untrusted, and decoding
+    it would turn plain text back into a live terminal control character.
+    """
+    def _decode(match: 're.Match[str]') -> str:
+        code = int(match.group(1), 16)
+        if 0x20 <= code <= 0x7e:
+            return chr(code)
+        return match.group(0)
+
+    return re.sub(r'\\x([0-9a-fA-F]{2})', _decode, text)
 
 
 def _extract_identifier(detected_pattern: str) -> Optional[str]:
@@ -466,19 +518,14 @@ def _extract_identifier(detected_pattern: str) -> Optional[str]:
         (r'LABEL=([\w-]+)', 'LABEL={}'),
         # /dev/disk/by-label/ style
         (r'/by-label/([\w-]+)', 'LABEL={}'),
-        # systemd mount unit: xxx.mount -> /xxx
-        (r'for ([\w.-]+)\.mount', '/{}'),
     ]
 
     for regex, fmt in patterns:
         match = re.search(regex, decoded, re.IGNORECASE)
         if match:
-            value = match.group(1)
-            if fmt == '/{}':
-                value = value.replace('-', '/')
-            return fmt.format(value)
+            return fmt.format(match.group(1))
 
-    return None
+    return failed_mount_point(detected_pattern) or None
 
 
 def _category_label(category: str) -> str:

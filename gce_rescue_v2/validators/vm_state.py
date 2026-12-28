@@ -145,7 +145,8 @@ class VMStateValidator(BaseValidator):
                         "fix": (
                             "Alternatives for Confidential VMs:\n"
                             f"  1. Use serial console: gcloud compute instances "
-                            f"get-serial-port-output {self.vm_name} --zone={self.zone}\n"
+                            f"get-serial-port-output {self.vm_name} --zone={self.zone}"
+                            f" --project={self.project}\n"
                             "  2. Create a snapshot and new VM for data recovery\n"
                             "  3. Contact Google Cloud Support for assistance"
                         )
@@ -275,6 +276,9 @@ class VMRestoreStateValidator(BaseValidator):
             ValidationResult with pass/fail
         """
 
+        # Import here because orchestration imports the validators.
+        from ..orchestration.ownership import RESCUE_DISK_NAME
+
         # VM name is required
         if not self.vm_name:
             return ValidationResult(
@@ -316,6 +320,10 @@ class VMRestoreStateValidator(BaseValidator):
             disks = vm.get('disks', [])
             rescue_disk = None
             original_disk = None
+            # Recorded by rescue. Without it, any second disk is accepted.
+            recorded_disk = next(
+                (item.get('value') for item in metadata_items
+                 if item.get('key') == 'rescue-original-disk'), None)
 
             for disk in disks:
                 # Skip Local SSDs (type='SCRATCH') - they don't have a 'source' field
@@ -326,9 +334,9 @@ class VMRestoreStateValidator(BaseValidator):
                 if not source:
                     continue
                 disk_name = source.split('/')[-1]
-                if 'rescue-disk' in disk_name:
+                if RESCUE_DISK_NAME.match(disk_name):
                     rescue_disk = disk_name
-                elif not disk.get('boot'):
+                elif not disk.get('boot') and disk_name == (recorded_disk or disk_name):
                     original_disk = disk_name
 
             if not rescue_disk:
@@ -344,7 +352,8 @@ class VMRestoreStateValidator(BaseValidator):
                     validator_name=self.name,
                     passed=False,
                     message="Original disk not found",
-                    details={"error": "Cannot find original disk"}
+                    details={"error": "Cannot find original disk"
+                             + (f" [{recorded_disk}]" if recorded_disk else "")}
                 )
 
             # All good!

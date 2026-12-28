@@ -26,6 +26,7 @@ class IAMPermissionsValidator(BaseValidator):
     - compute.disks.create
     - compute.disks.delete
     - compute.disks.get
+    - compute.disks.use
     - compute.disks.createSnapshot (default, use --no-snapshot to skip)
     - compute.snapshots.create (default, use --no-snapshot to skip)
     - compute.snapshots.get (default, use --no-snapshot to skip)
@@ -61,6 +62,7 @@ class IAMPermissionsValidator(BaseValidator):
         'compute.disks.create',
         'compute.disks.delete',
         'compute.disks.get',
+        'compute.disks.use',
         'compute.disks.createSnapshot',
     ]
 
@@ -74,6 +76,12 @@ class IAMPermissionsValidator(BaseValidator):
         'compute.snapshots.get',
         'compute.snapshots.delete',
     ]
+
+    def __init__(self, *args, check_resize: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.disk_permissions = list(self.DISK_PERMISSIONS)
+        if check_resize:
+            self.disk_permissions.append('compute.disks.resize')
 
     @property
     def name(self) -> str:
@@ -114,10 +122,10 @@ class IAMPermissionsValidator(BaseValidator):
                 project=self.project,
                 zone=self.zone,
                 resource=disk_name,
-                body={'permissions': self.DISK_PERMISSIONS}
+                body={'permissions': self.disk_permissions}
             ).execute()
             granted = result.get('permissions', [])
-            return [p for p in self.DISK_PERMISSIONS if p not in granted]
+            return [p for p in self.disk_permissions if p not in granted]
         except HttpError:
             # If we can't test disk permissions (e.g., disk not found
             # during restore), skip and let execution validate
@@ -185,7 +193,7 @@ class IAMPermissionsValidator(BaseValidator):
                 )
 
             # All checked permissions granted
-            total_checked = len(granted_instance) + len(self.DISK_PERMISSIONS) - len(missing_disk)
+            total_checked = len(granted_instance) + len(self.disk_permissions) - len(missing_disk)
             return ValidationResult(
                 validator_name=self.name,
                 passed=True,
@@ -230,7 +238,7 @@ class IAMPermissionsValidator(BaseValidator):
                         passed=False,
                         message="Permission denied",
                         details={
-                            "missing": self.INSTANCE_PERMISSIONS + self.DISK_PERMISSIONS,
+                            "missing": self.INSTANCE_PERMISSIONS + self.disk_permissions,
                             "required_roles": [
                                 "roles/compute.instanceAdmin.v1"
                             ],
