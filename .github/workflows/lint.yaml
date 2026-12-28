@@ -2,7 +2,7 @@ name: Lint
 on:
   push:
 env:
-  PIPENV_VENV_IN_PROJECT: enabled
+  PIPENV_VENV_IN_PROJECT: "1"
 permissions:
   contents: read
 

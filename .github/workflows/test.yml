@@ -3,7 +3,7 @@ on:
   pull_request:
   push:
 env:
-  PIPENV_VENV_IN_PROJECT: enabled
+  PIPENV_VENV_IN_PROJECT: "1"
 permissions:
   contents: read
 
@@ -29,7 +29,7 @@ jobs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: ./.venv
-        key: test-${{ runner.os }}-python-${{ steps.setup-python.outputs.python-version }}-pipenv-${{ hashFiles('Pipfile.lock') }}
+        key: test-venv-${{ runner.os }}-python-${{ steps.setup-python.outputs.python-version }}-pipenv-${{ hashFiles('Pipfile.lock') }}
 
     - name: Install dependencies
       if: steps.cache-pipenv.outputs.cache-hit != 'true'
