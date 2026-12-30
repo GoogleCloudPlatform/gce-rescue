@@ -14,7 +14,7 @@
 #     errors, and those are the recovered ones.
 category: network
 os: linux
-fix_guidance: "From rescue mode, inspect the network config on the mounted disk (/mnt/sysroot/etc/netplan/, /mnt/sysroot/etc/network/interfaces, /mnt/sysroot/etc/sysconfig/network-scripts/ or NetworkManager system-connections) and revert the most recent change"
+fix_guidance: "From rescue mode, inspect the network config on the mounted disk (/mnt/sysroot/etc/netplan/, /mnt/sysroot/etc/network/interfaces, /mnt/sysroot/etc/sysconfig/network-scripts/ or NetworkManager system-connections) and revert the most recent change. On Ubuntu/Debian also check the netplan generator exists (/mnt/sysroot/lib/systemd/system-generators/netplan, from the netplan.io package) - without it /etc/netplan/*.yaml files are never applied and systemd-networkd never configures the NIC"
 auto_repair: false
 
 patterns:
@@ -60,6 +60,38 @@ patterns:
       - "The network-online wait timed out but boot continued - this is usually an unmanaged or secondary NIC that never reports 'configured', not a network outage"
       - "If units that depend on network-online.target misbehaved, check which interface held up the wait: networkctl list on the running VM"
       - "To silence it for an intentionally unmanaged interface, mark it Unmanaged in networkd/netplan or drop the wait-online dependency"
+
+  # ERROR, not warning (contrast network_wait_online_timeout above): with
+  # TimeoutStartSec=infinity the wait never ends, network-online.target is
+  # never reached, and ssh / google-guest-agent / serial-getty never start.
+  # The spinner line is the only console evidence. Minutes-elapsed +
+  # 'no limit' keeps a healthy slow boot (seconds) and a finite timeout
+  # ('/ 2min') out; survives_boot_success stays false, so a boot that does
+  # finish still suppresses it.
+  - name: network_wait_online_hung
+    severity: error
+    description: "Boot is blocked indefinitely waiting for the network to be configured"
+    regex:
+      # Full description, unit-name, and 80-column truncated forms
+      # ('A start job is running for…to be Configured (2min / no limit)').
+      - 'A start job is running for[^\n]*(?:systemd-networkd-wait-online(?:\.service)?|Wait for Network to be Configured|…[^\n]*\bConfigured)\s*\((?:\d+h\s*)?\d+min(?:\s*\d+s)?\s*/\s*no limit\)'
+    fixes:
+      - "The VM has no working network configuration - check that the primary interface is managed: on Ubuntu/Debian, /etc/netplan/*.yaml needs the netplan generator (/mnt/sysroot/lib/systemd/system-generators/netplan, from the netplan.io package) or systemd-networkd never configures the NIC"
+      - "From rescue mode, inspect /mnt/sysroot/etc/netplan/ (or network/interfaces, sysconfig/network-scripts, NetworkManager system-connections) and revert the most recent change"
+      - "If the interface is intentionally unmanaged, bound the wait instead: set TimeoutStartSec on systemd-networkd-wait-online.service"
+
+  # Exhausted retries (not one transient failure) to the metadata server:
+  # 169.254.169.254 is intercepted by the hypervisor, so 'network is
+  # unreachable' there means the guest kernel has no route/IP on the
+  # primary NIC - VPC firewall rules cannot cause it.
+  - name: network_metadata_unreachable
+    severity: error
+    description: "Metadata server unreachable after exhausted retries (no route on the primary NIC)"
+    regex:
+      - 'Exhausted \d+ retry attempts to connect to MDS[^\n]*169\.254\.169\.254:80: connect: network is unreachable'
+    fixes:
+      - "The guest has no working IP/route on its primary interface - check the network config on the mounted disk (/mnt/sysroot/etc/netplan/ on Ubuntu/Debian; a missing netplan.io package leaves *.yaml files that nothing applies)"
+      - "Revert the most recent network config change from rescue mode, then restore the VM"
 
   - name: network_dhcp_failure
     severity: error
