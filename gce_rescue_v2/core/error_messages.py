@@ -273,6 +273,26 @@ TRUSTED_IMAGE_BLOCKED = ErrorSuggestion(
     ]
 )
 
+RESCUE_IMAGE_FIRMWARE = ErrorSuggestion(
+    message="Compute Engine refused the rescue disk: its UEFI setting is not"
+            " the one of the VM",
+    causes=[
+        "The VM boots with BIOS (its boot disk has no UEFI_COMPATIBLE feature),"
+        " but the rescue image is a UEFI image, like the default one",
+        "Or the VM boots with UEFI, but --rescue-image is a BIOS image",
+    ],
+    suggestions=[
+        "For a BIOS VM, use --rescue-image with an image without the"
+        " UEFI_COMPATIBLE guest OS feature; for a UEFI VM, one with it",
+        "'gcloud compute images describe IMAGE' lists the guestOsFeatures of"
+        " an image",
+    ],
+    commands=[
+        "gce-rescue rescue {vm_name} --zone={zone} --project={project}"
+        " --rescue-image=projects/IMAGE_PROJECT/global/images/IMAGE",
+    ]
+)
+
 DISK_DELETE_FAILED = ErrorSuggestion(
     message="Failed to delete disk",
     causes=[
@@ -461,6 +481,10 @@ def get_error_suggestion(error_msg: str, operation: str = None) -> Optional[Erro
     # which a trustedImageProjects violation can otherwise be mistaken for).
     if 'trustedimageprojects' in error_lower or 'trusted image' in error_lower:
         return TRUSTED_IMAGE_BLOCKED
+
+    # Rescue image with another firmware setting than the VM
+    if 'uefi setting must be the same' in error_lower:
+        return RESCUE_IMAGE_FIRMWARE
 
     # Insufficient OAuth scopes (check before generic permission errors)
     if 'insufficient authentication scopes' in error_lower or 'insufficientpermissions' in error_lower:

@@ -15,7 +15,9 @@ from unittest import mock
 
 import pytest
 
-from .simulated_gce import BOOT_DISK, PROJECT, ZONE, ApiError, SimulatedGCE
+from .simulated_gce import (
+    BIOS_IMAGE, BOOT_DISK, PROJECT, ZONE, ApiError, SimulatedGCE,
+)
 
 METADATA = {'startup-script': 'echo mine', 'owner': 'me'}
 
@@ -1128,3 +1130,71 @@ def test_old_errors_after_a_clean_reboot(gce):
     assert gce.run('repair', '--quiet') == 0
     assert '[SSH]' in gce.output
     assert gce.calls == []
+
+
+# --- firmware of the VM and of the rescue image -----------------------------
+
+def image_flag(name):
+    return f'--rescue-image=projects/{PROJECT}/global/images/{name}'
+
+
+@pytest.mark.parametrize('command', ['rescue', 'repair'])
+@pytest.mark.parametrize('uefi, flags, needed', [
+    (False, [], 'without'),
+    (False, [image_flag('uefi-image')], 'without'),
+    (True, [image_flag(BIOS_IMAGE)], 'with'),
+], ids=['bios-default', 'bios-uefi-image', 'uefi-bios-image'])
+def test_image_with_other_firmware_changes_nothing(
+        gce, command, uefi, flags, needed):
+    gce.set_firmware(uefi)
+    gce.console_fault = FSTAB_TIMEOUT
+    gce.reboot()
+    before = gce.vm_state()
+
+    assert gce.run(command, '--quiet', *flags) == 1
+
+    assert gce.calls == []
+    assert gce.vm_state() == before
+    assert f'Use an image {needed} the UEFI_COMPATIBLE' in gce.output
+    assert f'gce-rescue {command} ' in gce.output
+
+
+@pytest.mark.parametrize('command', ['rescue', 'repair'])
+@pytest.mark.parametrize('uefi, flags', [
+    (True, []),
+    (True, [image_flag('uefi-image')]),
+    (False, [image_flag(BIOS_IMAGE)]),
+], ids=['uefi-default', 'uefi-uefi-image', 'bios-bios-image'])
+def test_image_with_same_firmware_is_used(gce, command, uefi, flags):
+    gce.set_firmware(uefi)
+    gce.console_fault = FSTAB_TIMEOUT
+    gce.reboot()
+
+    assert gce.run(command, '--quiet', *flags) == 0
+
+
+@pytest.mark.parametrize('command', ['rescue', 'repair'])
+def test_unknown_firmware_gets_the_advice_when_the_disk_is_refused(
+        gce, command):
+    """The boot disk of a VM from an older image lists no features."""
+    gce.set_firmware(False, listed=False)
+    gce.console_fault = FSTAB_TIMEOUT
+    gce.reboot()
+    before = gce.vm_state()
+
+    assert gce.run(command, '--quiet') == 1
+
+    assert 'attach' not in ' '.join(gce.calls).replace('attach boot-disk', '')
+    assert 'For a BIOS VM, use --rescue-image with an image without' in gce.output
+    assert gce.vm_state() == before
+
+    if command == 'rescue':
+        assert gce.run(command, '--quiet', image_flag(BIOS_IMAGE)) == 0
+
+
+def test_repair_without_rescue_disk_does_not_check_the_image(gce):
+    """The larger machine type for a memory kill needs no rescue disk."""
+    gce.set_firmware(False)
+    gce.serial = OUT_OF_MEMORY
+
+    assert gce.run('repair', '--quiet', '--machine-type=e2-medium') == 0

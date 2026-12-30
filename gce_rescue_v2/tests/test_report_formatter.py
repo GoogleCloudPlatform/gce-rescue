@@ -505,12 +505,12 @@ class TestAutoRepairSuggestion:
             'diagnosis_status': 'boot_errors_detected',
             'boot_errors': [
                 {
-                    'category': 'machine_id',
+                    'category': 'lvm',
                     'severity': 'critical',
-                    'description': 'machine-id is missing',
-                    'detected_pattern': 'machine_id pattern',
-                    'suggested_fixes': ['Regenerate machine-id'],
-                    'context_lines': ['machine_id error'],
+                    'description': 'volume group not found',
+                    'detected_pattern': 'lvm pattern',
+                    'suggested_fixes': ['Activate the volume group'],
+                    'context_lines': ['lvm error'],
                     'matched_line_index': 0,
                 }
             ],
