@@ -100,7 +100,10 @@ class Disk:
                           else partition)})
         if boot_mode:
             env['BOOT_MODE'] = boot_mode
-        proc = subprocess.run([shutil.which('bash'), '-c', HARNESS + script],
+        # From a file: bash on Windows cuts off a long '-c' argument.
+        path = self.work / 'fix.sh'
+        path.write_bytes((HARNESS + script).encode())
+        proc = subprocess.run([shutil.which('bash'), path.as_posix()],
                               env=env, capture_output=True, text=True,
                               timeout=60)
         [result] = re.findall(r'^GCE-REPAIR-RESULT:(.*)$', proc.stderr, re.M)

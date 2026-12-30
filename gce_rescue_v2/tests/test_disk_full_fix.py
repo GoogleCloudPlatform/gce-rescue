@@ -79,7 +79,10 @@ def repair(tmp_path):
                'GROW_RC': str(grow), 'FSCK_RC': str(fsck),
                'RESIZE_RCS': resize, 'XFS_RC': str(xfs),
                'MOUNTED': 'yes' if mounted else 'no'}
-        proc = subprocess.run([shutil.which('bash'), '-c', HARNESS + script],
+        # From a file: bash on Windows cuts off a long '-c' argument.
+        path = tmp_path / 'fix.sh'
+        path.write_bytes((HARNESS + script).encode())
+        proc = subprocess.run([shutil.which('bash'), path.as_posix()],
                               env=env, capture_output=True, text=True,
                               timeout=60)
         [result] = re.findall(r'^GCE-REPAIR-RESULT:(.*)$', proc.stderr, re.M)
