@@ -39,6 +39,7 @@ FIX_LABELS = {
     'fstab': 'Fix fstab',
     'filesystem': 'Fix filesystem',
     'disk_full': 'Fix disk full',
+    'machine_id': 'Fix machine ID',
     'initramfs': 'Rebuild initramfs',
     'selinux': 'Fix SELinux',
     'grub': 'Fix GRUB',
@@ -1488,6 +1489,7 @@ def handle_repair(args: argparse.Namespace) -> int:
             'filesystem': 'Repair filesystem errors (fsck before mount)',
             'disk_full': disk_full_desc,
             'fstab': 'Fix /etc/fstab (comment out invalid entries)',
+            'machine_id': 'Regenerate /etc/machine-id',
             'initramfs': 'Rebuild the initramfs for the installed kernel',
             'selinux': ('Repair the SELinux policy or schedule a full '
                         'relabel'),

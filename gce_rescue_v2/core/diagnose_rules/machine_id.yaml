@@ -2,10 +2,14 @@
 # into dbus/systemd unit failures. Boot usually continues with a
 # transient ID, so on a healthy completed boot these findings are
 # cleared by boot-success suppression (no survives_boot_success).
+# "System cannot boot" is what systemd prints when the file is missing and the
+# root filesystem is still read-only, as it usually is at that point; despite
+# the text, systemd goes on (src/shared/machine-id-setup.c, src/core/main.c).
 category: machine_id
 os: linux
 fix_guidance: "chroot into /mnt/sysroot and regenerate the machine ID: rm -f /etc/machine-id && systemd-machine-id-setup (also remove /var/lib/dbus/machine-id if it is a stale copy)"
-auto_repair: false
+# Automated repair: startup_scripts/fixes/machine_id_fix.sh
+auto_repair: true
 
 patterns:
   - name: machine_id_missing
@@ -14,6 +18,8 @@ patterns:
     regex:
       - 'Failed to (?:read|open) [^\n]{0,60}machine.id'
       - 'Could not get machine ID'
+      - 'System cannot boot: Missing /etc/machine-id'
+      - 'Cannot open /etc/machine-id'
     fixes:
       - "Regenerate from rescue mode: sudo chroot /mnt/sysroot, then rm -f /etc/machine-id && systemd-machine-id-setup"
       - "If /var/lib/dbus/machine-id exists as a stale copy, remove it too and let dbus recreate the symlink"
