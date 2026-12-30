@@ -43,6 +43,7 @@ from ..core.diagnosis import (
     oom_kills_only_memcg,
 )
 from ..core.fix_catalog import (
+    BOOT_HINT_PATTERNS, GRUB_EFI_GRUBENV_PATTERN,
     INITRAMFS_REBUILD_PATTERNS, SUPPORTED_FIX_CATEGORIES,
     grub_findings_only_missing_initrd, selinux_findings_only_relabel,
 )
@@ -581,6 +582,8 @@ class RepairOrchestrator:
         seen = set()
         for err in diagnosis.get('boot_errors', []):
             cat = err.get('category', '')
+            if err.get('name') == GRUB_EFI_GRUBENV_PATTERN:
+                continue  # GRUB itself is intact
             if cat in SUPPORTED_FIX_CATEGORIES and cat not in seen:
                 seen.add(cat)
                 categories.append(cat)
@@ -658,6 +661,8 @@ class RepairOrchestrator:
         seen = set()
         for err in diagnosis.get('boot_errors', []):
             cat = err.get('category', '')
+            if err.get('name') in BOOT_HINT_PATTERNS:
+                continue  # explains a failure, is none itself
             if cat not in SUPPORTED_FIX_CATEGORIES and cat not in seen:
                 seen.add(cat)
                 categories.append(cat)
@@ -2128,7 +2133,11 @@ class RepairOrchestrator:
             sys.stdout.write("\r" + " " * 60 + "\r")
             sys.stdout.flush()
 
-            if diagnosis.diagnosis_status == 'healthy':
+            # Hints do not show that the boot failed.
+            errors = [e for e in diagnosis.boot_errors
+                      if e.name not in BOOT_HINT_PATTERNS]
+            if (diagnosis.diagnosis_status == 'healthy'
+                    or (diagnosis.boot_errors and not errors)):
                 if not boot_completed:
                     self._log_debug("Boot completion could not be confirmed")
                     return {'verified': None, 'errors': []}
@@ -2137,7 +2146,7 @@ class RepairOrchestrator:
             elif diagnosis.diagnosis_status == 'boot_errors_detected':
                 error_descs = [
                     f"{e.category}: {e.description}"
-                    for e in diagnosis.boot_errors if not e.earlier_boot
+                    for e in errors if not e.earlier_boot
                 ]
                 if not error_descs:
                     if diagnosis.latest_boot == 'completed':

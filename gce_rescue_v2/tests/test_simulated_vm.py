@@ -1087,6 +1087,46 @@ def test_boot_without_any_result(gce):
     assert gce.calls == []
 
 
+NO_GRUBENV = "error: file `/EFI/redhat/grubenv' not found.\n"
+DEBUG_BOOT = BOOT.replace('-cloud-amd64', '-1.el9.x86_64+debug')
+
+
+def test_repair_waits_for_the_result_of_a_debug_kernel(gce):
+    """That a debug kernel booted does not say whether the boot failed."""
+    gce.console_fault = FSTAB_TIMEOUT
+    gce.serial = DEBUG_BOOT
+    gce.print_later(100, FSTAB_TIMEOUT)
+    assert gce.run('repair', '--quiet') == 0
+    assert 'has not finished yet' in gce.output
+    assert plain(gce.calls) == RESCUE_CALLS + RESTORE_CALLS
+
+
+@pytest.mark.parametrize('end,message', [
+    ('[    1.000000] systemd[1]: Detected KVM.\n',
+     'Boot could not be confirmed'),
+    (BOOTED, 'VM is booting normally'),
+], ids=['unfinished', 'finished'])
+@pytest.mark.parametrize('boot', [BOOT, NO_GRUBENV + DEBUG_BOOT])
+def test_debug_kernel_is_no_failed_boot_check(gce, boot, end, message):
+    """The boot after the machine type change decides, not the kernel."""
+    gce.serial = OUT_OF_MEMORY
+    gce.print_later(45, boot + end)
+    assert gce.run(*OOM_REPAIR) == 0
+    assert boot in gce.serial
+    assert message in gce.output
+
+
+@pytest.mark.parametrize('boot', [
+    BOOT, DEBUG_BOOT, NO_GRUBENV + BOOT, NO_GRUBENV + DEBUG_BOOT])
+def test_relabel_on_a_debug_kernel_is_left_alone(gce, boot):
+    gce.serial = boot + ('*** Warning -- SELinux targeted policy relabel is '
+                         'required.\n')
+    assert gce.run('repair', '--quiet') == 0
+    assert 'A relabel is in progress' in gce.output
+    assert 'rescue mode' not in gce.output
+    assert gce.calls == []
+
+
 def test_start_of_the_boot_no_longer_on_the_console(gce):
     gce.serial = 'vm-1 kernel: some later message\n' * 5
     assert gce.run('repair', '--quiet') == 0
