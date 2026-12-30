@@ -15,6 +15,7 @@ from unittest import mock
 
 import pytest
 
+from . import simulated_gce
 from .simulated_gce import (
     BIOS_IMAGE, BOOT_DISK, PROJECT, ZONE, ApiError, SimulatedGCE,
 )
@@ -665,6 +666,120 @@ def test_unfinished_machine_type_change_without_capacity(out_of_memory):
     gce.fail('start')
     assert gce.run(*OOM_REPAIR) == 1
     assert gce.vm_state() == before
+
+
+CPU_QUOTA = "Quota 'CPUS' exceeded. Limit: 24.0 in region us-central1."
+RUNNING_ORIGINAL = ('Instance [vm-1] is running with its original machine '
+                    'type e2-small.')
+
+
+def test_refused_machine_type_change(out_of_memory):
+    gce = out_of_memory
+    before = gce.vm_state()
+    gce.fail('setMachineType', message=CPU_QUOTA)
+    assert gce.run(*OOM_REPAIR) == 1
+    assert CPU_QUOTA in gce.output
+    assert RUNNING_ORIGINAL in gce.output
+    assert gce.vm_state() == before
+
+
+def test_refused_machine_type_change_and_no_restart(out_of_memory):
+    """The message says that the VM is stopped, why, and how to start it."""
+    gce = out_of_memory
+    gce.fail('setMachineType', message=CPU_QUOTA)
+    gce.fail('start', message='The zone has no capacity')
+    assert gce.run(*OOM_REPAIR) == 1
+    assert gce.vm['status'] == 'TERMINATED'
+    assert CPU_QUOTA in gce.output
+    assert ('could not be started again: Failed to start VM: The zone has no '
+            'capacity') in gce.output
+    assert ('Instance [vm-1] is stopped with its original machine type '
+            'e2-small.') in gce.output
+    assert 'gcloud compute instances start vm-1' in gce.output
+
+
+def test_cpu_quota_error_at_start(out_of_memory):
+    gce = out_of_memory
+    before = gce.vm_state()
+    gce.fail('start', message=CPU_QUOTA)
+    assert gce.run(*OOM_REPAIR) == 1
+    assert CPU_QUOTA in gce.output
+    assert 'Failed to start VM: quota exceeded' in gce.output
+    assert 'disk' not in gce.output
+    assert RUNNING_ORIGINAL in gce.output
+    assert gce.vm_state() == before
+
+
+def test_change_that_finishes_at_the_time_limit(out_of_memory, monkeypatch):
+    """The last poll is too early, but the VM already has the new type."""
+    gce = out_of_memory
+    expected = dict(gce.vm_state(), machineType='e2-medium')
+    monkeypatch.setitem(simulated_gce._DURATION, 'setMachineType', 301)
+    gce.run(*OOM_REPAIR)
+    assert 'Machine type changed e2-small -> e2-medium' in gce.output
+    assert gce.vm_state() == expected
+
+
+def test_change_that_finishes_after_the_time_limit(out_of_memory, monkeypatch):
+    """It finishes while the VM is started again with its old type."""
+    gce = out_of_memory
+    expected = dict(gce.vm_state(), machineType='e2-medium')
+    monkeypatch.setitem(simulated_gce._DURATION, 'setMachineType', 305)
+    assert gce.run(*OOM_REPAIR) == 1
+    assert 'Timeout waiting for machine type change' in gce.output
+    assert ('Instance [vm-1] is running with the new machine type '
+            'e2-medium.') in gce.output
+    assert gce.vm_state() == expected
+
+
+def test_vm_still_stopping_after_a_failed_start(out_of_memory):
+    """The original type is set back once the VM has stopped."""
+    gce = out_of_memory
+    before = gce.vm_state()
+    gce.fail('start')
+    gce.stopping_after_failed_start = 20
+    assert gce.run(*OOM_REPAIR) == 1
+    assert RUNNING_ORIGINAL in gce.output
+    assert gce.vm_state() == before
+
+
+def _custom_vm():
+    gce = SimulatedGCE(machine_type='e2-custom-2-6144')
+    gce.console_fault = OUT_OF_MEMORY
+    gce.reboot()
+    return gce
+
+
+def test_change_to_a_custom_machine_type():
+    gce = _custom_vm()
+    expected = dict(gce.vm_state(), machineType='e2-custom-2-10240')
+    with gce.active():
+        gce.run('repair', '--quiet', '--machine-type=e2-custom-2-10240')
+    assert 'has no more memory' not in gce.output
+    assert gce.vm_state() == expected
+
+
+def test_smaller_type_for_a_custom_vm_gets_a_warning():
+    gce = _custom_vm()
+    with gce.active():
+        gce.run(*OOM_REPAIR)
+    assert ('e2-medium (4 GB) has no more memory than e2-custom-2-6144 '
+            '(6 GB)') in gce.output
+
+
+def test_custom_vm_without_permission_to_look_up_its_type():
+    gce = _custom_vm()
+    gce.denied.add('compute.machineTypes.get')
+    with gce.active():
+        gce.run(*OOM_REPAIR)
+    assert gce.vm['machineType'].endswith('e2-medium')
+
+
+@pytest.mark.parametrize('name', ['e2-huge', 'E2_huge', 'e2/huge'])
+def test_unknown_machine_type_changes_nothing(out_of_memory, name):
+    assert out_of_memory.run('repair', '--quiet', f'--machine-type={name}') == 1
+    assert f'Machine type {name} is not available' in out_of_memory.output
+    assert out_of_memory.calls == []
 
 
 def test_vm_started_by_hand_after_an_interrupted_change(out_of_memory):
