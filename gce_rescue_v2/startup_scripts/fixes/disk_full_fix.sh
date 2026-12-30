@@ -11,6 +11,11 @@
 #
 # The boot disk was already enlarged when this runs, so a partition or
 # filesystem that could not be expanded is reported as FAILED.
+#
+# When the rescue OS has no xfs_growfs, the target's own is run through the
+# shared chroot helper (fixes/lib/chroot.sh), which the composer inlines
+# because of this line:
+# gce-rescue-requires: chroot
 
 # === GCE-REPAIR-PREMOUNT-BEGIN ===
 DISK_FULL_PART_EXPANDED=false
@@ -165,8 +170,10 @@ elif [ "${DISK_FULL_PART_EXPANDED:-false}" = "true" ]; then
             xfs_growfs "$SYSROOT" 2>&1 | tee -a "$LOGFILE"
             xfs_rc=${PIPESTATUS[0]}
         elif [ -x "$SYSROOT/usr/sbin/xfs_growfs" ] || [ -x "$SYSROOT/sbin/xfs_growfs" ]; then
-            chroot "$SYSROOT" xfs_growfs / 2>&1 | tee -a "$LOGFILE"
+            chroot_enter --no-dns
+            chroot_exec xfs_growfs / 2>&1 | tee -a "$LOGFILE"
             xfs_rc=${PIPESTATUS[0]}
+            chroot_leave
         fi
         if [ $xfs_rc -eq 0 ]; then
             new_size=$(df -h "$SYSROOT" 2>/dev/null | tail -1 | awk '{print $2}')
