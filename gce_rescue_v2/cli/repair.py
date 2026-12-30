@@ -144,7 +144,10 @@ def _show_boot_verification(boot_verified: Optional[bool],
         print("Consider using rescue mode for manual investigation:")
         print(f"  $ gce-rescue rescue {vm_name} --zone={zone}"
               f" --project={project}")
-    # If None, skip silently (couldn't verify)
+    else:
+        print(f"{warning_prefix()} Boot could not be confirmed. Check the serial console:")
+        print(f"  $ gcloud compute instances get-serial-port-output {vm_name}"
+              f" --zone={zone} --project={project}")
 
 
 def _show_no_change_outcomes(result: Dict[str, Any],
