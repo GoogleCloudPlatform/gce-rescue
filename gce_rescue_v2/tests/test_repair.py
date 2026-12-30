@@ -258,8 +258,8 @@ class TestFixExecutionOrdering:
     def test_execution_order_constant(self):
         """filesystem first, disk_full before fstab, selinux before grub, plus windows_boot_manager."""
         assert FIX_EXECUTION_ORDER == [
-            'filesystem', 'disk_full', 'fstab', 'initramfs', 'selinux', 'grub',
-            'windows_boot_manager',
+            'filesystem', 'disk_full', 'fstab', 'machine_id', 'initramfs',
+            'selinux', 'grub', 'windows_boot_manager',
         ]
 
     def test_categories_sorted_into_execution_order(self):
@@ -1911,7 +1911,7 @@ class TestSupportedCategories:
     def test_supported_set_is_exactly_the_shipped_scripts(self):
         """The full auto-repairable set — update when a new fix script lands."""
         assert SUPPORTED_FIX_CATEGORIES == {
-            'fstab', 'grub', 'disk_full', 'initramfs', 'selinux',
+            'fstab', 'grub', 'disk_full', 'initramfs', 'machine_id', 'selinux',
             'windows_boot_manager',
         }
 

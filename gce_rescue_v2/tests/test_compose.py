@@ -384,7 +384,8 @@ class TestCustomFixScript:
         'path', sorted(BUNDLED_FIXES_DIR.glob('*.sh')), ids=lambda p: p.name)
     def test_built_in_fix_ends_with_success(self, path):
         """Its exit code counts when it is used as --fix-script."""
-        assert path.read_text(encoding='utf-8').rstrip().endswith('|| true')
+        script = path.read_text(encoding='utf-8').rstrip()
+        assert script.endswith(('|| true', '|| true\nfi'))
 
 
 # Minimal stand-in for rescue_mount_windows.ps1: mount + marker + trailing
