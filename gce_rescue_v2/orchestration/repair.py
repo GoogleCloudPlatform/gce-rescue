@@ -8,6 +8,7 @@ Supported fix categories (filesystem/initramfs/grub scripts land with this
 change):
     - fstab: Comments out invalid UUID/device/label entries
     - filesystem: Repairs the filesystem (fsck) before the mount attempt
+    - machine_id: Regenerates a missing or invalid /etc/machine-id
     - initramfs: Rebuilds the initramfs inside the target chroot
     - selinux: Schedules a full relabel, switches SELINUXTYPE= to the
       installed policy or reinstalls a missing one, removes an autorelabel
@@ -157,16 +158,18 @@ def systemd_device_unit_to_fstab_target(unit: str) -> Optional[str]:
 #   2. disk_full — expand partition/filesystem and reclaim space before
 #      later fixes (initramfs, grub) write new files to the boot disk.
 #   3. fstab — mount-config edits on the now-clean filesystem.
-#   4. initramfs — rebuild the initrd after config changes.
-#   5. selinux — a relabel only matters once the disk mounts and the kernel
+#   4. machine_id — before the repairs that run kernel and GRUB tools, which
+#      read /etc/machine-id.
+#   5. initramfs — rebuild the initrd after config changes.
+#   6. selinux — a relabel only matters once the disk mounts and the kernel
 #      boots, so it follows the disk, filesystem and initramfs fixes.
-#   6. grub — last on Linux, because GRUB config regeneration must see the
+#   7. grub — last on Linux, because GRUB config regeneration must see the
 #      rebuilt initrd to reference the correct images.
-#   7. windows_boot_manager — Windows BCD rebuild via windows_bcd_fix.ps1.
+#   8. windows_boot_manager — Windows BCD rebuild via windows_bcd_fix.ps1.
 # Categories not listed here keep their diagnosis order, after the known ones.
 FIX_EXECUTION_ORDER = [
-    'filesystem', 'disk_full', 'fstab', 'initramfs', 'selinux', 'grub',
-    'windows_boot_manager',
+    'filesystem', 'disk_full', 'fstab', 'machine_id', 'initramfs', 'selinux',
+    'grub', 'windows_boot_manager',
 ]
 
 # Explicit script filename overrides for categories whose fix script does not
@@ -566,8 +569,8 @@ class RepairOrchestrator:
         """Return list of categories from diagnosis that have fix scripts.
 
         The list is sorted into FIX_EXECUTION_ORDER (filesystem, disk_full,
-        fstab, initramfs, selinux, grub) so fix scripts always compose in
-        dependency order; unknown categories keep their diagnosis order
+        fstab, machine_id, initramfs, selinux, grub) so fix scripts always
+        compose in dependency order; unknown categories keep their diagnosis order
         after the known ones.
         filesystem is excluded when its findings only name non-boot devices
         (see _filesystem_errors_on_boot_disk); initramfs is excluded when a
