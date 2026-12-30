@@ -1,7 +1,9 @@
 """Unit tests for SetMachineTypeOperation."""
 
-from unittest.mock import ANY, Mock
+from unittest.mock import ANY, Mock, patch
 from uuid import UUID
+
+import pytest
 
 from gce_rescue_v2.operations import SetMachineTypeOperation
 
@@ -122,6 +124,21 @@ class TestSetMachineTypeOperation:
 
         assert success is False
         self.instances.setMachineType.assert_not_called()
+
+    @pytest.mark.parametrize('last,expected', [
+        ('TERMINATED', True), ('RUNNING', False)])
+    def test_rollback_waits_for_a_changing_vm(self, last, expected):
+        self.instances.get.return_value.execute.side_effect = [
+            {'status': status, 'machineType': TYPE_URL + 'e2-medium'}
+            for status in ('PROVISIONING', 'STOPPING', 'STOPPING', last)]
+
+        with patch('time.sleep'):
+            success = self.operation.rollback({
+                'vm_name': 'test-vm', 'previous_machine_type': 'e2-small',
+            })
+
+        assert success is expected
+        assert self.instances.setMachineType.called is expected
 
     def test_rollback_reports_failed_operation(self):
         self._vm(machine_type='e2-medium')
