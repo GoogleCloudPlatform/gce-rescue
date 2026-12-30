@@ -865,12 +865,13 @@ def _run_oom_after_repair(result: Dict[str, Any], args: argparse.Namespace,
     return code
 
 
-def _org_policy_blocks_rescue(args: argparse.Namespace, compute, vm,
-                              project: str) -> bool:
-    """Pre-flight: print the error and return True if the rescue image is blocked.
+def _rescue_image_unusable(args: argparse.Namespace, compute, vm,
+                           project: str, session_id: str, mode: str) -> bool:
+    """Pre-flight: print the error and return True if the image cannot be used.
 
-    Catches constraints/compute.trustedImageProjects BEFORE stopping the VM
-    (zero downtime). Fails open if the policy can't be read. Issue #122.
+    Catches constraints/compute.trustedImageProjects (issue #122) and an image
+    with another firmware setting than the VM (issue #364) BEFORE stopping the
+    VM (zero downtime). Fails open if the policy or the image can't be read.
     Only called on paths that need a rescue disk; skipped without VM info.
     """
     if not vm:
@@ -885,6 +886,14 @@ def _org_policy_blocks_rescue(args: argparse.Namespace, compute, vm,
     )
     if policy_err:
         print(f"{error_prefix()} {policy_err}", file=sys.stderr)
+        return True
+    firmware_err = _preflight.check_rescue_image_firmware(
+        compute, vm, project, args.zone, args.instance_name,
+        session_id=session_id, command='repair', mode=mode,
+        rescue_image_url=getattr(args, 'rescue_image', None),
+    )
+    if firmware_err:
+        print(f"{error_prefix()} {firmware_err}", file=sys.stderr)
         return True
     return False
 
@@ -1189,7 +1198,7 @@ def handle_repair(args: argparse.Namespace) -> int:
 
     # Custom fix script (--fix-script): skip diagnosis, run the supplied fix
     if config.fix_script:
-        if _org_policy_blocks_rescue(args, compute, vm, project):
+        if _rescue_image_unusable(args, compute, vm, project, session_id, mode):
             return 1
         return _run_custom_fix_script(args, orchestrator, project,
                                       config.fix_script, local_ssds=local_ssds)
@@ -1239,7 +1248,8 @@ def handle_repair(args: argparse.Namespace) -> int:
 
     if fixable and not orchestrator.validate_rescue_permissions():
         return 1
-    if fixable and _org_policy_blocks_rescue(args, compute, vm, project):
+    if fixable and _rescue_image_unusable(args, compute, vm, project,
+                                          session_id, mode):
         return 1
 
     oom, oom_exit = _prepare_oom_repair(
