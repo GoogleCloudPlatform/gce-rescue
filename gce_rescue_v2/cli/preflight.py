@@ -223,14 +223,19 @@ def check_image_org_policy(compute, project, image_project, command='rescue',
     lp = resp.get('listPolicy', {})
     img = f'projects/{image_project}'
     allowed = lp.get('allowedValues')
-    denied = lp.get('deniedValues')
+    # 'is:projects/X' means the same as 'projects/X'.
+    denied = [v.removeprefix('is:') for v in lp.get('deniedValues') or []]
+    if allowed is not None:
+        # A project in both lists is denied.
+        allowed = [v for v in (a.removeprefix('is:') for a in allowed)
+                   if v not in denied]
 
     blocked = False
     if lp.get('allValues') == 'DENY':
         blocked = True
     elif allowed is not None:
         blocked = img not in allowed
-    elif denied is not None:
+    else:
         blocked = img in denied
     # allValues == ALLOW or no list -> nothing blocked
 
