@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 from googleapiclient.errors import HttpError
 
 from ..core.config import RestoreConfig, build_user_agent
+from ..utils.command_result import PREFLIGHT, current_result
 from ..utils.os_detection import detect_os_type, detect_architecture, detect_os_flavor
 from ..utils.snapshots import find_safety_snapshots
 from ..validators import (
@@ -234,6 +235,8 @@ class RestoreOrchestrator:
         import sys
         import time
 
+        # The stream of the command: it can outlive the redirect in main().
+        stdout = sys.stdout
         dots = ['.  ', '.. ', '...']
         idx = 0
 
@@ -252,8 +255,8 @@ class RestoreOrchestrator:
                     phases_str = dots[idx]
 
             line = f"\r ({current_step}/{self._total_steps}) [{phases_str}"
-            sys.stdout.write(line)
-            sys.stdout.flush()
+            stdout.write(line)
+            stdout.flush()
             idx = (idx + 1) % len(dots)
             time.sleep(0.4)
 
@@ -310,6 +313,11 @@ class RestoreOrchestrator:
         """Log error message."""
         if self.logger:
             self.logger.error(message)
+
+    def _log_failure(self, message: str, step: Optional[str] = None):
+        """Log the reason why the command fails, and keep it for the result."""
+        self._log_error(message)
+        current_result().record_error(message, step)
 
     def _rollback_label(self, operation_name: str) -> str:
         """User-Agent for rolling back one operation of this restore.
@@ -780,7 +788,7 @@ class RestoreOrchestrator:
                     f"failed: {e}")
                 return True
             self._finish_progress(False)
-            self._log_error(f"Unexpected error during restore: {str(e)}")
+            self._log_failure(f"Unexpected error during restore: {str(e)}")
             self._rollback()
             return False
 
@@ -906,7 +914,7 @@ class RestoreOrchestrator:
                 project=self.project, zone=self.zone, instance=self.vm_name
             ).execute()
         except HttpError as e:
-            self._log_error(f"Could not read instance [{self.vm_name}]: {e}")
+            self._log_failure(f"Could not read instance [{self.vm_name}]: {e}", PREFLIGHT)
             return False
         rescue_attachment = None
         for disk in vm.get('disks', []):
@@ -924,11 +932,11 @@ class RestoreOrchestrator:
                 and not (rescue_attachment.get('boot') is True
                          and checker.is_rescue_disk(self.rescue_disk_name))):
             flags = f"--zone={self.zone} --project={self.project}"
-            self._log_error(
+            self._log_failure(
                 f"Cannot resume: disk [{self.rescue_disk_name}] named as the "
                 f"rescue disk in the interrupted run is not the rescue disk "
                 f"attached to instance [{self.vm_name}] as its boot disk. "
-                f"Nothing was changed.")
+                f"Nothing was changed.", PREFLIGHT)
             self._log_error("Check the instance and its disks:")
             self._log_error(
                 f"  $ gcloud compute instances describe {self.vm_name} {flags}")
@@ -955,10 +963,10 @@ class RestoreOrchestrator:
             return True
 
         flags = f"--zone={self.zone} --project={self.project}"
-        self._log_error(
+        self._log_failure(
             f"Cannot resume: gce-rescue could not confirm that boot disk "
             f"[{self.original_disk_name}] named in the interrupted run belongs "
-            f"to instance [{self.vm_name}]. Nothing was changed.")
+            f"to instance [{self.vm_name}]. Nothing was changed.", PREFLIGHT)
         self._log_error("Check the instance and its disks:")
         self._log_error(f"  $ gcloud compute instances describe {self.vm_name} {flags}")
         self._log_error("If that disk is this instance's boot disk, re-attach it yourself:")
