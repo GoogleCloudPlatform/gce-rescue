@@ -127,6 +127,16 @@ def test_failed_step_of_repair(run, gce):
     assert document['failedStep'] == 'Start VM'
 
 
+@pytest.mark.parametrize('command', ['rescue', 'repair'])
+def test_step_that_finishes_after_the_time_limit(run, gce, command):
+    broken(gce, FSTAB_TIMEOUT)
+    gce.delay('detach boot-disk', 400)
+    code, document = run(command, '--quiet')
+    assert code == 1
+    assert document['error'] == 'Timeout waiting for disk detach operation'
+    assert document['failedStep'] == 'Detach Boot Disk'
+
+
 def test_failed_step_is_not_hidden_by_a_failed_snapshot(run, gce):
     """A rescue goes on without a snapshot: that is not why it fails."""
     gce.snapshot_status = 'FAILED'
