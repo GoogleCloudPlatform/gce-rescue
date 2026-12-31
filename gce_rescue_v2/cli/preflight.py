@@ -1,6 +1,7 @@
 """Pre-flight validation helpers for CLI commands."""
 
 import sys
+from pathlib import Path
 from typing import Optional
 
 
@@ -120,6 +121,29 @@ _DEFAULT_IMAGE_PROJECTS = {
 }
 
 TRUSTED_IMAGE_CONSTRAINT = 'constraints/compute.trustedImageProjects'
+
+
+def check_fix_script_os(vm_info, fix_script: Optional[str]) -> Optional[str]:
+    """Pre-flight: is the --fix-script file made for the OS of the VM?
+
+    Only the suffix is checked: .sh is for Linux, .ps1 for Windows, any other
+    name is accepted. Used by both handle_rescue and handle_repair.
+
+    Returns:
+        An error message, None if the script can be used.
+    """
+    from ..utils.os_detection import detect_os_type
+    script_os = {'.sh': 'linux', '.ps1': 'windows'}.get(
+        Path(fix_script or '').suffix.lower())
+    vm_os = detect_os_type(vm_info)
+    if script_os in (None, vm_os):
+        return None
+    return (
+        f"--fix-script OS mismatch: VM is {vm_os}, but {fix_script} is for"
+        f" {script_os}.\n"
+        "      Use a bash script (.sh) for Linux and a PowerShell script"
+        " (.ps1) for Windows."
+    )
 
 
 def resolve_rescue_image_project(vm_info, rescue_image_url=None) -> str:

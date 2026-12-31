@@ -43,6 +43,7 @@ from ..core.diagnosis import (
     oom_kills_only_memcg,
 )
 from ..core.fix_catalog import (
+    BOOT_HINT_PATTERNS, GRUB_EFI_GRUBENV_PATTERN,
     INITRAMFS_REBUILD_PATTERNS, SUPPORTED_FIX_CATEGORIES,
     grub_findings_only_missing_initrd, selinux_findings_only_relabel,
 )
@@ -55,15 +56,13 @@ from ..operations import (
 )
 from ..utils.colors import green, red
 from ..utils.snapshots import find_safety_snapshots
-from ..utils.os_detection import (
-    detect_boot_mode, detect_os_flavor, managed_by_mig,
-)
+from ..utils.os_detection import detect_boot_mode, detect_os_flavor
 # Composition helpers shared with the rescue orchestrator (re-exported here
 # for backward compatibility; RESCUE_COMPLETE_MARKER is the marker used by
 # the rescue startup script).
 from .compose import (
-    RESCUE_COMPLETE_MARKER, compose_startup_script, is_safe_repair_target,
-    strip_shebang,
+    REPAIR_RESULT_MARKER, RESCUE_COMPLETE_MARKER, compose_startup_script,
+    is_safe_repair_target, strip_shebang,
 )
 from .checkpoint import CheckpointManager
 from .rescue import RescueOrchestrator
@@ -71,7 +70,6 @@ from .restore import RestoreOrchestrator
 
 # Marker prefixes emitted by fix scripts to serial console
 REPAIR_LINE_MARKER = 'GCE-REPAIR-LINE:'
-REPAIR_RESULT_MARKER = 'GCE-REPAIR-RESULT:'
 
 # systemd device units on the console, e.g. 'dev-sdc.device' or
 # 'dev-disk-by\x2duuid-<uuid>.device' (escaped form, before decoding).
@@ -581,6 +579,8 @@ class RepairOrchestrator:
         seen = set()
         for err in diagnosis.get('boot_errors', []):
             cat = err.get('category', '')
+            if err.get('name') == GRUB_EFI_GRUBENV_PATTERN:
+                continue  # GRUB itself is intact
             if cat in SUPPORTED_FIX_CATEGORIES and cat not in seen:
                 seen.add(cat)
                 categories.append(cat)
@@ -627,11 +627,11 @@ class RepairOrchestrator:
             self._log_debug(
                 "disk_full excluded from repair because resize_disk_gb=0"
             )
-        if ('fstab' in categories and 'initramfs' in categories
+        if ('fstab' in categories and len(categories) > 1
                 and not self._extract_fstab_targets(diagnosis)):
             # fstab_fix.sh only comments out entries named in the findings;
-            # with none it does nothing, so it must not block the initramfs
-            # repair (seen live: a shutdown-time 'mount: ...' line on SLES).
+            # with none it does nothing, so it must not block the other
+            # repairs (seen live: a shutdown-time 'mount: ...' line on SLES).
             categories.remove('fstab')
             self._log_debug(
                 "fstab findings name no fstab entry; excluded so the other "
@@ -658,6 +658,8 @@ class RepairOrchestrator:
         seen = set()
         for err in diagnosis.get('boot_errors', []):
             cat = err.get('category', '')
+            if err.get('name') in BOOT_HINT_PATTERNS:
+                continue  # explains a failure, is none itself
             if cat not in SUPPORTED_FIX_CATEGORIES and cat not in seen:
                 seen.add(cat)
                 categories.append(cat)
@@ -769,8 +771,7 @@ class RepairOrchestrator:
         Returns None when the machine type repair applies: the diagnosis
         has an oom finding, the latest boot has a kill, at least one kill
         in that boot was VM-wide (not a memory cgroup hitting its own
-        limit), no managed instance group would revert the change from
-        its template, and Compute Engine supports the change for this VM.
+        limit), and Compute Engine supports the change for this VM.
 
         Kills stay in the serial buffer across reboots, so only the latest
         boot is looked at, the same as the check after the change
@@ -779,12 +780,6 @@ class RepairOrchestrator:
         if not any(e.get('category') == 'oom'
                    for e in diagnosis.get('boot_errors', [])):
             return "no out-of-memory kill was detected"
-        if managed_by_mig(self._vm_info or {}):
-            return (
-                "the VM belongs to a managed instance group, which recreates "
-                "it from its instance template; change the machine type in "
-                "the template instead"
-            )
         compute = self._create_tracked_client(self._ua('oom-serial'))
         serial_output = compute.instances().getSerialPortOutput(
             project=self.project, zone=self.zone, instance=self.vm_name
@@ -1163,8 +1158,14 @@ class RepairOrchestrator:
                 # rescue command's messaging (#133). Category floors can raise
                 # the timeout, so the number tells the user what was tried.
                 vr = getattr(rescue, 'verification_result', None)
-                if vr and vr.details and vr.details.get('timed_out'):
-                    secs = vr.details.get('timeout_seconds')
+                details = (vr.details if vr else None) or {}
+                mount_error = details.get('console_error')
+                if mount_error:
+                    self._log_error(
+                        f"The affected disk was not mounted: {mount_error}"
+                    )
+                elif details.get('timed_out'):
+                    secs = details.get('timeout_seconds')
                     self._log_error(
                         f"Startup verification timed out after {secs}s. "
                         "The disk may not have mounted."
@@ -1182,11 +1183,12 @@ class RepairOrchestrator:
                     )
                 for fix_line in repair_results.get('fix_lines', []):
                     self._log_error(f"  {fix_line}")
-                self._log_error(
-                    "A long-running fix (fsck, initramfs rebuild) may still "
-                    "be executing - check the serial console before "
-                    "restoring, or the restore can interrupt it mid-write."
-                )
+                if not mount_error:
+                    self._log_error(
+                        "A long-running fix (fsck, initramfs rebuild) may "
+                        "still be executing - check the serial console before "
+                        "restoring, or the restore can interrupt it mid-write."
+                    )
                 self._log_error(
                     "VM is in rescue mode for manual investigation."
                 )
@@ -2128,7 +2130,11 @@ class RepairOrchestrator:
             sys.stdout.write("\r" + " " * 60 + "\r")
             sys.stdout.flush()
 
-            if diagnosis.diagnosis_status == 'healthy':
+            # Hints do not show that the boot failed.
+            errors = [e for e in diagnosis.boot_errors
+                      if e.name not in BOOT_HINT_PATTERNS]
+            if (diagnosis.diagnosis_status == 'healthy'
+                    or (diagnosis.boot_errors and not errors)):
                 if not boot_completed:
                     self._log_debug("Boot completion could not be confirmed")
                     return {'verified': None, 'errors': []}
@@ -2137,7 +2143,7 @@ class RepairOrchestrator:
             elif diagnosis.diagnosis_status == 'boot_errors_detected':
                 error_descs = [
                     f"{e.category}: {e.description}"
-                    for e in diagnosis.boot_errors if not e.earlier_boot
+                    for e in errors if not e.earlier_boot
                 ]
                 if not error_descs:
                     if diagnosis.latest_boot == 'completed':

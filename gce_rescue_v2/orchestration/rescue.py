@@ -16,12 +16,14 @@ from typing import List, Optional
 
 from ..core.config import RescueConfig, OS_TYPE_WINDOWS, OS_TYPE_LINUX, build_user_agent
 from .compose import (
-    compose_startup_script, compose_startup_script_windows, strip_shebang,
+    FIXES_ENDED_MARKER, REPAIR_RESULT_MARKER, compose_startup_script,
+    compose_startup_script_windows, strip_shebang,
 )
 from ..utils.os_detection import (
     detect_os_type, get_os_display_name, detect_architecture, ARCH_ARM64,
     get_rescue_disk_type, detect_os_flavor, detect_boot_mode
 )
+from ..utils.safe_text import safe_text
 from ..validators import (
     ValidationRunner,
     CredentialsValidator,
@@ -181,6 +183,14 @@ class RescueOrchestrator:
         # Verification status (set after startup verification)
         self.verification_succeeded = None
         self.verification_result = None  # Full OperationResult (timeout details, etc.)
+        # Why the affected disk could not be mounted, None if it was mounted
+        # or if that is not known (timeout)
+        self.mount_error = None
+        # How the custom fix script ended: 'completed', 'failed' (the reason
+        # is in fix_script_error) or 'unknown'. None if it did not run or
+        # may still be running.
+        self.fix_script_status = None
+        self.fix_script_error = None
 
         # Snapshot name (None if there is no usable snapshot)
         self.snapshot_name = None
@@ -641,7 +651,8 @@ class RescueOrchestrator:
         Execute the rescue workflow.
 
         Returns:
-            True if rescue succeeded, False if failed
+            True if the VM is in rescue mode, False if failed. mount_error
+            and fix_script_status say what happened inside the rescue VM.
         """
 
         self._log_debug(f"Rescuing instance '{self.vm_name}'...")
@@ -1136,7 +1147,10 @@ class RescueOrchestrator:
                 )
                 self.verification_succeeded = result.success
                 self.verification_result = result
-                # Don't fail on verification timeout - continue
+                self.mount_error = (result.details or {}).get('console_error')
+                if self.config.fix_script and result.success:
+                    self._read_fix_script_result()
+                # The VM is in rescue mode, so don't roll back - continue
                 # Update checkpoint (final step)
                 self.checkpoint_manager.update_checkpoint(
                     step=9, operation_name="Verify Startup",
@@ -1148,7 +1162,7 @@ class RescueOrchestrator:
 
             # Success! Clear checkpoint
             self.checkpoint_manager.clear_checkpoint()
-            self._finish_progress(True)
+            self._finish_progress(not self.mount_error)
             return True
 
         except KeyboardInterrupt:
@@ -1164,6 +1178,37 @@ class RescueOrchestrator:
             self._log_error(f"Unexpected error during rescue: {str(e)}")
             self._rollback()
             return False
+
+    def _read_fix_script_result(self):
+        """Look on the serial console how the custom fix script ended.
+
+        The completion signal only says that it ended, and can arrive before
+        the last lines of the console do. Nothing on the console is from an
+        earlier rescue: it is wiped when the VM is stopped.
+        """
+        self.fix_script_status = 'unknown'
+        compute = self._create_tracked_compute(self._ua('vm-verify-startup'))
+        failed_marker = f'{REPAIR_RESULT_MARKER}FAILED:'
+        for delay in (0, 5, 5):
+            time.sleep(delay)
+            try:
+                console = compute.instances().getSerialPortOutput(
+                    project=self.project, zone=self.zone,
+                    instance=self.vm_name
+                ).execute().get('contents', '')
+            except Exception as e:
+                self._log_debug(f"Could not read the serial console: {e}")
+                continue
+            errors = [line.partition(failed_marker)[2].strip()
+                      for line in console.splitlines()
+                      if failed_marker in line]
+            if errors:
+                self.fix_script_status = 'failed'
+                self.fix_script_error = safe_text('; '.join(errors))
+                return
+            if FIXES_ENDED_MARKER in console:
+                self.fix_script_status = 'completed'
+                return
 
     def _verify_resumed_disks(self) -> bool:
         """Check the disks named in the checkpoint before resuming.
@@ -1396,6 +1441,7 @@ class RescueOrchestrator:
                             repair_targets=None,
                             os_flavor=self.os_flavor or 'unknown',
                             boot_mode=self.boot_mode or 'unknown',
+                            custom=True,
                         )
                 return script
 
@@ -1546,6 +1592,9 @@ fi
 
     def _rollback(self):
         """Rollback all operations."""
+        if not self.rollback_handler.wait_for_late_step(
+                self.state_tracker, self.operations_map):
+            return
         if self._resume_from_step:
             self.rollback_from_checkpoint = True
             self._log_error("")

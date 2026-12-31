@@ -20,6 +20,7 @@ STARTUP_FAILURE_MARKERS = (
     'ERROR: All mount attempts failed',
     'ERROR: Disk not found after 5 minutes',
     'ERROR: No supported filesystem found!',
+    'ERROR: Affected disk not found after',  # Windows
 )
 
 
@@ -56,7 +57,10 @@ class VerifyStartupOperation(BaseOperation):
                 this session's verification.
 
         Returns:
-            OperationResult with success=True if marker found, False if timeout
+            OperationResult with success=True if marker found. If not, the
+            details tell a failure from a timeout: 'console_error' is what
+            the startup script reported, 'timed_out' is True when it
+            reported nothing in time.
         """
 
         self._log_debug(f"Executing {self.name} for {vm_name}")
@@ -157,6 +161,8 @@ class VerifyStartupOperation(BaseOperation):
                             self._log_debug(
                                 f"Startup script failed: {failure_marker!r}"
                             )
+                            line = contents[contents.rfind(failure_marker):]
+                            line = line.splitlines()[0]
                             return OperationResult(
                                 operation_name=self.name,
                                 success=False,
@@ -164,7 +170,9 @@ class VerifyStartupOperation(BaseOperation):
                                 error=(
                                     f"Startup script reported a terminal "
                                     f"failure: {failure_marker}"
-                                )
+                                ),
+                                details={'console_error': safe_text(
+                                    line.partition('ERROR: ')[2].strip())}
                             )
 
                     # Log progress
