@@ -5329,6 +5329,111 @@ class TestNetworkBootDetection:
         assert severities.get('network_unit_failed') == 'error'
         assert 'network_wait_online_timeout' not in severities
 
+    def test_wait_online_hung_truncated_spinner_detected(self):
+        serial = (
+            "[    0.000000] Linux version 6.8.0-31-generic\n"
+            "[***] (2 of 2) A start job is running for\u2026to be "
+            "Configured (2min / no limit)\n"
+        )
+        result = analyze_serial_output(serial, 'test-vm', 'zone-a',
+                                       'TERMINATED')
+        severities = {e.name: e.severity for e in result.boot_errors}
+        assert severities.get('network_wait_online_hung') == 'error'
+        assert 'network_wait_online_timeout' not in severities
+
+    def test_wait_online_hung_long_elapsed_detected(self):
+        serial = (
+            "[    0.000000] Linux version 6.8.0-31-generic\n"
+            "A start job is running for systemd-networkd-wait-online"
+            ".service (31min 21s / no limit)\n"
+        )
+        result = analyze_serial_output(serial, 'test-vm', 'zone-a',
+                                       'TERMINATED')
+        names = [e.name for e in result.boot_errors]
+        assert 'network_wait_online_hung' in names
+
+
+    def test_wait_online_hung_ubuntu_job_form_detected(self):
+        serial = (
+            "[    0.000000] Linux version 6.8.0-31-generic\n"
+            "Job systemd-networkd-wait-online.se\u2026start "
+            "running (1min 1s / no limit)\n"
+        )
+        result = analyze_serial_output(serial, 'test-vm', 'zone-a',
+            'TERMINATED')
+        names = [e.name for e in result.boot_errors]
+        assert 'network_wait_online_hung' in names
+
+    def test_wait_online_seconds_elapsed_not_hung(self):
+        serial = (
+            "[    0.000000] Linux version 6.8.0-31-generic\n"
+            "A start job is running for Wait for Network to be "
+            "Configured (45s / no limit)\n"
+        )
+        result = analyze_serial_output(serial, 'test-vm', 'zone-a',
+                                       'TERMINATED')
+        names = [e.name for e in result.boot_errors]
+        assert 'network_wait_online_hung' not in names
+
+    def test_wait_online_finite_limit_not_hung(self):
+        serial = (
+            "[    0.000000] Linux version 6.8.0-31-generic\n"
+            "A start job is running for Wait for Network to be "
+            "Configured (2min 5s / 5min)\n"
+        )
+        result = analyze_serial_output(serial, 'test-vm', 'zone-a',
+                                       'TERMINATED')
+        names = [e.name for e in result.boot_errors]
+        assert 'network_wait_online_hung' not in names
+
+    def test_unrelated_unit_no_limit_not_network(self):
+        serial = (
+            "[    0.000000] Linux version 6.8.0-31-generic\n"
+            "A start job is running for Hold until boot process "
+            "finishes up (2min / no limit)\n"
+        )
+        result = analyze_serial_output(serial, 'test-vm', 'zone-a',
+                                       'TERMINATED')
+        categories = {e.category for e in result.boot_errors}
+        assert 'network' not in categories
+
+    def test_metadata_unreachable_exhausted_detected(self):
+        serial = (
+            "[    0.000000] Linux version 6.8.0-31-generic\n"
+            "google-guest-agent[812]: Exhausted 10 retry attempts to "
+            "connect to MDS. Last error: Get "
+            "http://169.254.169.254:80: connect: network is "
+            "unreachable\n"
+        )
+        result = analyze_serial_output(serial, 'test-vm', 'zone-a',
+                                       'TERMINATED')
+        names = [e.name for e in result.boot_errors]
+        assert 'network_metadata_unreachable' in names
+
+    def test_single_metadata_unreachable_not_detected(self):
+        serial = (
+            "[    0.000000] Linux version 6.8.0-31-generic\n"
+            "curl: (7) Failed to connect to 169.254.169.254 port 80: "
+            "connect: network is unreachable\n"
+        )
+        result = analyze_serial_output(serial, 'test-vm', 'zone-a',
+                                       'TERMINATED')
+        names = [e.name for e in result.boot_errors]
+        assert 'network_metadata_unreachable' not in names
+
+    def test_wait_online_hung_cleared_by_boot_success(self):
+        serial = (
+            "[    0.000000] Linux version 6.8.0-31-generic\n"
+            "[***] (2 of 2) A start job is running for\u2026to be "
+            "Configured (2min / no limit)\n"
+            "[  142.512345] systemd[1]: Startup finished in 4.2s "
+            "(kernel) + 138.1s (userspace) = 142.3s.\n"
+            "ubuntu login: \n"
+        )
+        data = _diagnose(serial)
+        assert data['diagnosis_status'] == 'healthy'
+        assert data['boot_errors'] == []
+
     def test_benign_unit_failures_do_not_fire_network(self):
         """The healthy-noise units (apt-daily, motd-news style) must not
         match the unit-bound network regexes."""
