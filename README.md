@@ -234,6 +234,7 @@ gcloud projects add-iam-policy-binding PROJECT_ID \
 | `compute.projects.get` | x | x | x | x |
 | `compute.instances.get` | x | x | x | x |
 | `compute.instances.getSerialPortOutput` | x | x | x | |
+| `compute.instances.listReferrers` | | x† | x† | |
 | `compute.instances.stop` | | x | x | x |
 | `compute.instances.start` | | x | x | x |
 | `compute.instances.attachDisk` | | x | x | x |
@@ -250,6 +251,8 @@ gcloud projects add-iam-policy-binding PROJECT_ID \
 | `compute.snapshots.delete` | | x* | x* | |
 
 \* Skippable with `--no-snapshot`, except for filesystem and disk-full repairs
+
+† Only for a VM that was created by a managed instance group
 
 </details>
 

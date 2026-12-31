@@ -361,6 +361,7 @@ class BaseOperation(ABC):
             if self._wait_for_operation(operation):
                 print("Disk attached!")
         """
+        self._last_operation_error = None
         operation_name = operation.get('name')
         if not operation_name:
             self._log_debug("No operation name found, assuming synchronous completion")
@@ -405,3 +406,36 @@ class BaseOperation(ABC):
 
             # Wait before polling again
             time.sleep(2)
+
+    def _wait_for_disk(self, operation: dict, vm_name: str, device_name: str,
+                       attached: bool) -> Optional[bool]:
+        """
+        Wait until a disk is attached to the VM, or detached from it.
+
+        When the time is up, the disks of the VM are read, because the
+        operation may have ended without being seen.
+
+        Args:
+            operation: The operation response of the attach or detach
+            vm_name: Name of the VM
+            device_name: Device name of the disk
+            attached: Whether the operation attaches the disk
+
+        Returns:
+            True if the change was made, False if the operation failed, None
+            if it still runs
+        """
+        if self._wait_for_operation(operation):
+            return True
+        if self._last_operation_error:
+            return False
+        try:
+            vm = self.compute.instances().get(
+                project=self.project, zone=self.zone, instance=vm_name
+            ).execute()
+            found = any(disk.get('deviceName') == device_name
+                        for disk in vm.get('disks', []))
+        except Exception as e:
+            self._log_debug(f"Error reading the disks of the VM: {e}")
+            return None
+        return True if found == attached else None
