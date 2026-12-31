@@ -54,15 +54,20 @@ def detect_os_type(vm: Dict[str, Any]) -> str:
     3. Boot disk source image - Check if image name contains 'windows'
     """
 
+    # A data disk does not tell which OS the VM boots. All disks are only
+    # checked when none is marked as the boot disk.
+    disks = vm.get('disks', [])
+    disks = [disk for disk in disks if disk.get('boot')] or disks
+
     # Method 1: Check guestOsFeatures (most reliable)
-    for disk in vm.get('disks', []):
+    for disk in disks:
         guest_features = disk.get('guestOsFeatures', [])
         for feature in guest_features:
             if feature.get('type') == 'WINDOWS':
                 return OS_TYPE_WINDOWS
 
     # Method 2: Check disk licenses
-    for disk in vm.get('disks', []):
+    for disk in disks:
         licenses = disk.get('licenses', [])
         for license_url in licenses:
             if 'windows' in license_url.lower():
