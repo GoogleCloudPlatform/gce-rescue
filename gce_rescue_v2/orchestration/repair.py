@@ -8,6 +8,7 @@ Supported fix categories (filesystem/initramfs/grub scripts land with this
 change):
     - fstab: Comments out invalid UUID/device/label entries
     - filesystem: Repairs the filesystem (fsck) before the mount attempt
+    - machine_id: Regenerates a missing or invalid /etc/machine-id
     - initramfs: Rebuilds the initramfs inside the target chroot
     - selinux: Schedules a full relabel, switches SELINUXTYPE= to the
       installed policy or reinstalls a missing one, removes an autorelabel
@@ -157,16 +158,18 @@ def systemd_device_unit_to_fstab_target(unit: str) -> Optional[str]:
 #   2. disk_full — expand partition/filesystem and reclaim space before
 #      later fixes (initramfs, grub) write new files to the boot disk.
 #   3. fstab — mount-config edits on the now-clean filesystem.
-#   4. initramfs — rebuild the initrd after config changes.
-#   5. selinux — a relabel only matters once the disk mounts and the kernel
+#   4. machine_id — before the repairs that run kernel and GRUB tools, which
+#      read /etc/machine-id.
+#   5. initramfs — rebuild the initrd after config changes.
+#   6. selinux — a relabel only matters once the disk mounts and the kernel
 #      boots, so it follows the disk, filesystem and initramfs fixes.
-#   6. grub — last on Linux, because GRUB config regeneration must see the
+#   7. grub — last on Linux, because GRUB config regeneration must see the
 #      rebuilt initrd to reference the correct images.
-#   7. windows_boot_manager — Windows BCD rebuild via windows_bcd_fix.ps1.
+#   8. windows_boot_manager — Windows BCD rebuild via windows_bcd_fix.ps1.
 # Categories not listed here keep their diagnosis order, after the known ones.
 FIX_EXECUTION_ORDER = [
-    'filesystem', 'disk_full', 'fstab', 'initramfs', 'selinux', 'grub',
-    'windows_boot_manager',
+    'filesystem', 'disk_full', 'fstab', 'machine_id', 'initramfs', 'selinux',
+    'grub', 'windows_boot_manager',
 ]
 
 # Explicit script filename overrides for categories whose fix script does not
@@ -202,6 +205,9 @@ SNAPSHOT_REQUIRED_CATEGORIES = {
 # lacks the disk driver looks "healthy" for the first three minutes. The
 # wait ends early as soon as the boot reaches userspace.
 INITRAMFS_BOOT_WAIT_SECONDS = 270
+
+# A missing systemd device can take 90 seconds to fail on a normal boot.
+BOOT_WAIT_SECONDS = 150
 
 # Post-restore boot check after an SELinux repair: a scheduled relabel
 # (/.autorelabel) runs before the boot reaches userspace, rewrites the label
@@ -563,8 +569,8 @@ class RepairOrchestrator:
         """Return list of categories from diagnosis that have fix scripts.
 
         The list is sorted into FIX_EXECUTION_ORDER (filesystem, disk_full,
-        fstab, initramfs, selinux, grub) so fix scripts always compose in
-        dependency order; unknown categories keep their diagnosis order
+        fstab, machine_id, initramfs, selinux, grub) so fix scripts always
+        compose in dependency order; unknown categories keep their diagnosis order
         after the known ones.
         filesystem is excluded when its findings only name non-boot devices
         (see _filesystem_errors_on_boot_disk); initramfs is excluded when a
@@ -2038,7 +2044,6 @@ class RepairOrchestrator:
         """
         from ..core.diagnosis import analyze_serial_output, latest_boot_completed
 
-        BOOT_WAIT_SECONDS = 45
         POLL_SECONDS = 15
         deadline = max(
             [BOOT_WAIT_SECONDS]
@@ -2083,7 +2088,9 @@ class RepairOrchestrator:
             serial_output = ''
             waited = 0
             while True:
-                step = min(POLL_SECONDS, deadline - waited)
+                step = min(
+                    45 if waited == 0 else POLL_SECONDS, deadline - waited
+                )
                 for i in range(step):
                     sys.stdout.write(
                         f"\rVerifying boot (waiting {deadline - waited - i}s "
@@ -2092,19 +2099,15 @@ class RepairOrchestrator:
                     sys.stdout.flush()
                     time.sleep(1)
                 waited += step
-                # The first look happens at the classic 45 s mark so short
-                # waits behave as before; later looks only end the wait early
-                # when the boot has visibly completed on serial port 1.
-                if waited >= deadline:
-                    _, serial_output = _fetch_serial()
+                port1_output, serial_output = _fetch_serial()
+                boot_completed = latest_boot_completed(port1_output)
+                if boot_completed:
+                    self._log_debug(
+                        f"Boot completed after {waited}s; verifying now"
+                    )
                     break
-                if waited >= BOOT_WAIT_SECONDS:
-                    port1_output, serial_output = _fetch_serial()
-                    if latest_boot_completed(port1_output):
-                        self._log_debug(
-                            f"Boot completed after {waited}s; verifying now"
-                        )
-                        break
+                if waited >= deadline:
+                    break
 
             if latest_boot_only:
                 serial_output = latest_boot_output(serial_output)
@@ -2126,6 +2129,9 @@ class RepairOrchestrator:
             sys.stdout.flush()
 
             if diagnosis.diagnosis_status == 'healthy':
+                if not boot_completed:
+                    self._log_debug("Boot completion could not be confirmed")
+                    return {'verified': None, 'errors': []}
                 self._log_debug("Boot verification: VM is booting normally")
                 return {'verified': True, 'errors': []}
             elif diagnosis.diagnosis_status == 'boot_errors_detected':

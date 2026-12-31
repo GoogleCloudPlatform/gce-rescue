@@ -953,10 +953,11 @@ class TestBootVerificationWait:
             .return_value.execute.call_count
         return result, sum(sleeps), fetches
 
-    def test_non_initramfs_waits_45s_once(self):
+    def test_non_initramfs_waits_for_completion(self):
+        from gce_rescue_v2.orchestration.repair import BOOT_WAIT_SECONDS
         result, waited, fetches = self._run([self.HANG], ['fstab'])
-        assert waited == 45 and fetches == 1
-        assert result['verified'] is True
+        assert waited == BOOT_WAIT_SECONDS and fetches > 1
+        assert result['verified'] is None
 
     def test_no_categories_waits_45s_once(self):
         result, waited, fetches = self._run([self.DONE], None)
@@ -975,7 +976,7 @@ class TestBootVerificationWait:
         from gce_rescue_v2.orchestration.repair import INITRAMFS_BOOT_WAIT_SECONDS
         result, waited, fetches = self._run([self.HANG], ['initramfs'])
         assert waited == INITRAMFS_BOOT_WAIT_SECONDS
-        assert result['verified'] is True
+        assert result['verified'] is None
 
     def test_initramfs_stops_early_when_boot_completes(self):
         result, waited, fetches = self._run([self.HANG, self.DONE], ['initramfs'])
