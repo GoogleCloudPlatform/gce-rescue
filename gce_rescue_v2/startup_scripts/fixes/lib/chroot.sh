@@ -16,6 +16,10 @@
 #                             managers can reach their repositories. Returns 1
 #                             when the target root is not mounted; a bind that
 #                             fails is logged, not fatal.
+#   chroot_mount_target DIR   Mount the partition that the target's fstab names
+#                             for DIR (/boot or /boot/efi), looked up only on
+#                             the affected disk. Returns 1 when fstab lists it
+#                             but it could not be mounted.
 #   chroot_exec CMD...        Run CMD inside the target with a clean
 #                             environment; stdout/stderr pass through. Returns
 #                             CMD's exit code.
@@ -31,9 +35,9 @@
 #                             libc is broken); returns 1 if none.
 #   chroot_leave              Undo chroot_enter: put the target's own
 #                             resolv.conf back exactly as it was and unmount,
-#                             in reverse order, only what chroot_enter
-#                             mounted. Safe to call more than once, or without
-#                             chroot_enter.
+#                             in reverse order, only what chroot_enter and
+#                             chroot_mount_target mounted. Safe to call more
+#                             than once, or without chroot_enter.
 #
 # Not nestable: all fixes in one startup script share this state. A
 # chroot_leave undoes everything every earlier chroot_enter set up, so each
@@ -54,6 +58,8 @@ CHROOT_DNS_BACKUP_SUFFIX='.gce-rescue-chroot-backup'
 # copy is recognised later, so changing it orphans copies left by older runs.
 CHROOT_DNS_HEADER='# gce-rescue: temporary DNS settings used during repair; the original is restored afterwards'
 CHROOT_MOUNTED=''
+# Partitions of the target mounted by chroot_mount_target, last one first.
+CHROOT_TARGET_MOUNTS=''
 CHROOT_DNS_STATE=''
 
 chroot_log() {
@@ -182,13 +188,81 @@ chroot_leave() {
     local root dir
     root=$(chroot_target)
     chroot_dns_restore
-    for dir in $CHROOT_MOUNTED; do
+    for dir in $CHROOT_TARGET_MOUNTS $CHROOT_MOUNTED; do
         umount "$root/$dir" 2>/dev/null \
             || umount -l "$root/$dir" 2>/dev/null \
             || chroot_log "WARNING: chroot: could not unmount $root/$dir"
     done
+    CHROOT_TARGET_MOUNTS=''
     CHROOT_MOUNTED=''
     return 0
+}
+
+# Prints the partition of the AFFECTED disk that an fstab spec names, or
+# nothing. Only partitions of /dev/disk/by-id/google-$disk are considered:
+# the rescue disk can carry the same UUIDs/labels when both come from the
+# same image.
+chroot_resolve_spec() {
+    local spec="$1" key="" val="" part num got
+    case "$spec" in
+        UUID=*) key=UUID; val="${spec#UUID=}" ;;
+        LABEL=*) key=LABEL; val="${spec#LABEL=}" ;;
+        PARTUUID=*) key=PARTUUID; val="${spec#PARTUUID=}" ;;
+        PARTLABEL=*) key=PARTLABEL; val="${spec#PARTLABEL=}" ;;
+        /dev/disk/by-uuid/*) key=UUID; val="${spec##*/}" ;;
+        /dev/disk/by-label/*) key=LABEL; val="${spec##*/}" ;;
+        /dev/disk/by-partuuid/*) key=PARTUUID; val="${spec##*/}" ;;
+        /dev/disk/by-partlabel/*) key=PARTLABEL; val="${spec##*/}" ;;
+        /dev/*) key=NUM; num=$(echo "$spec" | grep -oE '[0-9]+$') ;;
+        *) return 1 ;;
+    esac
+    val=$(echo "$val" | tr -d '"' | tr 'A-Z' 'a-z')
+    [ -n "${disk:-}" ] && [ -e "/dev/disk/by-id/google-$disk" ] || return 1
+    for part in $(lsblk -lnpo NAME,TYPE "/dev/disk/by-id/google-$disk" 2>/dev/null \
+            | awk '$2 == "part" {print $1}'); do
+        if [ "$key" = "NUM" ]; then
+            [ -n "$num" ] && echo "$part" | grep -qE "[^0-9]${num}\$" && { echo "$part"; return 0; }
+            continue
+        fi
+        got=$(blkid -o value -s "$key" "$part" 2>/dev/null | tr 'A-Z' 'a-z')
+        if [ -n "$got" ] && [ "$got" = "$val" ]; then
+            echo "$part"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Mounts a target mount point (/boot or /boot/efi) listed in the target's
+# fstab and remembers it for chroot_leave. Returns 0 when it is mounted or
+# not listed, 1 when it is listed but could not be mounted. Not in a
+# subshell: the mount would not be remembered.
+chroot_mount_target() {
+    local mp="$1" root spec fstype dev
+    root=$(chroot_target)
+    mountpoint -q "$root$mp" && return 0
+    read -r spec fstype <<EOF
+$(awk -v mp="$mp" '$1 !~ /^#/ && $2 == mp {print $1, $3; exit}' "$root/etc/fstab" 2>/dev/null)
+EOF
+    [ -z "$spec" ] && return 0
+    dev=$(chroot_resolve_spec "$spec")
+    if [ -z "$dev" ]; then
+        chroot_log "Could not find the partition for $mp ($spec) on the affected disk"
+        return 1
+    fi
+    mkdir -p "$root$mp" 2>/dev/null
+    if [ "$fstype" = "xfs" ]; then
+        mount -o nouuid "$dev" "$root$mp" >> "${LOGFILE:-/dev/null}" 2>&1
+    else
+        mount "$dev" "$root$mp" >> "${LOGFILE:-/dev/null}" 2>&1
+    fi
+    if mountpoint -q "$root$mp"; then
+        CHROOT_TARGET_MOUNTS="${mp#/}${CHROOT_TARGET_MOUNTS:+ $CHROOT_TARGET_MOUNTS}"
+        chroot_log "Mounted $dev ($spec) at $root$mp"
+        return 0
+    fi
+    chroot_log "Failed to mount $dev ($spec) at $root$mp"
+    return 1
 }
 
 # A fixed PATH and C locale make results independent of the startup-script

@@ -79,9 +79,6 @@ SELINUX_CONFIG="/etc/selinux/config"
 SELINUX_AUTORELABEL="/.autorelabel"
 # Time limit (seconds) for one package manager run inside the chroot.
 SELINUX_PKG_TIMEOUT=300
-# Filesystems of the target mounted by this script (/boot, /boot/efi),
-# relative to $SYSROOT, last one first.
-SELINUX_MOUNTS=""
 SELINUX_CHROOT_READY=0
 SELINUX_BOOT_MOUNTED=0
 
@@ -465,69 +462,6 @@ EOF
 # Chroot (the shared helper plus a separate /boot)
 # ---------------------------------------------------------------------------
 
-# Prints the partition of the AFFECTED disk that an fstab spec names, or
-# nothing. Only partitions of /dev/disk/by-id/google-$disk are considered:
-# the rescue disk can carry the same UUIDs/labels when both come from the
-# same image.
-selinux_resolve_spec() {
-    local spec="$1" key="" val="" part num="" got
-    case "$spec" in
-        UUID=*) key=UUID; val="${spec#UUID=}" ;;
-        LABEL=*) key=LABEL; val="${spec#LABEL=}" ;;
-        PARTUUID=*) key=PARTUUID; val="${spec#PARTUUID=}" ;;
-        /dev/disk/by-uuid/*) key=UUID; val="${spec##*/}" ;;
-        /dev/disk/by-label/*) key=LABEL; val="${spec##*/}" ;;
-        /dev/disk/by-partuuid/*) key=PARTUUID; val="${spec##*/}" ;;
-        /dev/*) key=NUM; num=$(echo "$spec" | grep -oE '[0-9]+$') ;;
-        *) return 1 ;;
-    esac
-    val=$(echo "$val" | tr -d '"' | tr 'A-Z' 'a-z')
-    [ -n "${disk:-}" ] && [ -e "/dev/disk/by-id/google-$disk" ] || return 1
-    for part in $(lsblk -lnpo NAME,TYPE "/dev/disk/by-id/google-$disk" 2>/dev/null \
-            | awk '$2 == "part" {print $1}'); do
-        if [ "$key" = "NUM" ]; then
-            [ -n "$num" ] && echo "$part" | grep -qE "[^0-9]${num}\$" \
-                && { echo "$part"; return 0; }
-            continue
-        fi
-        got=$(blkid -o value -s "$key" "$part" 2>/dev/null | tr 'A-Z' 'a-z')
-        if [ -n "$got" ] && [ "$got" = "$val" ]; then
-            echo "$part"
-            return 0
-        fi
-    done
-    return 1
-}
-
-# Mounts /boot or /boot/efi ($1) when the target's fstab lists it as a
-# separate filesystem. Returns 0 when it is mounted or not listed.
-selinux_mount_target() {
-    local mp="$1" spec fstype dev
-    mountpoint -q "$SYSROOT$mp" && return 0
-    read -r spec fstype <<EOF
-$(awk -v mp="$mp" '$1 !~ /^#/ && $2 == mp {print $1, $3; exit}' "$SYSROOT/etc/fstab" 2>/dev/null)
-EOF
-    [ -z "$spec" ] && return 0
-    dev=$(selinux_resolve_spec "$spec")
-    if [ -z "$dev" ]; then
-        log "Could not find the partition for $mp ($spec) on the affected disk"
-        return 1
-    fi
-    mkdir -p "$SYSROOT$mp" 2>/dev/null
-    if [ "$fstype" = "xfs" ]; then
-        mount -o nouuid "$dev" "$SYSROOT$mp" >> "$LOGFILE" 2>&1
-    else
-        mount "$dev" "$SYSROOT$mp" >> "$LOGFILE" 2>&1
-    fi
-    if mountpoint -q "$SYSROOT$mp"; then
-        SELINUX_MOUNTS="${mp#/}${SELINUX_MOUNTS:+ $SELINUX_MOUNTS}"
-        log "Mounted $dev ($spec) at $SYSROOT$mp"
-        return 0
-    fi
-    log "Failed to mount $dev ($spec) at $SYSROOT$mp"
-    return 1
-}
-
 # Enters the chroot and mounts a separate /boot and /boot/efi. The argument
 # goes to chroot_enter: --no-dns when nothing is downloaded. Does nothing
 # when the chroot is already set up. Returns 1 when a separate /boot cannot
@@ -538,9 +472,9 @@ selinux_prepare_chroot() {
         chroot_enter "$@" || return 1
         SELINUX_CHROOT_READY=1
         SELINUX_BOOT_MOUNTED=0
-        if selinux_mount_target /boot; then
+        if chroot_mount_target /boot; then
             SELINUX_BOOT_MOUNTED=1
-            selinux_mount_target /boot/efi || log "WARNING: /boot/efi is not mounted"
+            chroot_mount_target /boot/efi || log "WARNING: /boot/efi is not mounted"
         else
             log "The separate /boot partition is not mounted"
         fi
@@ -548,15 +482,9 @@ selinux_prepare_chroot() {
     [ "$SELINUX_BOOT_MOUNTED" = "1" ]
 }
 
-# Undoes selinux_prepare_chroot: unmounts what this script mounted, then
-# leaves the chroot (bind mounts and the target's resolv.conf).
+# Undoes selinux_prepare_chroot: chroot_leave also unmounts /boot and
+# /boot/efi.
 selinux_release_chroot() {
-    local d
-    for d in $SELINUX_MOUNTS; do
-        umount "$SYSROOT/$d" 2>/dev/null || umount -l "$SYSROOT/$d" 2>/dev/null \
-            || log "Could not unmount $SYSROOT/$d"
-    done
-    SELINUX_MOUNTS=""
     SELINUX_CHROOT_READY=0
     SELINUX_BOOT_MOUNTED=0
     chroot_leave
