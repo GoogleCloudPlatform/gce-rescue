@@ -162,6 +162,9 @@ class SimulatedGCE:
         self.console_fault = ''
         # What the repair script reports once it has run.
         self.fix_line = '[FIXED] fstab: entry'
+        # What the startup script of the rescue VM prints, if not its normal
+        # end. Without GCE-RESCUE-COMPLETE it does not finish.
+        self.startup_output: Optional[str] = None
         self.serial = ''
         self._console_later: List[tuple] = []
         # Firmware of the VM; a new boot disk must have the same setting. None
@@ -487,14 +490,21 @@ class SimulatedGCE:
         """The rescue OS mounts the original disk once it is attached."""
         if self._script_done or not self.in_rescue_mode():
             return
-        script = self.metadata().get('startup-script', '')
+        metadata = self.metadata()
+        script = (metadata.get('startup-script', '')
+                  + metadata.get('windows-startup-script-ps1', ''))
         if 'GCE-RESCUE-COMPLETE' not in script:
             return
         self._script_done = True
+        if self.startup_output is not None:
+            self.serial += self.startup_output
+            return
         if self.console_fault and 'GCE-REPAIR-RESULT' in script:
             self.console_fault = ''
             self.serial += (f'GCE-REPAIR-LINE:{self.fix_line}\n'
                             'GCE-REPAIR-RESULT:SUCCESS:1\n')
+        if '=== Repair fixes completed ===' in script:
+            self.serial += '=== Repair fixes completed ===\n'
         self.serial += 'GCE-RESCUE-COMPLETE\n'
 
     # --- project -----------------------------------------------------------

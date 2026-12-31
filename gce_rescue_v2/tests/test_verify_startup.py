@@ -280,6 +280,25 @@ class TestVerifyStartupOperation:
         # One poll was enough - no timeout wait
         assert self.mock_compute.instances().getSerialPortOutput().execute.call_count == 1
 
+    @pytest.mark.parametrize('line, reason', [
+        ('ERROR: All mount attempts failed', 'All mount attempts failed'),
+        ('ERROR: Disk not found after 5 minutes! Giving up.',
+         'Disk not found after 5 minutes! Giving up.'),
+        ('ERROR: No supported filesystem found!',
+         'No supported filesystem found!'),
+        ('ERROR: Affected disk not found after 60 attempts\x1b[2J',
+         'Affected disk not found after 60 attempts\\x1b[2J'),
+    ])
+    def test_startup_failure_is_passed_on(self, line, reason):
+        """The caller can tell a failure from a timeout, and say why."""
+        serial = self.mock_compute.instances().getSerialPortOutput()
+        serial.execute.return_value = {
+            'contents': f'[10:00:00] {line}\r\n[10:00:00] more\r\n'
+        }
+        result = self.operation.execute(vm_name='test-vm', timeout=1)
+        assert result.success is False
+        assert result.details == {'console_error': reason}
+
     def test_rollback_returns_true(self):
         """Test rollback always returns True (no-op for verification)."""
         # Act

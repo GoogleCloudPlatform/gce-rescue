@@ -1188,6 +1188,11 @@ def handle_repair(args: argparse.Namespace) -> int:
             return _show_repair_results(result, args.instance_name,
                                         zone=args.zone, project=project)
 
+        os_err = _preflight.check_fix_script_os(vm, args.fix_script)
+        if os_err:
+            print(f"{error_prefix()} {os_err}", file=sys.stderr)
+            return 1
+
     # Validate (credentials, IAM, Shielded/Confidential, OS detection)
     spinner = _Spinner("Validating permissions")
     if not debug:

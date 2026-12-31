@@ -62,8 +62,8 @@ from ..utils.os_detection import (
 # for backward compatibility; RESCUE_COMPLETE_MARKER is the marker used by
 # the rescue startup script).
 from .compose import (
-    RESCUE_COMPLETE_MARKER, compose_startup_script, is_safe_repair_target,
-    strip_shebang,
+    REPAIR_RESULT_MARKER, RESCUE_COMPLETE_MARKER, compose_startup_script,
+    is_safe_repair_target, strip_shebang,
 )
 from .checkpoint import CheckpointManager
 from .rescue import RescueOrchestrator
@@ -71,7 +71,6 @@ from .restore import RestoreOrchestrator
 
 # Marker prefixes emitted by fix scripts to serial console
 REPAIR_LINE_MARKER = 'GCE-REPAIR-LINE:'
-REPAIR_RESULT_MARKER = 'GCE-REPAIR-RESULT:'
 
 # systemd device units on the console, e.g. 'dev-sdc.device' or
 # 'dev-disk-by\x2duuid-<uuid>.device' (escaped form, before decoding).
@@ -1163,8 +1162,14 @@ class RepairOrchestrator:
                 # rescue command's messaging (#133). Category floors can raise
                 # the timeout, so the number tells the user what was tried.
                 vr = getattr(rescue, 'verification_result', None)
-                if vr and vr.details and vr.details.get('timed_out'):
-                    secs = vr.details.get('timeout_seconds')
+                details = (vr.details if vr else None) or {}
+                mount_error = details.get('console_error')
+                if mount_error:
+                    self._log_error(
+                        f"The affected disk was not mounted: {mount_error}"
+                    )
+                elif details.get('timed_out'):
+                    secs = details.get('timeout_seconds')
                     self._log_error(
                         f"Startup verification timed out after {secs}s. "
                         "The disk may not have mounted."
@@ -1182,11 +1187,12 @@ class RepairOrchestrator:
                     )
                 for fix_line in repair_results.get('fix_lines', []):
                     self._log_error(f"  {fix_line}")
-                self._log_error(
-                    "A long-running fix (fsck, initramfs rebuild) may still "
-                    "be executing - check the serial console before "
-                    "restoring, or the restore can interrupt it mid-write."
-                )
+                if not mount_error:
+                    self._log_error(
+                        "A long-running fix (fsck, initramfs rebuild) may "
+                        "still be executing - check the serial console before "
+                        "restoring, or the restore can interrupt it mid-write."
+                    )
                 self._log_error(
                     "VM is in rescue mode for manual investigation."
                 )

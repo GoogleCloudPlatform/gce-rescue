@@ -202,4 +202,4 @@ fi # fstab exists guard
 fi # targets guard
 
 # Copy full log (mount + repair) to affected disk so it survives restore
-cp "$LOGFILE" "$SYSROOT/var/log/gce-repair.log" 2>/dev/null
+cp "$LOGFILE" "$SYSROOT/var/log/gce-repair.log" 2>/dev/null || true
