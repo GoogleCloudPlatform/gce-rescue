@@ -205,6 +205,9 @@ SNAPSHOT_REQUIRED_CATEGORIES = {
 # wait ends early as soon as the boot reaches userspace.
 INITRAMFS_BOOT_WAIT_SECONDS = 270
 
+# A missing systemd device can take 90 seconds to fail on a normal boot.
+BOOT_WAIT_SECONDS = 150
+
 # Post-restore boot check after an SELinux repair: a scheduled relabel
 # (/.autorelabel) runs before the boot reaches userspace, rewrites the label
 # of every file (minutes on a 10-50 GB root disk) and then reboots once, so
@@ -2047,7 +2050,6 @@ class RepairOrchestrator:
         """
         from ..core.diagnosis import analyze_serial_output, latest_boot_completed
 
-        BOOT_WAIT_SECONDS = 45
         POLL_SECONDS = 15
         deadline = max(
             [BOOT_WAIT_SECONDS]
@@ -2092,7 +2094,9 @@ class RepairOrchestrator:
             serial_output = ''
             waited = 0
             while True:
-                step = min(POLL_SECONDS, deadline - waited)
+                step = min(
+                    45 if waited == 0 else POLL_SECONDS, deadline - waited
+                )
                 for i in range(step):
                     sys.stdout.write(
                         f"\rVerifying boot (waiting {deadline - waited - i}s "
@@ -2101,19 +2105,15 @@ class RepairOrchestrator:
                     sys.stdout.flush()
                     time.sleep(1)
                 waited += step
-                # The first look happens at the classic 45 s mark so short
-                # waits behave as before; later looks only end the wait early
-                # when the boot has visibly completed on serial port 1.
-                if waited >= deadline:
-                    _, serial_output = _fetch_serial()
+                port1_output, serial_output = _fetch_serial()
+                boot_completed = latest_boot_completed(port1_output)
+                if boot_completed:
+                    self._log_debug(
+                        f"Boot completed after {waited}s; verifying now"
+                    )
                     break
-                if waited >= BOOT_WAIT_SECONDS:
-                    port1_output, serial_output = _fetch_serial()
-                    if latest_boot_completed(port1_output):
-                        self._log_debug(
-                            f"Boot completed after {waited}s; verifying now"
-                        )
-                        break
+                if waited >= deadline:
+                    break
 
             if latest_boot_only:
                 serial_output = latest_boot_output(serial_output)
@@ -2135,6 +2135,9 @@ class RepairOrchestrator:
             sys.stdout.flush()
 
             if diagnosis.diagnosis_status == 'healthy':
+                if not boot_completed:
+                    self._log_debug("Boot completion could not be confirmed")
+                    return {'verified': None, 'errors': []}
                 self._log_debug("Boot verification: VM is booting normally")
                 return {'verified': True, 'errors': []}
             elif diagnosis.diagnosis_status == 'boot_errors_detected':
