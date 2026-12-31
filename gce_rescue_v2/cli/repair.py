@@ -16,7 +16,8 @@ from googleapiclient.errors import HttpError
 from ..core.config import build_user_agent, DEFAULT_DISK_RESIZE_INCREMENT_GB
 from ..core.diagnosis import initramfs_kernel_versions
 from ..core.fix_catalog import (
-    SELINUX_RELABEL_IN_PROGRESS_MESSAGE, selinux_findings_only_relabel,
+    BOOT_HINT_PATTERNS, SELINUX_RELABEL_IN_PROGRESS_MESSAGE,
+    selinux_findings_only_relabel,
 )
 from ..core.machine_types import in_place_change_blocker
 from ..utils.colors import error_prefix, warning_prefix, clear_lines, green, bold
@@ -30,8 +31,8 @@ from .preflight import (
     check_local_ssd_quiet_gate,
 )
 from .checkpoint_ui import (
-    _handle_checkpoint_rollback, _print_quiet_checkpoint_block,
-    _read_vm, _warn_ignored_checkpoint,
+    _handle_checkpoint_rollback, _print_interrupted_restore,
+    _print_quiet_checkpoint_block, _read_vm, _warn_ignored_checkpoint,
 )
 
 # Human-readable labels for fix categories, shared by the repair plan
@@ -40,6 +41,7 @@ FIX_LABELS = {
     'fstab': 'Fix fstab',
     'filesystem': 'Fix filesystem',
     'disk_full': 'Fix disk full',
+    'machine_id': 'Fix machine ID',
     'initramfs': 'Rebuild initramfs',
     'selinux': 'Fix SELinux',
     'grub': 'Fix GRUB',
@@ -149,7 +151,10 @@ def _show_boot_verification(boot_verified: Optional[bool],
         print("Consider using rescue mode for manual investigation:")
         print(f"  $ gce-rescue rescue {vm_name} --zone={zone}"
               f" --project={project}")
-    # If None, skip silently (couldn't verify)
+    else:
+        print(f"{warning_prefix()} Boot could not be confirmed. Check the serial console:")
+        print(f"  $ gcloud compute instances get-serial-port-output {vm_name}"
+              f" --zone={zone} --project={project}")
 
 
 def _show_no_change_outcomes(result: Dict[str, Any],
@@ -509,6 +514,25 @@ def _memory_gb(machine_type: Optional[Dict[str, Any]]) -> str:
     return f"{memory_mb / 1024:g} GB" if memory_mb else "unknown memory"
 
 
+# What a lookup at the Compute Engine API can fail with.
+_LOOKUP_ERRORS = (HttpError, httplib2.HttpLib2Error, GoogleAuthError, OSError)
+
+
+def _lookup_error(exc: Exception) -> str:
+    reason = exc.reason if isinstance(exc, HttpError) else exc
+    return (f"the Compute Engine API lookup failed: "
+            f"{safe_text(str(reason))}")
+
+
+def _look_up_machine_type(oom: Dict[str, Any], machine_type: str,
+                          orchestrator) -> None:
+    """Add a type that the zone's list does not have, such as a custom one."""
+    if machine_type not in oom['machine_types']:
+        found = orchestrator.find_machine_type(machine_type)
+        if found:
+            oom['machine_types'][machine_type] = found
+
+
 def _check_machine_type(oom: Dict[str, Any], machine_type: str, zone: str,
                         project: str) -> Tuple[Optional[str], Optional[str]]:
     """Validate a requested machine type against the zone's types.
@@ -573,14 +597,15 @@ def _prepare_oom_repair(args: argparse.Namespace, orchestrator,
                        f"{missing} (included in "
                        f"roles/compute.instanceAdmin.v1).")
         else:
-            oom = orchestrator.propose_machine_type()
-    except (HttpError, httplib2.HttpLib2Error, GoogleAuthError,
-            OSError) as exc:
+            proposal = orchestrator.propose_machine_type()
+            if config.machine_type:
+                _look_up_machine_type(proposal, config.machine_type,
+                                      orchestrator)
+            oom = proposal
+    except _LOOKUP_ERRORS as exc:
         # These lookups only serve the machine type change, so a failure
         # must not stop the other repairs.
-        reason = exc.reason if isinstance(exc, HttpError) else exc
-        message = (f"[OOM] machine type not changed: the Compute Engine API "
-                   f"lookup failed: {safe_text(str(reason))}")
+        message = f"[OOM] machine type not changed: {_lookup_error(exc)}"
 
     if oom is None:
         if not has_other_fixes:
@@ -621,12 +646,14 @@ def _prepare_oom_repair(args: argparse.Namespace, orchestrator,
     return oom, None
 
 
-def _prompt_machine_type(oom: Dict[str, Any], zone: str, project: str,
-                         advice: List[str]) -> Tuple[Optional[str], int]:
+def _prompt_machine_type(oom: Dict[str, Any], orchestrator, zone: str,
+                         project: str, advice: List[str]
+                         ) -> Tuple[Optional[str], int]:
     """Prompt for the machine type of the oom repair.
 
     Args:
         oom: The machine type repair from _prepare_oom_repair().
+        orchestrator: Looks up a type that is not in the zone's list.
         zone: Zone of the VM.
         project: Project of the VM.
         advice: Lines shown before the question, for a one-time event.
@@ -674,7 +701,11 @@ def _prompt_machine_type(oom: Dict[str, Any], zone: str, project: str,
             print("  Please enter a machine type, or 'n' to skip.")
             lines_printed += 1
             continue
-        error, warning = _check_machine_type(oom, raw, zone, project)
+        try:
+            _look_up_machine_type(oom, raw, orchestrator)
+            error, warning = _check_machine_type(oom, raw, zone, project)
+        except _LOOKUP_ERRORS as exc:
+            error = f"Machine type {raw} not checked: {_lookup_error(exc)}"
         if error:
             print(f"  {error}")
             lines_printed += 1
@@ -719,13 +750,21 @@ def _show_machine_type_results(result: Dict[str, Any], vm_name: str,
     print("", file=sys.stderr)
     print(f"{error_prefix()} Machine type change to {new_type} failed: "
           f"{result.get('error')}", file=sys.stderr)
-    previous_type = result.get('previous_machine_type')
-    if previous_type is None:
-        print("The machine type was not changed.", file=sys.stderr)
-    elif result.get('restored'):
-        print(f"Instance [{vm_name}] runs again with its original machine "
-              f"type {previous_type}.", file=sys.stderr)
-    else:
+    # The change can still finish after the time limit, so this is what the
+    # VM has now, not what the steps above were meant to do.
+    status = result.get('vm_status')
+    current_type = result.get('vm_machine_type')
+    if status and current_type:
+        state = {'RUNNING': 'running', 'TERMINATED': 'stopped'}.get(
+            status, status)
+        kind = 'the new' if current_type == new_type else 'its original'
+        print(f"Instance [{vm_name}] is {state} with {kind} machine type "
+              f"{current_type}.", file=sys.stderr)
+    if status == 'TERMINATED':
+        print("Start it with:", file=sys.stderr)
+        print(f"  $ gcloud compute instances start {vm_name} "
+              f"--zone={zone} --project={project}", file=sys.stderr)
+    elif status != 'RUNNING':
         print("Check the instance state:", file=sys.stderr)
         print(f"  $ gcloud compute instances describe {vm_name} "
               f"--zone={zone} --project={project} "
@@ -775,12 +814,14 @@ def _run_oom_only_repair(args: argparse.Namespace, orchestrator,
             print(line)
         total_printed_lines = len(intro_block)
         if oom['target'] is None:
-            target, prompt_lines = _prompt_machine_type(oom, args.zone, project, [
+            advice = [
                 "  If this happened only once, answer 'n' and try a restart "
                 "first:",
                 f"    $ gcloud compute instances reset {args.instance_name} "
                 f"--zone={args.zone} --project={project}",
-            ])
+            ]
+            target, prompt_lines = _prompt_machine_type(
+                oom, orchestrator, args.zone, project, advice)
             total_printed_lines += prompt_lines
             if target is None:
                 return 1
@@ -927,12 +968,13 @@ def _run_oom_after_repair(result: Dict[str, Any], args: argparse.Namespace,
     return code
 
 
-def _org_policy_blocks_rescue(args: argparse.Namespace, compute, vm,
-                              project: str) -> bool:
-    """Pre-flight: print the error and return True if the rescue image is blocked.
+def _rescue_image_unusable(args: argparse.Namespace, compute, vm,
+                           project: str, session_id: str, mode: str) -> bool:
+    """Pre-flight: print the error and return True if the image cannot be used.
 
-    Catches constraints/compute.trustedImageProjects BEFORE stopping the VM
-    (zero downtime). Fails open if the policy can't be read. Issue #122.
+    Catches constraints/compute.trustedImageProjects (issue #122) and an image
+    with another firmware setting than the VM (issue #364) BEFORE stopping the
+    VM (zero downtime). Fails open if the policy or the image can't be read.
     Only called on paths that need a rescue disk; skipped without VM info.
     """
     if not vm:
@@ -948,7 +990,49 @@ def _org_policy_blocks_rescue(args: argparse.Namespace, compute, vm,
     if policy_err:
         print_error(policy_err)
         return True
+    firmware_err = _preflight.check_rescue_image_firmware(
+        compute, vm, project, args.zone, args.instance_name,
+        session_id=session_id, command='repair', mode=mode,
+        rescue_image_url=getattr(args, 'rescue_image', None),
+    )
+    if firmware_err:
+        print_error(firmware_err)
+        return True
     return False
+
+
+def _latest_boot_unknown(diagnosis: Dict[str, Any]) -> bool:
+    """Whether the latest boot shows no error but has not finished either."""
+    return (diagnosis.get('latest_boot') == 'not_completed'
+            and all(e.get('earlier_boot')
+                    or e.get('name') in BOOT_HINT_PATTERNS
+                    for e in diagnosis['boot_errors']))
+
+
+def _show_earlier_errors(diagnosis: Dict[str, Any], stream=None) -> None:
+    """List the errors that only earlier boots show."""
+    earlier = diagnosis.get('earlier_boot_errors')
+    if not earlier:
+        return
+    print("  From an earlier boot (not repaired):", file=stream)
+    for err in earlier:
+        print(f"    [{err['category'].upper()}] {err['description']}",
+              file=stream)
+
+
+def _show_unknown_boot(diagnosis: Dict[str, Any], args: argparse.Namespace,
+                       project: str) -> None:
+    """Say that the latest boot neither finished nor failed in time."""
+    location = f"{args.instance_name} --zone={args.zone} --project={project}"
+    print(f"{error_prefix()} The latest boot of instance "
+          f"[{args.instance_name}] neither finished nor showed an error. "
+          "Nothing was changed.", file=sys.stderr)
+    _show_earlier_errors(diagnosis, sys.stderr)
+    print("", file=sys.stderr)
+    print("Run repair again in a few minutes:", file=sys.stderr)
+    print(f"  $ gce-rescue repair {location}", file=sys.stderr)
+    print("Or look at the disk in rescue mode:", file=sys.stderr)
+    print(f"  $ gce-rescue rescue {location}", file=sys.stderr)
 
 
 def handle_repair(args: argparse.Namespace) -> int:
@@ -1002,7 +1086,8 @@ def handle_repair(args: argparse.Namespace) -> int:
     # Create repair orchestrator. Custom-image resolved size (if any) is
     # mutated onto orchestrator.config after the pre-flight check below.
     from ..orchestration.repair import (
-        RepairOrchestrator, interrupted_machine_type_change,
+        LATEST_BOOT_WAIT_SECONDS, RepairOrchestrator,
+        interrupted_machine_type_change,
     )
     from . import args_to_rescue_config
     config = args_to_rescue_config(args)
@@ -1040,6 +1125,19 @@ def handle_repair(args: argparse.Namespace) -> int:
         spinner.stop()
 
     if vm:
+        # An interrupted restore comes before everything else: it can leave
+        # the VM in rescue mode, stopped, or running with a rescue disk left
+        # over, and only 'restore' can finish it.
+        checkpoint_mgr = CheckpointManager(
+            compute, project, args.zone, args.instance_name, logger
+        )
+        checkpoint = checkpoint_mgr.detect_incomplete()
+        _warn_ignored_checkpoint(checkpoint_mgr, args.instance_name)
+        if checkpoint and checkpoint.operation == 'restore':
+            _print_interrupted_restore(
+                checkpoint, args.instance_name, args.zone, project)
+            return 1
+
         # Validate --rescue-image BEFORE any destructive ops. Same shared
         # helper used by handle_rescue. Resolved size is mutated onto the
         # orchestrator's config so the inner rescue phase uses it.
@@ -1074,16 +1172,11 @@ def handle_repair(args: argparse.Namespace) -> int:
         metadata_items = vm.get('metadata', {}).get('items', [])
         in_rescue = any(item.get('key') == 'rescue-mode' for item in metadata_items)
 
-        # Check for incomplete rescue checkpoint (from interrupted repair).
+        # Incomplete rescue checkpoint (from interrupted repair).
         # Detection also runs in --quiet mode: starting a fresh rescue over a
         # half-finished one would orphan its disks. Quiet runs only report it.
         # 'rescue-mode' is set before the original disk is attached again, so
         # a VM that has it can still be in the middle of a rescue.
-        checkpoint_mgr = CheckpointManager(
-            compute, project, args.zone, args.instance_name, logger
-        )
-        checkpoint = checkpoint_mgr.detect_incomplete(operation_type='rescue')
-        _warn_ignored_checkpoint(checkpoint_mgr, args.instance_name)
         if checkpoint and (not in_rescue or checkpoint.is_partial_rescue()):
             if checkpoint and args.quiet:
                 logger.warning(
@@ -1204,6 +1297,11 @@ def handle_repair(args: argparse.Namespace) -> int:
             return _show_repair_results(result, args.instance_name,
                                         zone=args.zone, project=project)
 
+        os_err = _preflight.check_fix_script_os(vm, args.fix_script)
+        if os_err:
+            print(f"{error_prefix()} {os_err}", file=sys.stderr)
+            return 1
+
     # Validate (credentials, IAM, Shielded/Confidential, OS detection)
     spinner = _Spinner("Validating permissions")
     if not debug:
@@ -1217,7 +1315,7 @@ def handle_repair(args: argparse.Namespace) -> int:
 
     # Custom fix script (--fix-script): skip diagnosis, run the supplied fix
     if config.fix_script:
-        if _org_policy_blocks_rescue(args, compute, vm, project):
+        if _rescue_image_unusable(args, compute, vm, project, session_id, mode):
             return 1
         return _run_custom_fix_script(args, orchestrator, project,
                                       config.fix_script, local_ssds=local_ssds)
@@ -1231,6 +1329,23 @@ def handle_repair(args: argparse.Namespace) -> int:
         spinner.stop()
     if diagnosis is None:
         return 1
+
+    # Errors stay on the console after a restart. Only those of the latest
+    # boot are repaired, so an unfinished one has to show its result first.
+    if _latest_boot_unknown(diagnosis):
+        print("The latest boot has not finished yet. Waiting up to "
+              f"{LATEST_BOOT_WAIT_SECONDS} seconds for it...")
+        spinner = _Spinner("Waiting for the latest boot")
+        if not debug:
+            spinner.start()
+        diagnosis = orchestrator.diagnose_when_booted()
+        if not debug:
+            spinner.stop()
+        if diagnosis is None:
+            return 1
+        if _latest_boot_unknown(diagnosis):
+            _show_unknown_boot(diagnosis, args, project)
+            return 1
 
     # Replaced once a repair ran
     current_result().status = 'RUNNING'
@@ -1248,13 +1363,15 @@ def handle_repair(args: argparse.Namespace) -> int:
         print(f"Repair: {args.instance_name} ({args.zone})")
         print("")
         print("  No boot issues found. Nothing to repair.")
+        _show_earlier_errors(diagnosis)
         print("  Run 'diagnose' for details.")
         current_result().fields['repairStatus'] = 'no_issues'
         return 0
 
     if fixable and not orchestrator.validate_rescue_permissions():
         return 1
-    if fixable and _org_policy_blocks_rescue(args, compute, vm, project):
+    if fixable and _rescue_image_unusable(args, compute, vm, project,
+                                          session_id, mode):
         return 1
 
     oom, oom_exit = _prepare_oom_repair(
@@ -1295,6 +1412,7 @@ def handle_repair(args: argparse.Namespace) -> int:
                 current_result().record_error(
                     SELINUX_RELABEL_IN_PROGRESS_MESSAGE, 'Repair')
                 return 0 if all(e['category'] == 'selinux' or e.get('earlier_boot')
+                                or e.get('name') in BOOT_HINT_PATTERNS
                                 for e in boot_errors) else 1
         current_result().record_error(
             f"No automated fix is available for: {', '.join(manual)}.",
@@ -1464,10 +1582,12 @@ def handle_repair(args: argparse.Namespace) -> int:
                     print(line)
                 total_printed_lines += len(intro_block)
                 plan_block = ["", "  Repair plan:"]
-            target, prompt_lines = _prompt_machine_type(oom, args.zone, project, [
+            advice = [
                 "  If this happened only once, answer 'n': this repair "
                 "restarts the VM anyway.",
-            ])
+            ]
+            target, prompt_lines = _prompt_machine_type(
+                oom, orchestrator, args.zone, project, advice)
             total_printed_lines += prompt_lines
             if target is None:
                 return 1
@@ -1507,6 +1627,7 @@ def handle_repair(args: argparse.Namespace) -> int:
             'filesystem': 'Repair filesystem errors (fsck before mount)',
             'disk_full': disk_full_desc,
             'fstab': 'Fix /etc/fstab (comment out invalid entries)',
+            'machine_id': 'Regenerate /etc/machine-id',
             'initramfs': 'Rebuild the initramfs for the installed kernel',
             'selinux': ('Repair the SELinux policy or schedule a full '
                         'relabel'),

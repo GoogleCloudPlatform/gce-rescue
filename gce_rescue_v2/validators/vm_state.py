@@ -4,10 +4,15 @@ GCE Rescue - VM State Validator
 Validates that the VM exists and is in a valid state for rescue operations.
 """
 
+from typing import Any, Dict, Optional
+
 from googleapiclient.errors import HttpError
 
 from .base import BaseValidator, ValidationResult
-from ..utils.os_detection import is_confidential_vm, get_confidential_type
+from ..operations.base import extract_error_message
+from ..utils.os_detection import (
+    created_by_mig, get_confidential_type, is_confidential_vm,
+)
 
 
 class VMStateValidator(BaseValidator):
@@ -19,6 +24,8 @@ class VMStateValidator(BaseValidator):
     2. VM is in a valid state (RUNNING or TERMINATED)
     3. VM has a boot disk
     4. VM is not already in rescue mode
+    5. VM has no regional boot disk and no customer-supplied encryption keys,
+       and does not belong to a managed instance group
 
     Valid states for rescue:
     - RUNNING: VM is running normally
@@ -153,6 +160,12 @@ class VMStateValidator(BaseValidator):
                     }
                 )
 
+            # Check for disks and instance groups that are not supported
+            refused = (self._check_disks(vm)
+                       or self._check_instance_group(vm, compute))
+            if refused:
+                return refused
+
             # Note: Shielded VMs with Secure Boot are supported.
             # GCP's debian-cloud images are signed with Google's UEFI keys
             # and boot fine with Secure Boot enabled.
@@ -247,6 +260,83 @@ class VMStateValidator(BaseValidator):
                 message=f"Unexpected error checking VM: {str(e)}",
                 details={"error": str(e)}
             )
+
+    def _refuse(self, message: str, reason: str, fix: str) -> ValidationResult:
+        """The result for a VM that a rescue could not bring back."""
+        return ValidationResult(
+            validator_name=self.name,
+            passed=False,
+            message=message,
+            details={"vm_name": self.vm_name, "reason": reason, "fix": fix}
+        )
+
+    def _check_disks(self, vm: Dict[str, Any]) -> Optional[ValidationResult]:
+        """Refuse a VM whose disks do not allow a rescue."""
+        flags = f"--zone={self.zone} --project={self.project}"
+        for disk in vm.get('disks', []):
+            source = disk.get('source', '')
+            name = source.split('/')[-1]
+            if disk.get('boot') and '/regions/' in source:
+                return self._refuse(
+                    f"Regional boot disk [{name}] is not supported",
+                    "GCE Rescue can only detach and re-attach a zonal boot"
+                    " disk.",
+                    "Stop the VM, detach the disk and repair it on another VM:\n"
+                    "      $ gcloud compute instances attach-disk OTHER_VM"
+                    f" --disk={name} --disk-scope=regional {flags}")
+            key = disk.get('diskEncryptionKey')
+            if key and not key.get('kmsKeyName'):
+                return self._refuse(
+                    f"Disk [{name}] has a customer-supplied encryption key,"
+                    " which is not supported",
+                    "Compute Engine needs the key to start the VM again, and"
+                    " GCE Rescue does not have it.",
+                    "Stop the VM and repair its boot disk on another VM. Give"
+                    " the key to the commands that need it, e.g. to start the"
+                    " VM again:\n"
+                    f"      $ gcloud compute instances start {self.vm_name}"
+                    f" --csek-key-file=KEY_FILE {flags}")
+        return None
+
+    def _check_instance_group(self, vm: Dict[str, Any],
+                              compute) -> Optional[ValidationResult]:
+        """Refuse a VM that belongs to a managed instance group (MIG)."""
+        manager = created_by_mig(vm)
+        if not manager:
+            return None
+        scope, location, _, name = manager.split('/')
+        # The group of a MIG has the same name and location as the MIG.
+        group = f"/{scope}/{location}/instanceGroups/{name}"
+        referrers = []
+        try:
+            instances = compute.instances()
+            request = instances.listReferrers(
+                project=self.project, zone=self.zone, instance=self.vm_name)
+            while request is not None:
+                response = request.execute()
+                referrers += response.get('items', [])
+                request = instances.listReferrers_next(request, response)
+        except Exception as e:
+            return self._refuse(
+                "Could not check whether the VM still belongs to managed"
+                f" instance group [{name}]",
+                extract_error_message(e),
+                "If the group has abandoned the VM, remove this key and run"
+                " this command again:\n"
+                "      $ gcloud compute instances remove-metadata"
+                f" {self.vm_name} --keys=created-by --zone={self.zone}"
+                f" --project={self.project}")
+        if not any(r.get('referrer', '').endswith(group) for r in referrers):
+            return None  # abandoned
+        return self._refuse(
+            f"VM belongs to managed instance group [{name}], which is not"
+            " supported",
+            "The group can recreate a stopped VM from its instance template.",
+            "Fix the template, or remove the VM from the group for good and"
+            " run this command again:\n"
+            f"      $ gcloud compute instance-groups managed abandon-instances"
+            f" {name} --instances={self.vm_name} --{scope[:-1]}={location}"
+            f" --project={self.project}")
 
 
 class VMRestoreStateValidator(BaseValidator):

@@ -120,7 +120,6 @@ class TestHasOomKill:
 
 
 OOM_DIAGNOSIS = {'boot_errors': [{'category': 'oom', 'name': 'oom_killed_process'}]}
-MIG_URL = 'projects/123/zones/zone-a/instanceGroupManagers/web'
 
 
 def _orchestrator(vm_info=None, serial=''):
@@ -153,12 +152,6 @@ class TestOomResizeBlocker:
     def test_memcg_kills_only(self):
         reason = _orchestrator(serial=MEMCG_KILL).oom_resize_blocker(OOM_DIAGNOSIS)
         assert 'memory cgroup' in reason
-
-    def test_mig_member(self):
-        vm = {'machineType': 'e2-small',
-              'metadata': {'items': [{'key': 'created-by', 'value': MIG_URL}]}}
-        reason = _orchestrator(vm, GLOBAL_KILL).oom_resize_blocker(OOM_DIAGNOSIS)
-        assert 'instance template' in reason
 
     @pytest.mark.parametrize('machine_type,disks,expected', [
         ('n2-standard-4', [{'boot': True}, {'type': 'SCRATCH'}], 'Local SSD'),
@@ -295,6 +288,11 @@ class TestExecuteMachineTypeChange:
             self.orch = _orchestrator()
             self.orch._verify_boot_after_repair = Mock(
                 return_value={'verified': True, 'errors': []})
+            self.orch.save_machine_type_change = Mock(return_value=True)
+            self.orch.compute.instances.return_value.get.return_value \
+                .execute.return_value = {
+                    'status': 'STOPPING',
+                    'machineType': 'zones/zone-a/machineTypes/e2-small'}
             yield
 
     def test_stop_change_start_verify(self):
@@ -324,6 +322,8 @@ class TestExecuteMachineTypeChange:
 
         assert result['status'] == 'failed'
         assert result['error'] == 'stop timeout'
+        assert result['vm_status'] == 'STOPPING'
+        assert result['vm_machine_type'] == 'e2-small'
         self.set_type.execute.assert_not_called()
 
     def test_type_change_failure_restarts_vm(self):
@@ -333,7 +333,15 @@ class TestExecuteMachineTypeChange:
 
         assert result['status'] == 'failed'
         assert result['error'] == 'CPU quota'
-        self.stop.rollback.assert_called_once()
+        self.start.execute.assert_called_once()
+
+    def test_type_change_failure_leaves_a_stopped_vm_stopped(self):
+        self.stop.execute.return_value = _ok(
+            'Stop VM', {'vm_name': 'vm-1', 'original_status': 'TERMINATED'})
+        self.set_type.execute.return_value = _failed('Set Machine Type', 'CPU quota')
+
+        self.orch.execute_machine_type_change('e2-medium')
+
         self.start.execute.assert_not_called()
 
     def test_start_failure_restores_original_type(self):
@@ -461,6 +469,7 @@ class TestRepairCliOom:
                 mt['name']: mt for mt in (
                     MICRO, SMALL, MEDIUM, STANDARD_2, GPU_TYPE)},
         }
+        orch.find_machine_type.return_value = None
         if api_error:
             getattr(orch, api_error[0]).side_effect = api_error[1]
         orch.execute.return_value = repair_result
@@ -671,6 +680,15 @@ class TestRepairCliOom:
         assert 'not available in zone' in capsys.readouterr().out
         orch.execute_machine_type_change.assert_called_once_with('e2-medium')
 
+    def test_interactive_failed_lookup_asks_again(self, capsys):
+        rc, orch = self._run(
+            _cli_args(), inputs=['e2-custom-2-8192', 'y', 'y'],
+            api_error=('find_machine_type', self.API_ERRORS[1]))
+
+        assert rc == 0
+        assert 'e2-custom-2-8192 not checked' in capsys.readouterr().out
+        orch.execute_machine_type_change.assert_called_once_with('e2-medium')
+
     def test_interactive_no_proposal_requires_a_type(self, capsys):
         rc, orch = self._run(_cli_args(), proposed=None,
                              inputs=['', 'e2-medium', 'y'])
@@ -756,9 +774,9 @@ class TestRepairCliOom:
 
     def test_blocker_reason_shown(self, capsys):
         rc, orch = self._run(_cli_args(quiet=True, machine_type='e2-medium'),
-                             blocker='the VM belongs to a managed instance group')
+                             blocker='the VM has Local SSD attached')
 
-        assert 'managed instance group' in capsys.readouterr().out
+        assert 'Local SSD' in capsys.readouterr().out
         orch.propose_machine_type.assert_not_called()
         orch.execute_machine_type_change.assert_not_called()
 
@@ -885,16 +903,20 @@ class TestShowMachineTypeResults:
                           boot_errors_after=['oom: killed']) == 1
         assert 'Run repair again' in capsys.readouterr().out
 
-    def test_type_not_changed(self, capsys):
-        assert self._show(status='failed') == 1
-        assert 'was not changed' in capsys.readouterr().err
-
-    def test_original_type_restored(self, capsys):
-        assert self._show(status='failed', previous_machine_type='e2-small',
-                          restored=True) == 1
-        assert 'original machine type e2-small' in capsys.readouterr().err
-
-    def test_not_restored(self, capsys):
-        assert self._show(status='failed', previous_machine_type='e2-small',
-                          restored=False) == 1
-        assert 'gcloud compute instances describe vm-1' in capsys.readouterr().err
+    @pytest.mark.parametrize('status,machine_type,expected', [
+        ('RUNNING', 'e2-small',
+         'is running with its original machine type e2-small'),
+        ('RUNNING', 'e2-medium',
+         'is running with the new machine type e2-medium'),
+        ('TERMINATED', 'e2-small', 'gcloud compute instances start vm-1'),
+        ('STOPPING', 'e2-medium', 'is STOPPING with the new machine type'),
+        ('STOPPING', 'e2-medium', 'gcloud compute instances describe vm-1'),
+        (None, None, 'gcloud compute instances describe vm-1'),
+    ])
+    def test_failure_shows_the_real_state(self, capsys, status, machine_type,
+                                          expected):
+        assert self._show(status='failed', vm_status=status,
+                          vm_machine_type=machine_type) == 1
+        err = capsys.readouterr().err
+        assert 'no capacity' in err
+        assert expected in err

@@ -96,7 +96,10 @@ class DetachDiskOperation(BaseOperation):
             ).execute()
 
             # Wait for operation to complete
-            if not self._wait_for_operation(operation):
+            rollback_data = {'vm_name': vm_name, 'disk_info': disk_info}
+            detached = self._wait_for_disk(
+                operation, vm_name, device_name, attached=False)
+            if not detached:
                 error_detail = DISK_DETACH_FAILED.format(
                     vm_name=vm_name,
                     zone=self.zone,
@@ -108,7 +111,9 @@ class DetachDiskOperation(BaseOperation):
                     operation_name=self.name,
                     success=False,
                     message="Timeout waiting for disk detach operation",
-                    error=error_detail
+                    error=error_detail,
+                    rollback_data=dict(rollback_data, operation=operation)
+                    if detached is None else None
                 )
 
             self._log_debug("Disk detached")
@@ -117,10 +122,7 @@ class DetachDiskOperation(BaseOperation):
                 operation_name=self.name,
                 success=True,
                 message=f"Disk detached",
-                rollback_data={
-                    'vm_name': vm_name,
-                    'disk_info': disk_info
-                }
+                rollback_data=rollback_data
             )
 
         except Exception as e:
@@ -142,6 +144,12 @@ class DetachDiskOperation(BaseOperation):
                 message=f"Failed to detach disk: {error_msg}",
                 error=error_detail
             )
+
+    def wait_again(self, rollback_data: dict) -> Optional[bool]:
+        """Wait for a detach that still ran when `execute()` gave up."""
+        return self._wait_for_disk(
+            rollback_data['operation'], rollback_data['vm_name'],
+            rollback_data['disk_info']['deviceName'], attached=False)
 
     def rollback(self, rollback_data: dict,
                  tracking_label: Optional[str] = None) -> bool:
@@ -190,7 +198,8 @@ class DetachDiskOperation(BaseOperation):
 
             # Wait for operation to complete; a failed operation must not
             # be reported as rolled back.
-            if not self._wait_for_operation(operation):
+            if not self._wait_for_disk(operation, vm_name,
+                                       disk_info['deviceName'], attached=True):
                 self._log_error(f"Rollback failed: {self.name} did not complete")
                 return False
 

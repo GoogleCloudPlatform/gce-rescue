@@ -1133,6 +1133,9 @@ class RestoreOrchestrator:
 
     def _rollback(self):
         """Rollback to rescue mode."""
+        if not self.rollback_handler.wait_for_late_step(
+                self.state_tracker, self.operations_map):
+            return
         if self._resume_from_step:
             self.rollback_from_checkpoint = True
             self._log_error("")

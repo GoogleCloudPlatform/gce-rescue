@@ -23,6 +23,22 @@ use GitHub pull requests for this purpose. Consult
 [GitHub Help](https://help.github.com/articles/about-pull-requests/) for more
 information on using pull requests.
 
+### What to expect
+
+We aim to give a first reply within 2 working days. A pull request is merged
+when the CLA is signed, the checks pass and a maintainer has approved it.
+
+### Testing
+
+Add a test for every change in behavior. A change to disks, booting or
+`restore` is also tested on a real VM before it is merged. If you can't do
+that, say so in the pull request and a maintainer will run it.
+
+### AI-assisted contributions
+
+You may use AI tools. You are responsible for the result: read, understand and
+test the change before you open the pull request, and be ready to explain it.
+
 ## Community Guidelines
 
 This project follows
@@ -68,6 +84,9 @@ Current options are:
 
 Before you start on an issue, comment on it and wait until it is assigned to
 you. This avoids two people working on the same fix.
+
+If an assigned issue has no pull request or update after 7 days, we ask how it
+is going. After 14 days without an answer, we may give it to someone else.
 
 Several useful templates for new issues and pull requests will be provided
 automatically. Although not mandatory, adhering to them helps standardize the

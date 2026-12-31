@@ -3,6 +3,14 @@
 #
 # Runs after disk is mounted at /mnt/sysroot.
 # Re-installs GRUB bootloader and regenerates grub.cfg configuration.
+#
+# Reads BOOT_MODE (uefi, bios or unknown), the firmware that the affected disk
+# boots with. The result is SUCCESS only when every step that this firmware
+# needs has worked; otherwise it is FAILED with the reasons.
+#
+# Commands inside the target run through the shared chroot helper
+# (fixes/lib/chroot.sh), which the composer inlines because of this line:
+# gce-rescue-requires: chroot
 
 SYSROOT="/mnt/sysroot"
 
@@ -20,18 +28,45 @@ repair_result() {
     log "Repair result: $1"
 }
 
+# Remember a needed step that failed or could not be done.
+problems=""
+problem() {
+    log "ERROR: $1"
+    problems="${problems:+$problems; }$1"
+}
+
+# Mount points of the target that this script mounted, last one first.
+grub_mounted=""
+
+# Mounts device $1 at $2 (a path inside the target) and remembers it.
+grub_mount() {
+    if mount "$1" "$SYSROOT$2" 2>/dev/null; then
+        grub_mounted="$2${grub_mounted:+ $grub_mounted}"
+    else
+        log "WARNING: Could not mount $1 to $SYSROOT$2"
+    fi
+}
+
+# Undoes grub_mount and chroot_enter; what was mounted before stays mounted.
+grub_release() {
+    local mp
+    for mp in $grub_mounted; do
+        umount "$SYSROOT$mp" 2>/dev/null || umount -l "$SYSROOT$mp" 2>/dev/null \
+            || log "WARNING: Could not unmount $SYSROOT$mp"
+    done
+    grub_mounted=""
+    chroot_leave
+}
+
 log "=== GRUB repair started ==="
 
 if [ ! -d "$SYSROOT" ] || ! mountpoint -q "$SYSROOT"; then
     repair_result "FAILED:sysroot not mounted at $SYSROOT"
 else
 
-# 1. Bind mounts for chroot (/proc, /sys, /dev, /dev/pts, /run)
-for dir in proc sys dev dev/pts run; do
-    if [ -d "$SYSROOT/$dir" ] && ! mountpoint -q "$SYSROOT/$dir"; then
-        mount -o bind "/$dir" "$SYSROOT/$dir" 2>/dev/null || true
-    fi
-done
+# 1. Bind mounts for chroot (/proc, /sys, /dev, /dev/pts, /run). No DNS:
+#    nothing is downloaded.
+chroot_enter --no-dns
 
 # 2. Check for separate /boot partition on target disk and mount if unmounted
 if [ -d "$SYSROOT/boot" ] && ! mountpoint -q "$SYSROOT/boot"; then
@@ -39,7 +74,7 @@ if [ -d "$SYSROOT/boot" ] && ! mountpoint -q "$SYSROOT/boot"; then
     if [ -n "$boot_dev" ] && [ -b "/dev/$boot_dev" ]; then
         if grep -qE '\s+/boot\s+' "$SYSROOT/etc/fstab" 2>/dev/null; then
             log "Mounting separate /boot partition /dev/$boot_dev to $SYSROOT/boot"
-            mount "/dev/$boot_dev" "$SYSROOT/boot" 2>/dev/null || true
+            grub_mount "/dev/$boot_dev" /boot
         fi
     fi
 fi
@@ -49,7 +84,7 @@ if [ -d "$SYSROOT/boot/efi" ] && ! mountpoint -q "$SYSROOT/boot/efi"; then
     efi_dev=$(lsblk -rf /dev/disk/by-id/google-${disk:-affected-disk} 2>/dev/null | grep -iE 'vfat|fat|msdos' | head -1 | awk '{print $1}')
     if [ -n "$efi_dev" ] && [ -b "/dev/$efi_dev" ]; then
         log "Mounting EFI partition /dev/$efi_dev to $SYSROOT/boot/efi"
-        mount "/dev/$efi_dev" "$SYSROOT/boot/efi" 2>/dev/null || true
+        grub_mount "/dev/$efi_dev" /boot/efi
     fi
 fi
 
@@ -66,6 +101,16 @@ elif [ -f "$SYSROOT/etc/redhat-release" ] || [ -f "$SYSROOT/etc/rocky-release" ]
 fi
 
 log "Detected OS family: debian=$is_debian, rhel=$is_rhel"
+
+# Which firmware does the disk boot with? An EFI folder alone does not tell:
+# many images have one and can boot either way.
+uefi=false
+case "${BOOT_MODE:-unknown}" in
+    uefi) uefi=true ;;
+    bios) ;;
+    *) [ -d "$SYSROOT/boot/efi/EFI" ] && uefi=true ;;
+esac
+log "Boot mode: ${BOOT_MODE:-unknown}, repairing for UEFI: $uefi"
 
 # Resolve real block device for grub-install from sysroot mount
 target_disk=""
@@ -103,13 +148,13 @@ if [ -s "$SYSROOT/boot/grub/grub.cfg" ] && [ ! -f "$SYSROOT/boot/grub/grub.cfg.g
     cp "$SYSROOT/boot/grub/grub.cfg" "$SYSROOT/boot/grub/grub.cfg.gce-repair-backup" 2>/dev/null || true
 fi
 if [ "$is_debian" = true ] && [ -x "$SYSROOT/usr/sbin/update-grub" ]; then
-    chroot "$SYSROOT" update-grub 2>&1 | tee -a "$LOGFILE"
+    chroot_exec update-grub 2>&1 | tee -a "$LOGFILE"
     if [ ${PIPESTATUS[0]} -eq 0 ] && [ -s "$SYSROOT/boot/grub/grub.cfg" ]; then
         fixes=$((fixes + 1))
         repair_line "[FIXED] grub: Successfully regenerated /boot/grub/grub.cfg via update-grub"
         rm -f "$SYSROOT/boot/grub/grub.cfg.gce-repair-backup" 2>/dev/null || true
     else
-        log "WARNING: update-grub failed or grub.cfg is empty"
+        problem "update-grub failed"
         if [ -f "$SYSROOT/boot/grub/grub.cfg.gce-repair-backup" ]; then
             if cp "$SYSROOT/boot/grub/grub.cfg.gce-repair-backup" "$SYSROOT/boot/grub/grub.cfg" 2>/dev/null; then
                 repair_line "grub: Regeneration failed - restored the pre-repair grub.cfg from backup"
@@ -121,7 +166,7 @@ elif [ -x "$SYSROOT/usr/sbin/grub2-mkconfig" ] || [ -x "$SYSROOT/sbin/grub2-mkco
     [ -x "$SYSROOT/sbin/grub2-mkconfig" ] && mkconfig_cmd="/sbin/grub2-mkconfig"
 
     cfg_dest="/boot/grub2/grub.cfg"
-    if [ -d "$SYSROOT/boot/efi/EFI" ]; then
+    if [ "$uefi" = true ] && [ -d "$SYSROOT/boot/efi/EFI" ]; then
         efi_cfg=$(find "$SYSROOT/boot/efi/EFI" -name "grub.cfg" 2>/dev/null | head -1)
         if [ -n "$efi_cfg" ]; then
             cfg_dest="${efi_cfg#$SYSROOT}"
@@ -131,13 +176,13 @@ elif [ -x "$SYSROOT/usr/sbin/grub2-mkconfig" ] || [ -x "$SYSROOT/sbin/grub2-mkco
     if [ -s "$SYSROOT/$cfg_dest" ] && [ ! -f "$SYSROOT/$cfg_dest.gce-repair-backup" ]; then
         cp "$SYSROOT/$cfg_dest" "$SYSROOT/$cfg_dest.gce-repair-backup" 2>/dev/null || true
     fi
-    chroot "$SYSROOT" "$mkconfig_cmd" -o "$cfg_dest" 2>&1 | tee -a "$LOGFILE"
+    chroot_exec "$mkconfig_cmd" -o "$cfg_dest" 2>&1 | tee -a "$LOGFILE"
     if [ ${PIPESTATUS[0]} -eq 0 ] && [ -s "$SYSROOT/$cfg_dest" ]; then
         fixes=$((fixes + 1))
         repair_line "[FIXED] grub: Successfully regenerated $cfg_dest via grub2-mkconfig"
         rm -f "$SYSROOT/$cfg_dest.gce-repair-backup" 2>/dev/null || true
     else
-        log "WARNING: $mkconfig_cmd failed or $cfg_dest is empty"
+        problem "grub2-mkconfig failed for $cfg_dest"
         if [ -f "$SYSROOT/$cfg_dest.gce-repair-backup" ]; then
             if cp "$SYSROOT/$cfg_dest.gce-repair-backup" "$SYSROOT/$cfg_dest" 2>/dev/null; then
                 repair_line "grub: Regeneration failed - restored the pre-repair grub.cfg from backup"
@@ -145,19 +190,21 @@ elif [ -x "$SYSROOT/usr/sbin/grub2-mkconfig" ] || [ -x "$SYSROOT/sbin/grub2-mkco
         fi
     fi
 elif [ -x "$SYSROOT/usr/sbin/grub-mkconfig" ]; then
-    chroot "$SYSROOT" grub-mkconfig -o /boot/grub/grub.cfg 2>&1 | tee -a "$LOGFILE"
+    chroot_exec grub-mkconfig -o /boot/grub/grub.cfg 2>&1 | tee -a "$LOGFILE"
     if [ ${PIPESTATUS[0]} -eq 0 ] && [ -s "$SYSROOT/boot/grub/grub.cfg" ]; then
         fixes=$((fixes + 1))
         repair_line "[FIXED] grub: Successfully regenerated /boot/grub/grub.cfg via grub-mkconfig"
         rm -f "$SYSROOT/boot/grub/grub.cfg.gce-repair-backup" 2>/dev/null || true
     else
-        log "WARNING: grub-mkconfig failed or grub.cfg is empty"
+        problem "grub-mkconfig failed"
         if [ -f "$SYSROOT/boot/grub/grub.cfg.gce-repair-backup" ]; then
             if cp "$SYSROOT/boot/grub/grub.cfg.gce-repair-backup" "$SYSROOT/boot/grub/grub.cfg" 2>/dev/null; then
                 repair_line "grub: Regeneration failed - restored the pre-repair grub.cfg from backup"
             fi
         fi
     fi
+else
+    problem "no tool found on the disk to regenerate grub.cfg"
 fi
 
 # Verify that a valid grub.cfg exists before attempting bootloader install or declaring success
@@ -168,48 +215,50 @@ fi
 
 if [ "$cfg_valid" = false ]; then
     log "ERROR: No valid grub.cfg found after regeneration attempt. Aborting bootloader install."
-    repair_result "FAILED:grub.cfg missing or empty after repair"
+    repair_result "FAILED:grub.cfg missing or empty after repair${problems:+ ($problems)}"
 else
-    # 6. Reinstall GRUB bootloader (BIOS-only for v1; skip for UEFI or if target_disk is unresolved)
-    if [ -n "$target_disk" ] && [ -b "$target_disk" ]; then
-        if [ -d "$SYSROOT/boot/efi/EFI" ]; then
-            log "UEFI system detected: skipping bootloader binary install (config regeneration only for v1)"
-        elif [ -x "$SYSROOT/usr/sbin/grub-install" ] || [ -x "$SYSROOT/sbin/grub-install" ]; then
-            grub_inst="grub-install"
-            [ -x "$SYSROOT/sbin/grub-install" ] && grub_inst="/sbin/grub-install"
-            chroot "$SYSROOT" "$grub_inst" "$target_disk" 2>&1 | tee -a "$LOGFILE"
-            if [ ${PIPESTATUS[0]} -eq 0 ]; then
-                fixes=$((fixes + 1))
-                repair_line "[FIXED] grub: Executed grub-install on $target_disk"
-            else
-                log "WARNING: grub-install on $target_disk failed"
-            fi
-        elif [ -x "$SYSROOT/usr/sbin/grub2-install" ] || [ -x "$SYSROOT/sbin/grub2-install" ]; then
-            grub_inst="grub2-install"
-            [ -x "$SYSROOT/sbin/grub2-install" ] && grub_inst="/sbin/grub2-install"
-            chroot "$SYSROOT" "$grub_inst" "$target_disk" 2>&1 | tee -a "$LOGFILE"
-            if [ ${PIPESTATUS[0]} -eq 0 ]; then
-                fixes=$((fixes + 1))
-                repair_line "[FIXED] grub: Executed grub2-install on $target_disk"
-            else
-                log "WARNING: grub2-install on $target_disk failed"
-            fi
+    # 6. Reinstall GRUB bootloader (BIOS only; UEFI gets the config regeneration)
+    grub_inst=""
+    for tool in /sbin/grub-install /usr/sbin/grub-install /sbin/grub2-install /usr/sbin/grub2-install; do
+        if [ -x "$SYSROOT$tool" ]; then
+            grub_inst="$tool"
+            break
         fi
+    done
+    if [ "$uefi" = true ]; then
+        repair_line "[INFO] grub: The VM boots with UEFI, so only the configuration was regenerated; the bootloader files were not reinstalled"
+    elif [ -z "$target_disk" ]; then
+        problem "bootloader not reinstalled: the disk of $SYSROOT could not be determined"
+    elif [ -z "$grub_inst" ]; then
+        problem "bootloader not reinstalled: no grub-install on the disk"
     else
-        log "Skipping bootloader reinstall: target block device unresolved"
+        # Name the target: without it, grub-install takes the firmware of the
+        # rescue VM, which can be UEFI although this disk boots with BIOS.
+        chroot_exec "$grub_inst" --target=i386-pc "$target_disk" 2>&1 | tee -a "$LOGFILE"
+        rc=${PIPESTATUS[0]}
+        if [ "$rc" -eq 0 ]; then
+            fixes=$((fixes + 1))
+            repair_line "[FIXED] grub: Executed $(basename "$grub_inst") on $target_disk"
+        else
+            problem "$(basename "$grub_inst") on $target_disk failed (exit code $rc)"
+        fi
     fi
 
     log "=== GRUB repair completed: $fixes fixes applied ==="
 
-    if [ $fixes -gt 0 ]; then
+    if [ -n "$problems" ]; then
+        repair_result "FAILED:$problems"
+    elif [ $fixes -gt 0 ]; then
         repair_result "SUCCESS:$fixes"
     else
         repair_result "FAILED:0 fixes applied"
     fi
 fi
 
+grub_release
+
 fi # end sysroot guard
 
 # Copy full log to affected disk so it survives restore
-cp "$LOGFILE" "$SYSROOT/var/log/gce-repair.log" 2>/dev/null
+cp "$LOGFILE" "$SYSROOT/var/log/gce-repair.log" 2>/dev/null || true
 

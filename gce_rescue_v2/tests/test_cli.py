@@ -1573,6 +1573,9 @@ class TestEffectiveVerificationTimeout:
 class TestRepairIncompleteCheckpoint:
     """Interrupted-rescue detection in repair, including --quiet (#154)."""
 
+    # Repair looks for every operation: it must also find an unfinished
+    # restore (test_simulated_vm.py).
+
     @staticmethod
     def _checkpoint():
         from gce_rescue_v2.orchestration.checkpoint import (
@@ -1641,7 +1644,7 @@ class TestRepairIncompleteCheckpoint:
         exit_code = cli.handle_repair(_parse_args("repair"))
 
         assert exit_code == 1
-        assert calls['detect'] == ['rescue']
+        assert calls['detect'] == [None]
         assert calls['rollback'] == 0
         assert calls['diagnose'] == 0
         assert calls['execute'] == 0
@@ -1663,7 +1666,7 @@ class TestRepairIncompleteCheckpoint:
         exit_code = cli.handle_repair(_parse_args("repair"))
 
         assert exit_code == 0
-        assert calls['detect'] == ['rescue']
+        assert calls['detect'] == [None]
         assert calls['diagnose'] == 1
         assert calls['rollback'] == 0
 
@@ -1679,7 +1682,7 @@ class TestRepairIncompleteCheckpoint:
         exit_code = cli.handle_repair(args)
 
         assert exit_code == 0
-        assert calls['detect'] == ['rescue']
+        assert calls['detect'] == [None]
         assert calls['rollback'] == expected_rollbacks
         assert calls['diagnose'] == 0
         out = capsys.readouterr().out
@@ -2070,3 +2073,12 @@ class TestLocalSsdQuietGate:
             project="proj",
         )
         assert "gce-rescue rescue vm-1 --zone=us-central1-a --project=proj" in err
+def test_unconfirmed_boot_shows_serial_console_command(capsys):
+    from gce_rescue_v2.cli.repair import _show_boot_verification
+
+    _show_boot_verification(None, [], "vm-test", "zone-a", "project-a")
+    output = capsys.readouterr().out
+    assert "Boot could not be confirmed" in output
+    assert ("gcloud compute instances get-serial-port-output vm-test"
+            " --zone=zone-a --project=project-a") in output
+

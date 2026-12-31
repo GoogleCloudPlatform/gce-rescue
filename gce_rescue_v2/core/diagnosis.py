@@ -13,6 +13,12 @@ import logging
 
 import yaml
 
+from .fix_catalog import (
+    BOOT_HINT_PATTERNS,
+    GRUB_EFI_GRUBENV_PATTERN,
+    KERNEL_DEBUG_PATTERN,
+)
+
 logger = logging.getLogger(__name__)
 
 VALID_SEVERITIES = {'critical', 'error', 'warning'}
@@ -40,6 +46,9 @@ class BootErrorPattern:
     #   'any' (the default) runs everywhere. Prevents cross-fire, e.g.
     #   Windows boot-manager patterns matching text in a Linux buffer.
     os: str = 'any'
+    # ignore_after_boot: matches printed after the same boot has finished
+    #   are ignored (e.g. a 'mount' that failed in a startup script).
+    ignore_after_boot: bool = False
 
 
 @dataclass
@@ -85,6 +94,9 @@ class DiagnosisResult:
     diagnosis_status: str  # healthy, boot_errors_detected, unable_to_diagnose
     boot_errors: List[DetectedError] = field(default_factory=list)
     recommendations: List[str] = field(default_factory=list)
+    # 'completed', 'not_completed', or 'unknown' when neither the start nor
+    # the end of the latest boot is on the console any more.
+    latest_boot: str = 'unknown'
 
 
 # Severity ordering for sorted display (lower = higher priority)
@@ -153,6 +165,12 @@ def _validate_pattern_file(data: dict, filename: str) -> None:
                 f"'{pattern['severity']}' (must be one of: {', '.join(sorted(VALID_SEVERITIES))})"
             )
 
+        if not isinstance(pattern.get('ignore_after_boot', False), bool):
+            raise ValueError(
+                f"{filename}: pattern '{pattern['name']}': "
+                f"'ignore_after_boot' must be a boolean"
+            )
+
         if not isinstance(pattern['regex'], list) or len(pattern['regex']) == 0:
             raise ValueError(
                 f"{filename}: pattern '{pattern['name']}' must have at least one regex"
@@ -212,6 +230,7 @@ def _load_patterns_from_yaml(
                 survives_boot_success=survives,
                 detect_only=detect_only,
                 os=os_scope,
+                ignore_after_boot=p.get('ignore_after_boot', False),
             ))
 
     return all_patterns
@@ -226,6 +245,9 @@ SURVIVES_BOOT_SUCCESS_CATEGORIES = frozenset(
     p.category for p in BOOT_ERROR_PATTERNS if p.survives_boot_success)
 DETECT_ONLY_CATEGORIES = frozenset(
     p.category for p in BOOT_ERROR_PATTERNS if p.detect_only)
+IGNORE_AFTER_BOOT_PATTERNS = frozenset(
+    p.name for p in BOOT_ERROR_PATTERNS if p.ignore_after_boot)
+
 
 # Categories whose findings record the version of the kernel that failed to
 # boot. initramfs repair rebuilds the initramfs of exactly that kernel.
@@ -234,7 +256,8 @@ KERNEL_VERSION_CATEGORIES = frozenset({'initramfs'})
 # Lines a Linux (or Windows) boot prints only once userspace is up. Used to
 # tell a finished boot from one that is still in progress or hung.
 BOOT_SUCCESS_MARKERS = [
-    r'Startup finished in',
+    # Ignore startup messages from user-session systemd processes.
+    r'(?m)^(?!.*systemd\[(?!1\])\d+\]).*Startup finished in',
     r'Reached target .*multi-user\.target',
     r'Started .*OpenBSD Secure Shell server',
     r'Started .*Google Compute Engine Startup Scripts',
@@ -269,7 +292,9 @@ def latest_boot_output(serial_output: str) -> str:
     ('Linux version', UEFI BdsDxe/image start, or SeaBIOS / 'Booting from'
     banner). A boot with firmware lines starts at the first of them, not at
     its 'Linux version'. Lines with a syslog prefix (rsyslog printing the
-    kernel log a second time) are not boundaries. Without a boundary the
+    kernel log a second time) are not boundaries, and neither are the kdump
+    crash kernel, which belongs to the boot that panicked, and the next boot
+    option that the firmware tries after a failed one. Without a boundary the
     whole buffer is returned.
     """
     if not serial_output:
@@ -277,9 +302,15 @@ def latest_boot_output(serial_output: str) -> str:
     start = 0
     stage = None  # firmware stage reached in the current boot
     kernel_seen = False
+    previous_end = 0
     for match in _boundaries(_BOOT_BOUNDARY_RE, serial_output):
         text = match.group(0)
+        option_failed = _BOOT_OPTION_FAILED_RE.search(
+            serial_output, previous_end, match.start())
+        previous_end = match.end()
         if match.group(1):  # 'Linux version'
+            if kernel_seen and _is_crash_kernel(serial_output, match.end()):
+                continue
             if stage is not None and not kernel_seen:
                 kernel_seen = True
                 continue
@@ -292,7 +323,8 @@ def latest_boot_output(serial_output: str) -> str:
                          else 1 if text.startswith('BdsDxe: starting') else 0)
             if (not text.startswith('SeaBIOS') and not kernel_seen
                     and stage is not None
-                    and (new_stage > stage or new_stage == stage == 0)):
+                    and (new_stage > stage or new_stage == stage == 0
+                         or option_failed)):
                 stage = new_stage
                 continue
             stage, kernel_seen = new_stage, False
@@ -382,7 +414,7 @@ def failed_mount_point(detected_pattern: str) -> str:
     return path
 
 
-def _select_matches(pattern_def, text: str, boot_start: int):
+def _select_matches(pattern_def, text: str, in_latest_boot, after_boot):
     """Pick the match(es) that represent a pattern definition.
 
     One candidate per line: when several expressions match the same line, the
@@ -395,12 +427,22 @@ def _select_matches(pattern_def, text: str, boot_start: int):
     for mnt-a.mount', which is what names the repair target. Lines that name
     neither share their newest match. Without a candidate in the latest boot
     the newest one is returned as before.
+
+    Args:
+        pattern_def: The BootErrorPattern.
+        text: Console text.
+        in_latest_boot: Tells for a position in text whether the latest boot
+            printed it.
+        after_boot: Tells for a position in text whether the boot that
+            printed it had already finished.
     """
     by_line = {}  # line start -> (expression index, match)
     for idx, regex_pattern in enumerate(pattern_def.patterns):
         try:
-            found = list(re.finditer(
-                regex_pattern, text, re.MULTILINE | re.IGNORECASE))
+            found = [m for m in re.finditer(
+                         regex_pattern, text, re.MULTILINE | re.IGNORECASE)
+                     if not (pattern_def.ignore_after_boot
+                             and after_boot(m.start()))]
         except re.error as e:
             logger.error(f"Invalid regex pattern: {regex_pattern} - {e}")
             continue
@@ -419,7 +461,7 @@ def _select_matches(pattern_def, text: str, boot_start: int):
         return []
     ordered = [by_line[k] for k in sorted(by_line)]
     if pattern_def.name in _FSTAB_MULTI_MATCH_NAMES:
-        latest = [(i, m) for i, m in ordered if m.start() >= boot_start]
+        latest = [(i, m) for i, m in ordered if in_latest_boot(m.start())]
         if latest:
             unique = {}
             for idx, m in latest:
@@ -438,17 +480,62 @@ def _select_matches(pattern_def, text: str, boot_start: int):
     return [ordered[-1][1]]
 
 
+def _is_crash_kernel(text: str, pos: int) -> bool:
+    """Whether the 'Linux version' ending at pos is the kdump crash kernel."""
+    next_banner = _LINUX_VERSION_RE.search(text, pos)
+    end = min(next_banner.start() if next_banner else len(text), pos + 20000)
+    return _CRASH_KERNEL_RE.search(text, pos, end) is not None
+
+
+def _crash_kernel_parts(text: str) -> list:
+    """(start, end) of what every kdump crash kernel in text printed."""
+    boundaries = _boundaries(_BOOT_BOUNDARY_RE, text)
+    ends = [m.start() for m in boundaries[1:]] + [len(text)]
+    return [(match.start(), end) for match, end in zip(boundaries, ends)
+            if match.group(1) and _is_crash_kernel(text, match.end())]
+
+
+def _split_ports(serial_output: str):
+    """The console text of port 1 and of port 2 ('' if it was not merged)."""
+    port1, header, port2 = serial_output.rpartition(PORT2_HEADER)
+    return (port1, port2) if header else (serial_output, '')
+
+
+def restarted_since(serial_output: str, previous: str) -> bool:
+    """Whether a boot started after the console text `previous` was read."""
+    # Port 1 only: the ports do not show the start at the same moment.
+    now, before = (without_latest_boot(_split_ports(text)[0])
+                   for text in (serial_output, previous))
+    # The console drops its oldest text, so `now` can also be shorter.
+    return len(now) > len(before) or now[-2000:] != before[-2000:]
+
+
+def without_latest_boot(serial_output: str) -> str:
+    """The console text as it was before the latest boot started."""
+    port1, port2 = (text[:len(text) - len(latest_boot_output(text))]
+                    for text in _split_ports(serial_output))
+    return f'{port1}{PORT2_HEADER}{port2}' if port2 else port1
+
+
 def latest_boot_completed(serial_output: str) -> bool:
     """Whether the most recent boot in serial_output reached userspace.
 
     Only markers printed after `latest_boot_output()` count, so a successful
     boot earlier in the buffer cannot vouch for a boot that is still hanging
     (for example in the dracut device-wait loop or a stalled Windows boot).
-    Without a banner the whole buffer is searched.
+    Without a banner the whole buffer is searched. The crash kernel that saves
+    a memory dump after a panic does not count.
     """
     tail = latest_boot_output(serial_output)
-    return any(re.search(marker, tail, re.IGNORECASE)
-               for marker in BOOT_SUCCESS_MARKERS)
+    crash_kernels = _crash_kernel_parts(tail)
+    return any(not any(start <= match.start() < end
+                       for start, end in crash_kernels)
+               for marker in BOOT_SUCCESS_MARKERS
+               for match in re.finditer(marker, tail, re.IGNORECASE))
+
+
+# Separates the ports in the merged text. Each port has its own boot starts.
+PORT2_HEADER = '\n--- serial port 2 ---\n'
 
 
 def merge_windows_serial_output(port1: str, port2: str, vm_status: str) -> str:
@@ -461,7 +548,28 @@ def merge_windows_serial_output(port1: str, port2: str, vm_status: str) -> str:
     # the whole buffer, including a potentially current failure.
     if vm_status == 'RUNNING' and latest_boot_completed(port1):
         port2 = latest_boot_output(port2)
-    return f"{port1}\n{port2}"
+    return f"{port1}{PORT2_HEADER}{port2}"
+
+
+def finished_boot_spans(serial_output: str) -> List[Tuple[int, int]]:
+    """Return the (start, end) spans printed after their own boot finished.
+
+    Each span runs from the first success marker of a boot to the start of
+    the next boot, so a finished boot never vouches for the one after it.
+    """
+    bounds = [0]
+    bounds += [m.start()
+               for m in _boundaries(_BOOT_BOUNDARY_RE, serial_output)]
+    bounds.append(len(serial_output))
+    spans = []
+    for start, end in zip(bounds, bounds[1:]):
+        boot = serial_output[start:end]
+        found = [re.search(marker, boot, re.IGNORECASE)
+                 for marker in BOOT_SUCCESS_MARKERS]
+        done = [m.end() for m in found if m]
+        if done:
+            spans.append((start + min(done), end))
+    return spans
 
 
 # OOM kill evidence: the kill line ('Memory cgroup out of memory: Killed
@@ -549,6 +657,12 @@ _BOOT_BOUNDARY_RE = re.compile(
         r'Booting from (?:Hard Disk|Floppy|DVD/CD)',
     ])
 )
+# The firmware gave up on a boot option and tries the next one.
+_BOOT_OPTION_FAILED_RE = re.compile(
+    r'BdsDxe: failed to start Boot[0-9A-Fa-f]{4}\b|^Boot failed', re.MULTILINE)
+# Command line of the crash kernel that kdump starts after a panic.
+_CRASH_KERNEL_RE = re.compile(
+    r'command line: .*\b(?:elfcorehdr=|reset_devices\b)', re.IGNORECASE)
 # Kernel command line: 'BOOT_IMAGE=(hd0,gpt2)/vmlinuz-5.14.0-427.el9.x86_64'
 _BOOT_IMAGE_RE = re.compile(r'\bBOOT_IMAGE=\S*?vmlinuz-' + _KVER + r'(?=\s|$)')
 # Panic trace header printed after the panic line:
@@ -837,12 +951,24 @@ def analyze_serial_output(
         )
 
     detected_errors: List[DetectedError] = []
+    finished_spans = finished_boot_spans(serial_output)
+
+    def _after_boot(pos: int) -> bool:
+        return any(start <= pos < end for start, end in finished_spans)
 
     # Check each pattern. Serial console buffers accumulate across reboots,
     # so use the newest matching line over all of the pattern's expressions
     # (see _select_matches); fstab device findings keep one match per device
     # or mount point of the latest boot.
-    boot_start = len(serial_output) - len(latest_boot_output(serial_output))
+    ports = _split_ports(serial_output)
+    boot_starts = [len(text) - len(latest_boot_output(text)) for text in ports]
+    port2_start = len(serial_output) - len(ports[1])
+
+    def _in_latest_boot(pos: int) -> bool:
+        if ports[1] and pos >= port2_start:
+            return pos - port2_start >= boot_starts[1]
+        return pos >= boot_starts[0]
+
     for pattern_def in BOOT_ERROR_PATTERNS:
         # OS scoping: skip patterns authored for a different OS. 'any'
         # patterns always run; an 'unknown' os_type (detection failed,
@@ -853,11 +979,21 @@ def analyze_serial_output(
                 and pattern_def.os != os_type):
             continue
         multi = pattern_def.name in _FSTAB_MULTI_MATCH_NAMES
-        for match in _select_matches(pattern_def, serial_output, boot_start):
+        for match in _select_matches(
+                pattern_def, serial_output, _in_latest_boot, _after_boot):
             logger.info(f"Detected pattern: {pattern_def.name} - {match.group(0)}")
 
+            boot_pos = match.start()
+            if pattern_def.name in BOOT_HINT_PATTERNS:
+                # A boot without firmware lines starts at 'Linux version'.
+                # GRUB's lines and the time stamp before it belong to it.
+                following = _BOOT_BOUNDARY_RE.search(serial_output, boot_pos)
+                if following and following.group(1):  # 'Linux version'
+                    boot_pos = following.start()
+            earlier_boot = not _in_latest_boot(boot_pos)
             # Avoid duplicate errors for the same category
             if any(err.category == pattern_def.category
+                   and err.earlier_boot == earlier_boot
                    and err.description == pattern_def.description
                    and (not multi or err.name != pattern_def.name)
                    for err in detected_errors):
@@ -888,6 +1024,12 @@ def analyze_serial_output(
                 kernel_version = extract_grub_initrd_kernel_version(
                     match.group(0)
                 )
+            elif pattern_def.name == GRUB_EFI_GRUBENV_PATTERN:
+                vendor = match.group(0).split('/grubenv')[0].rsplit('/', 1)[1]
+                fixes = [fix.replace('VENDOR', vendor) for fix in fixes]
+            elif pattern_def.name == KERNEL_DEBUG_PATTERN:
+                version = match.group(0).split()[-1].rsplit('+', 1)[0]
+                fixes = [fix.replace('VERSION', version) for fix in fixes]
 
             detected_errors.append(DetectedError(
                 name=pattern_def.name,
@@ -899,8 +1041,17 @@ def analyze_serial_output(
                 context_lines=context,
                 matched_line_index=match_idx,
                 kernel_version=kernel_version,
-                root_device=root_device
+                root_device=root_device,
+                earlier_boot=earlier_boot
             ))
+
+    # A new default kernel is only kept when grubenv exists.
+    for debug in detected_errors:
+        if debug.name == KERNEL_DEBUG_PATTERN:
+            debug.suggested_fixes[:0] = [
+                fix for err in detected_errors for fix in err.suggested_fixes
+                if err.name == GRUB_EFI_GRUBENV_PATTERN
+                and err.earlier_boot == debug.earlier_boot]
 
     # Deduplicate with two tiers:
     # Tier 1 (catch-all): emergency mode - remove if ANY other error exists
@@ -930,41 +1081,51 @@ def analyze_serial_output(
                 and err.category not in SURVIVES_BOOT_SUCCESS_CATEGORIES
                 and err.severity != 'warning')
 
-    if len(detected_errors) > 1:
-        # Tier 1 is additionally gated on CRITICAL severity: emergency mode
-        # is itself a critical boot-blocker, so only a finding that names a
-        # critical root cause may replace it. Error-level companions (e.g.
-        # systemd_no_console, which fires on EVERY emergency entry because
-        # root is locked on GCP images, or an ordering-cycle report) are
-        # symptoms/context — letting them suppress the catch-all demotes a
-        # real emergency incident to a lone ERROR whose fix text points at
-        # a "failure reported above" that no longer exists.
-        has_non_catchall = any(
-            _is_boot_root_cause(e) and e.severity == 'critical'
-            and e.description not in _CATCH_ALL
-            for e in detected_errors
-        )
-        if has_non_catchall:
-            detected_errors = [
-                e for e in detected_errors
-                if e.description not in _CATCH_ALL
+    def _drop_symptoms(errors: List[DetectedError]) -> List[DetectedError]:
+        if len(errors) > 1:
+            # Tier 1 is additionally gated on CRITICAL severity: emergency mode
+            # is itself a critical boot-blocker, so only a finding that names a
+            # critical root cause may replace it. Error-level companions (e.g.
+            # systemd_no_console, which fires on EVERY emergency entry because
+            # root is locked on GCP images, or an ordering-cycle report) are
+            # symptoms/context — letting them suppress the catch-all demotes a
+            # real emergency incident to a lone ERROR whose fix text points at
+            # a "failure reported above" that no longer exists.
+            has_non_catchall = any(
+                _is_boot_root_cause(e) and e.severity == 'critical'
+                and e.description not in _CATCH_ALL
+                for e in errors
+            )
+            if has_non_catchall:
+                errors = [
+                    e for e in errors
+                    if e.description not in _CATCH_ALL
+                ]
+        if len(errors) > 1:
+            # Tier 2 is category-scoped AND root-cause gated: a generic symptom
+            # is only demoted when a genuine root-cause finding of the SAME
+            # category exists. A finding from an unrelated category (e.g. a
+            # stale ssh auth error or a cpu_lockup runtime condition in the
+            # serial buffer) must never erase fstab boot-blockers, and
+            # warnings/runtime findings never demote anything.
+            root_cause_categories = {
+                e.category for e in errors
+                if _is_boot_root_cause(e) and e.description not in _GENERIC_SYMPTOM
+            }
+            errors = [
+                e for e in errors
+                if e.description not in _GENERIC_SYMPTOM
+                or e.category not in root_cause_categories
             ]
-    if len(detected_errors) > 1:
-        # Tier 2 is category-scoped AND root-cause gated: a generic symptom
-        # is only demoted when a genuine root-cause finding of the SAME
-        # category exists. A finding from an unrelated category (e.g. a
-        # stale ssh auth error or a cpu_lockup runtime condition in the
-        # serial buffer) must never erase fstab boot-blockers, and
-        # warnings/runtime findings never demote anything.
-        root_cause_categories = {
-            e.category for e in detected_errors
-            if _is_boot_root_cause(e) and e.description not in _GENERIC_SYMPTOM
-        }
-        detected_errors = [
-            e for e in detected_errors
-            if e.description not in _GENERIC_SYMPTOM
-            or e.category not in root_cause_categories
-        ]
+        return errors
+
+    # An error of an earlier boot neither explains nor hides one of the
+    # latest boot.
+    current = _drop_symptoms([e for e in detected_errors if not e.earlier_boot])
+    earlier = _drop_symptoms([e for e in detected_errors if e.earlier_boot])
+    reported = {(e.category, e.description) for e in current}
+    detected_errors = current + [
+        e for e in earlier if (e.category, e.description) not in reported]
 
     # Boot success detection: if VM is RUNNING and the LATEST boot completed
     # successfully, clear non-emergency errors entirely.
@@ -987,8 +1148,12 @@ def analyze_serial_output(
     if vm_status == 'RUNNING' and suppressible:
         # Find the position of the last boot success marker
         last_success_pos = -1
+        crash_kernels = _crash_kernel_parts(serial_output)
         for marker in _BOOT_SUCCESS_MARKERS:
             for match in re.finditer(marker, serial_output, re.IGNORECASE):
+                if any(start <= match.start() < end
+                       for start, end in crash_kernels):
+                    continue
                 last_success_pos = max(last_success_pos, match.end())
 
         # Find the position of the last detected error. Use the full
@@ -997,15 +1162,19 @@ def analyze_serial_output(
         # Skip survives-boot-success categories: they are exempt from
         # suppression anyway, so a post-marker ssh/filesystem line must not
         # veto the clearing of stale boot-blocker noise from an older boot.
+        # Hints do not show that the boot failed.
         last_error_pos = -1
         for err in all_detected:
-            if err.category in SURVIVES_BOOT_SUCCESS_CATEGORIES:
+            if (err.category in SURVIVES_BOOT_SUCCESS_CATEGORIES
+                    or err.name in BOOT_HINT_PATTERNS):
                 continue
             for match in re.finditer(
                 re.escape(err.detected_pattern), serial_output, re.IGNORECASE
             ):
+                if (err.name in IGNORE_AFTER_BOOT_PATTERNS
+                        and _after_boot(match.start())):
+                    continue
                 last_error_pos = max(last_error_pos, match.end())
-
         # Boot succeeded only if success marker appears AFTER all errors
         boot_completed = (
             last_success_pos > 0 and last_success_pos > last_error_pos
@@ -1070,17 +1239,38 @@ def analyze_serial_output(
                     e for e in detected_errors if e.category != 'disk_full'
                 ]
 
+    # A missing grubenv alone is no fault: the VM boots without it.
+    detected_errors = [
+        e for e in detected_errors
+        if e.name != GRUB_EFI_GRUBENV_PATTERN
+        or any(other is not e and other.earlier_boot == e.earlier_boot
+               for other in detected_errors)
+    ]
 
-    # Keep historical OOM evidence, but only the latest boot can justify
-    # a resize, just as in repair's oom_resize_blocker().
+    # Only the latest boot can justify a change. What an earlier boot printed
+    # stays in the report as history, without fix commands.
     for err in detected_errors:
-        if err.category == 'oom' and not has_oom_kill(latest_boot_output(serial_output)):
-            err.earlier_boot = True
-            err.description = "The out-of-memory kill is from an earlier boot"
+        if err.earlier_boot:
             err.suggested_fixes = []
+            if err.category == 'oom':
+                err.description = "The out-of-memory kill is from an earlier boot"
+    if latest_boot_completed(ports[0]):
+        latest_boot = 'completed'
+    elif _boundaries(_BOOT_BOUNDARY_RE, ports[0]):
+        latest_boot = 'not_completed'
+    else:
+        latest_boot = 'unknown'
 
     # Determine diagnosis status and recommendations
-    if detected_errors:
+    if detected_errors and all(e.earlier_boot for e in detected_errors):
+        diagnosis_status = "boot_errors_detected"
+        recommendations = [
+            "The errors are from an earlier boot; the latest boot shows none",
+            "No repair is needed: the latest boot finished"
+            if latest_boot == 'completed'
+            else "The latest boot has not finished yet; run diagnose again"
+        ]
+    elif detected_errors:
         diagnosis_status = "boot_errors_detected"
         recommendations = [
             f"Found {len(detected_errors)} boot error(s) in serial console output",
@@ -1108,5 +1298,6 @@ def analyze_serial_output(
         status=vm_status,
         diagnosis_status=diagnosis_status,
         boot_errors=detected_errors,
-        recommendations=recommendations
+        recommendations=recommendations,
+        latest_boot=latest_boot
     )

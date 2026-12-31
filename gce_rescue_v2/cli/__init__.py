@@ -330,6 +330,8 @@ SUPPORTED FIXES
     - grub: Reinstalls GRUB and regenerates its configuration (Linux)
     - initramfs: Rebuilds the initramfs of the kernel that failed to boot
       (boots the previous kernel if the rebuild fails) (Linux)
+    - machine_id: Regenerates a missing, empty or invalid /etc/machine-id
+      (Linux)
     - selinux: Schedules a full relabel (/.autorelabel); switches
       SELINUXTYPE= to the installed policy or reinstalls a missing one
       (selinux=0 on the kernel command line if that is not possible);
@@ -488,8 +490,10 @@ def _add_rescue_args(parser: argparse.ArgumentParser):
         dest='rescue_image',
         default=None,
         help=(
-            'Custom rescue disk image URL. Image OS family (linux/windows)'
-            ' and architecture (x86_64/arm64) must match the target VM,'
+            'Custom rescue disk image URL. Image OS family (linux/windows),'
+            ' architecture (x86_64/arm64) and firmware must match the target'
+            ' VM (a VM that boots with BIOS needs an image without'
+            ' UEFI_COMPATIBLE),'
             ' otherwise the rescue is blocked at pre-flight. Accepts a'
             ' specific image URL (projects/PROJECT/global/images/IMAGE)'
             ' or an image family URL'
@@ -534,7 +538,8 @@ def _add_repair_args(parser: argparse.ArgumentParser):
         '--no-snapshot',
         dest='snapshot',
         action='store_false',
-        help='Skip snapshot creation (faster but riskier)'
+        help='Skip snapshot creation (faster but riskier). Not possible for'
+             ' filesystem and disk-full repairs'
     )
 
     image_group = parser.add_argument_group('IMAGE FLAGS')
@@ -544,8 +549,10 @@ def _add_repair_args(parser: argparse.ArgumentParser):
         dest='rescue_image',
         default=None,
         help=(
-            'Custom rescue disk image URL. Image OS family (linux/windows)'
-            ' and architecture (x86_64/arm64) must match the target VM,'
+            'Custom rescue disk image URL. Image OS family (linux/windows),'
+            ' architecture (x86_64/arm64) and firmware must match the target'
+            ' VM (a VM that boots with BIOS needs an image without'
+            ' UEFI_COMPATIBLE),'
             ' otherwise the rescue is blocked at pre-flight. Accepts a'
             ' specific image URL (projects/PROJECT/global/images/IMAGE)'
             ' or an image family URL'

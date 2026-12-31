@@ -258,8 +258,8 @@ class TestFixExecutionOrdering:
     def test_execution_order_constant(self):
         """filesystem first, disk_full before fstab, selinux before grub, plus windows_boot_manager."""
         assert FIX_EXECUTION_ORDER == [
-            'filesystem', 'disk_full', 'fstab', 'initramfs', 'selinux', 'grub',
-            'windows_boot_manager',
+            'filesystem', 'disk_full', 'fstab', 'machine_id', 'initramfs',
+            'selinux', 'grub', 'windows_boot_manager',
         ]
 
     def test_categories_sorted_into_execution_order(self):
@@ -308,7 +308,8 @@ class TestFixExecutionOrdering:
                 {'category': 'zeta_future', 'severity': 'critical'},
                 {'category': 'grub', 'severity': 'critical'},
                 {'category': 'alpha_future', 'severity': 'critical'},
-                {'category': 'fstab', 'severity': 'critical'},
+                {'category': 'fstab', 'severity': 'critical',
+                 'detected_pattern': 'UUID=1234-abcd does not exist'},
             ]
         }
         with patch(
@@ -779,6 +780,35 @@ class TestRepairHardening:
         assert result is sentinel
         assert flow.called
 
+    @pytest.mark.parametrize('categories', [
+        ['disk_full'], ['fstab', 'disk_full']])
+    def test_disk_full_repair_refuses_no_snapshot(self, categories):
+        """It runs fsck and resizes the filesystem of the original disk."""
+        config = RescueConfig(create_snapshot=False, resize_disk_gb=5)
+        orch = self._make_orchestrator(config=config)
+        orch._log_error = MagicMock()
+        diagnosis = {'boot_errors': [
+            {'category': c, 'severity': 'critical', 'detected_pattern': 'x'}
+            for c in categories]}
+        with patch.object(orch, '_run_repair_flow') as flow:
+            result = orch.execute(diagnosis)
+        flow.assert_not_called()
+        assert result['status'] == 'error'
+        assert 'disk-full repair requires a snapshot' in result['error']
+        assert '--resize-disk-gb=0' in orch._log_error.call_args.args[0]
+
+    def test_skipped_resize_allows_no_snapshot(self):
+        config = RescueConfig(create_snapshot=False, resize_disk_gb=0)
+        orch = self._make_orchestrator(config=config)
+        diagnosis = {'boot_errors': [
+            {'category': c, 'severity': 'critical', 'detected_pattern': 'x'}
+            for c in ('fstab', 'disk_full')]}
+        with patch.object(orch, '_generate_repair_script',
+                          return_value='script'):
+            with patch.object(orch, '_run_repair_flow') as flow:
+                orch.execute(diagnosis)
+        flow.assert_called_once()
+
     # --- verification-timeout floors and require_snapshot propagation ---
 
     def _run_flow_capture_config(self, config=None, categories=None):
@@ -805,6 +835,12 @@ class TestRepairHardening:
         cfg = self._run_flow_capture_config(
             categories=['filesystem', 'fstab', 'grub']
         )
+        assert cfg.verification_timeout_override == 1800
+        assert cfg.require_snapshot is True
+
+    def test_disk_full_gets_the_same_floor_and_requires_snapshot(self):
+        """It also runs e2fsck -f on the whole original disk."""
+        cfg = self._run_flow_capture_config(categories=['disk_full'])
         assert cfg.verification_timeout_override == 1800
         assert cfg.require_snapshot is True
 
@@ -1876,7 +1912,7 @@ class TestSupportedCategories:
     def test_supported_set_is_exactly_the_shipped_scripts(self):
         """The full auto-repairable set — update when a new fix script lands."""
         assert SUPPORTED_FIX_CATEGORIES == {
-            'fstab', 'grub', 'disk_full', 'initramfs', 'selinux',
+            'fstab', 'grub', 'disk_full', 'initramfs', 'machine_id', 'selinux',
             'windows_boot_manager',
         }
 
@@ -3051,6 +3087,32 @@ class TestDiskFullRepair:
         assert 'requires explicit --resize-disk-gb' in out
 
 
+@pytest.mark.parametrize("completed", [False, True])
+def test_linux_boot_verification_requires_latest_boot_completion(completed):
+    compute = _make_compute()
+    serial = (
+        "Linux version 6.1 old\n"
+        "Reached target multi-user.target\n"
+        "Linux version 6.1 new\n"
+        "Starting device discovery\n"
+    )
+    if completed:
+        serial += "Reached target multi-user.target\n"
+    request = Mock()
+    request.execute.return_value = {"contents": serial}
+    compute.instances.return_value.getSerialPortOutput.return_value = request
+    orch = RepairOrchestrator(compute, "proj", "zone-a", "vm", logger=_make_logger())
+    orch._os_type = "linux"
+    orch._create_tracked_client = lambda label: compute
+    sleeps = []
+    with patch("gce_rescue_v2.orchestration.repair.time.sleep",
+               side_effect=lambda s: sleeps.append(s)), \
+            patch("gce_rescue_v2.orchestration.repair.sys.stdout"):
+        result = orch._verify_boot_after_repair()
+    assert result["verified"] is (True if completed else None)
+    assert sum(sleeps) == (45 if completed else 150)
+
+
 class TestWindowsBootVerificationWait:
     """Boot verification wait budget for windows_boot_manager repairs."""
 
@@ -3108,7 +3170,7 @@ class TestWindowsBootVerificationWait:
         assert result['verified'] is True
         assert result['errors'] == []
 
-    def test_windows_boot_manager_uses_full_180s_budget_when_quiet(self):
+    def test_windows_boot_manager_cannot_confirm_quiet_boot(self):
         from gce_rescue_v2.orchestration.repair import WINDOWS_BOOT_WAIT_SECONDS
 
         compute = _make_compute()
@@ -3139,7 +3201,7 @@ class TestWindowsBootVerificationWait:
             result = orch._verify_boot_after_repair(['windows_boot_manager'])
 
         assert sum(sleeps) == WINDOWS_BOOT_WAIT_SECONDS
-        assert result['verified'] is True
+        assert result['verified'] is None
         assert result['errors'] == []
 
     @pytest.mark.parametrize("previous_error", [
@@ -3264,6 +3326,6 @@ class TestWindowsBootVerificationWait:
             result = orch._verify_boot_after_repair(['windows_boot_manager'])
 
         assert sum(sleeps) == WINDOWS_BOOT_WAIT_SECONDS
-        assert result['verified'] is True
+        assert result['verified'] is None
         assert result['errors'] == []
 

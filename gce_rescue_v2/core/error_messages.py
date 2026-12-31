@@ -37,9 +37,15 @@ class ErrorSuggestion:
         self.commands = commands or []
 
     def format(self, vm_name: str = None, zone: str = None, project: str = None,
-               disk_name: str = None) -> str:
-        """Format the error with context-specific details."""
+               disk_name: str = None, api_error: str = None) -> str:
+        """Format the error with context-specific details.
+
+        The causes are only guesses, so pass the message of the API as
+        api_error to show it too.
+        """
         lines = [f"{error_prefix()} {self.message}"]
+        if api_error:
+            lines.append(f"Compute Engine reported: {api_error}")
 
         if self.causes:
             lines.append("")
@@ -124,6 +130,20 @@ VM_START_TIMEOUT = ErrorSuggestion(
         "gcloud compute instances describe {vm_name} --zone={zone} --project={project} --format='value(status)'",
         "gcloud compute instances get-serial-port-output {vm_name} --zone={zone} --project={project}",
         "gcloud compute project-info describe --project={project} --format='value(quotas)'",
+    ]
+)
+
+VM_START_QUOTA_EXCEEDED = ErrorSuggestion(
+    message="Failed to start VM: quota exceeded",
+    causes=[
+        "The region's quota for CPUs, GPUs or IP addresses is used up",
+    ],
+    suggestions=[
+        "Check the region's quotas and request an increase if needed",
+        "Or stop VMs in the region that are not needed",
+    ],
+    commands=[
+        "gcloud compute regions list --project={project}",
     ]
 )
 
@@ -246,6 +266,26 @@ TRUSTED_IMAGE_BLOCKED = ErrorSuggestion(
         "projects/IMAGE_PROJECT/global/images/IMAGE",
         "An image family also works: .../global/images/family/FAMILY",
         "Ask your organization admin which image projects are permitted",
+    ],
+    commands=[
+        "gce-rescue rescue {vm_name} --zone={zone} --project={project}"
+        " --rescue-image=projects/IMAGE_PROJECT/global/images/IMAGE",
+    ]
+)
+
+RESCUE_IMAGE_FIRMWARE = ErrorSuggestion(
+    message="Compute Engine refused the rescue disk: its UEFI setting is not"
+            " the one of the VM",
+    causes=[
+        "The VM boots with BIOS (its boot disk has no UEFI_COMPATIBLE feature),"
+        " but the rescue image is a UEFI image, like the default one",
+        "Or the VM boots with UEFI, but --rescue-image is a BIOS image",
+    ],
+    suggestions=[
+        "For a BIOS VM, use --rescue-image with an image without the"
+        " UEFI_COMPATIBLE guest OS feature; for a UEFI VM, one with it",
+        "'gcloud compute images describe IMAGE' lists the guestOsFeatures of"
+        " an image",
     ],
     commands=[
         "gce-rescue rescue {vm_name} --zone={zone} --project={project}"
@@ -442,6 +482,10 @@ def get_error_suggestion(error_msg: str, operation: str = None) -> Optional[Erro
     if 'trustedimageprojects' in error_lower or 'trusted image' in error_lower:
         return TRUSTED_IMAGE_BLOCKED
 
+    # Rescue image with another firmware setting than the VM
+    if 'uefi setting must be the same' in error_lower:
+        return RESCUE_IMAGE_FIRMWARE
+
     # Insufficient OAuth scopes (check before generic permission errors)
     if 'insufficient authentication scopes' in error_lower or 'insufficientpermissions' in error_lower:
         return INSUFFICIENT_SCOPES
@@ -459,6 +503,11 @@ def get_error_suggestion(error_msg: str, operation: str = None) -> Optional[Erro
     if operation == 'set_machine_type' and (
             'quota' in error_lower or 'machinetype' in error_lower):
         return MACHINE_TYPE_CHANGE_FAILED
+
+    # A VM that cannot start for lack of quota (check before the generic
+    # quota check, which describes disks)
+    if operation == 'start_vm' and 'quota' in error_lower:
+        return VM_START_QUOTA_EXCEEDED
 
     # Disk resize cooldown / rate limit (check before generic 'limit' quota check)
     if 'cannot be resized' in error_lower or 'rate limit' in error_lower:

@@ -1,13 +1,16 @@
 """Tests for DiagnoseOperation: serial console analysis, error handling, edge cases."""
 
 import logging
+import re
 import time
 from unittest.mock import Mock, patch, MagicMock
 
 import pytest
 from googleapiclient.errors import HttpError
 
-from gce_rescue_v2.core.diagnosis import analyze_serial_output
+from gce_rescue_v2.core.diagnosis import (
+    BOOT_ERROR_PATTERNS, analyze_serial_output,
+)
 from gce_rescue_v2.operations.diagnose import DiagnoseOperation
 from gce_rescue_v2.operations.base import OperationResult
 from gce_rescue_v2.utils.report_formatter import DiagnosisReportFormatter
@@ -929,6 +932,70 @@ class TestDiagnoseDiskFull:
         assert data['diagnosis_status'] == 'healthy'
         assert data['boot_errors'] == []
 
+    def test_enospc_followed_by_closing_quote_detected(self):
+        """Go agents wrap the OS error in a quoted message ending in '"'."""
+        serial = (
+            "[  241.693421] EXT4-fs (sda1): mounted filesystem with ordered data mode\n"
+            'OSConfigAgent Error: write /var/lib/google_osconfig/state.tmp: '
+            'no space left on device"\n'
+        )
+        data = _diagnose(serial)
+        assert data['diagnosis_status'] == 'boot_errors_detected'
+        names = [e['name'] for e in data['boot_errors']]
+        assert 'disk_full_no_space' in names
+
+    def test_enospc_followed_by_period_detected(self):
+        """A message terminated with a period is still an ENOSPC report."""
+        serial = (
+            "[  241.693421] EXT4-fs (sda1): mounted filesystem with ordered data mode\n"
+            "systemd-journald[312]: Failed to write entry: "
+            "No space left on device.\n"
+        )
+        data = _diagnose(serial)
+        assert data['diagnosis_status'] == 'boot_errors_detected'
+        names = [e['name'] for e in data['boot_errors']]
+        assert 'disk_full_no_space' in names
+
+    def test_enospc_followed_by_closing_paren_detected(self):
+        """Python OSError text ends with ')' after the phrase."""
+        serial = (
+            "[  241.693421] EXT4-fs (sda1): mounted filesystem with ordered data mode\n"
+            "OSError: [Errno 28] (28, No space left on device)\n"
+        )
+        data = _diagnose(serial)
+        assert data['diagnosis_status'] == 'boot_errors_detected'
+        names = [e['name'] for e in data['boot_errors']]
+        assert 'disk_full_no_space' in names
+
+    def test_enospc_inotify_with_trailing_punctuation_not_flagged(self):
+        """The inotify/cgroup exclusions still apply to punctuated lines."""
+        serial = (
+            "[    0.000000] Linux version 6.1.0-18-cloud-amd64 (debian-kernel)\n"
+            "[   12.000000] systemd[1]: Startup finished in 4.2s (kernel) "
+            "+ 8.1s (userspace) = 12.3s.\n"
+            'tail: inotify cannot be used, reverting to polling: '
+            'no space left on device"\n'
+            "kubelet[1543]: mkdir /sys/fs/cgroup/memory/kubepods/pod9f3: "
+            "no space left on device.\n"
+        )
+        data = _diagnose(serial)
+        assert data['diagnosis_status'] == 'healthy'
+        assert data['boot_errors'] == []
+
+    def test_enospc_followed_by_text_not_flagged(self):
+        """The phrase followed by more words (or a long run) must not match."""
+        serial = (
+            "[    0.000000] Linux version 6.1.0-18-cloud-amd64 (debian-kernel)\n"
+            "[   12.000000] systemd[1]: Startup finished in 4.2s (kernel) "
+            "+ 8.1s (userspace) = 12.3s.\n"
+            'startup-script[900]: INFO: alert on "No space left on device", '
+            'then page oncall\n'
+            'startup-script[900]: INFO: grep for No space left on device"""".\n'
+        )
+        data = _diagnose(serial)
+        assert data['diagnosis_status'] == 'healthy'
+        assert data['boot_errors'] == []
+
     def test_enospc_noise_does_not_mask_fstab_finding(self):
         """inotify ENOSPC noise must not dedupe away a real fstab failure.
 
@@ -1722,6 +1789,41 @@ class TestDiagnoseFilesystemRedTeamRegressions:
         categories = {e['category'] for e in data['boot_errors']}
         assert 'cpu_lockup' in categories
         assert 'fstab' in categories
+
+    @pytest.mark.parametrize("marker, expected", [
+        ("systemd[1]: Startup finished in 5s.", True),
+        ("[  400.101332] systemd[1]: Startup finished in 5s.", True),
+        ("Startup finished in 5s.", True),
+        (
+            "Dec 27 10:00:00 vm systemd[1]: Startup finished in 5s.",
+            True,
+        ),
+        (
+            "Dec 27 10:00:00 vm systemd[1781]: Startup finished in 107ms.",
+            False,
+        ),
+        ("[  OK  ] Startup finished in 5s.", True),
+        ("systemd[1781]: Startup finished in 107ms.", False),
+        ("[  400.101332] systemd[1781]: Startup finished in 107ms.", False),
+    ])
+    def test_boot_success_marker_formats(self, marker, expected):
+        """Only genuine system startup markers indicate boot completion."""
+        from gce_rescue_v2.core.diagnosis import latest_boot_completed
+
+        assert latest_boot_completed(marker + "\n") == expected
+
+    def test_user_session_does_not_hide_cpu_lockup(self):
+        """User session startup must not suppress CPU lockup findings."""
+        serial = (
+            "[  241.693421] watchdog: BUG: soft lockup - "
+            "CPU#0 stuck for 22s! [stress-ng-cpu:1523]\n"
+            "[  400.101332] systemd[1781]: Startup finished in 107ms.\n"
+        )
+        data = _diagnose(serial)
+        assert data['diagnosis_status'] == 'boot_errors_detected'
+        assert 'cpu_lockup_soft_lockup' in [
+            e['name'] for e in data['boot_errors']
+        ]
 
     def test_recovered_lockup_before_boot_success_is_suppressed(self):
         """A lockup that happened BEFORE the last successful boot marker on a
@@ -2622,6 +2724,135 @@ class TestDracutInitramfsDetection:
 
 
 # ---------------------------------------------------------------------------
+# TestDebugKernelBootDetection (grubenv missing on the EFI partition)
+# ---------------------------------------------------------------------------
+
+class TestDebugKernelBootDetection:
+    """GRUB finds no grubenv on the EFI partition and boots a debug kernel."""
+
+    # RHEL 8.10, UEFI, LVM root.
+    GRUBENV = (
+        "error: ../../grub-core/fs/fshelp.c:258:file "
+        "`/EFI/redhat/grubenv' not found.\n"
+    )
+    KERNEL = (
+        "Linux version 4.18.0-553.180.1.el8_10.x86_64+debug (mockbuild@x)\n"
+        "Command line: BOOT_IMAGE=(hd0,gpt1)/vmlinuz-4.18.0-553.180.1.el8_10."
+        "x86_64+debug root=/dev/mapper/rootvg-rootLV ro "
+        "rd.lvm.lv=rootvg/rootLV\n"
+    )
+    DRACUT = (
+        "dracut-initqueue[451]: Warning: dracut-initqueue timeout - starting "
+        "timeout scripts\n"
+        "dracut-initqueue[451]: Warning: Could not boot.\n"
+        "Warning: /dev/mapper/rootvg-rootLV does not exist\n"
+        "Entering emergency mode. Exit the shell to continue.\n"
+    )
+    FIRMWARE = 'BdsDxe: starting Boot0001 "UEFI Google PersistentDisk"\n'
+    BOOTED = "systemd[1]: Startup finished in 4.2s (kernel) + 8.1s = 12.3s.\n"
+    EDITENV = "grub2-editenv /boot/efi/EFI/redhat/grubenv create"
+    GRUBBY = ("grubby --set-default="
+              "/boot/vmlinuz-4.18.0-553.180.1.el8_10.x86_64 ")
+
+    @staticmethod
+    def _by_name(serial):
+        return {e['name']: e for e in _diagnose(serial)['boot_errors']}
+
+    @pytest.mark.parametrize('firmware', ['', FIRMWARE])
+    def test_grubenv_and_debug_kernel_reported(self, firmware):
+        errors = self._by_name(
+            firmware + self.GRUBENV + self.KERNEL + self.DRACUT)
+        assert {'initramfs_dracut_timeout',
+                'lvm_dracut_device_missing'} < set(errors)
+        for name in ('grub_efi_grubenv_missing', 'kernel_debug_booted'):
+            assert errors[name]['severity'] == 'warning'
+            assert not errors[name].get('earlier_boot')
+        create, set_default = errors['kernel_debug_booted']['suggested_fixes']
+        assert self.EDITENV in create
+        assert self.GRUBBY in set_default
+
+    def test_debug_kernel_without_grubenv_line(self):
+        errors = self._by_name("[    0.000000] " + self.KERNEL + self.DRACUT)
+        fixes = errors['kernel_debug_booted']['suggested_fixes']
+        assert len(fixes) == 1 and self.GRUBBY in fixes[0]
+
+    def test_normal_kernel_not_reported(self):
+        errors = self._by_name(
+            self.KERNEL.replace('+debug', '') + self.DRACUT)
+        assert 'initramfs_dracut_timeout' in errors
+        assert 'kernel_debug_booted' not in errors
+
+    @pytest.mark.parametrize('vendor', ['redhat', 'rocky', 'centos'])
+    def test_missing_grubenv_not_reported_alone(self, vendor):
+        grubenv = self.GRUBENV.replace('redhat', vendor)
+        kernel = self.KERNEL.replace('+debug', '')
+        assert self._by_name(grubenv + kernel) == {}
+        errors = self._by_name(grubenv + kernel + self.DRACUT)
+        assert (f'/EFI/{vendor}/grubenv create'
+                in errors['grub_efi_grubenv_missing']['suggested_fixes'][0])
+
+    @pytest.mark.parametrize('wrapped', [
+        "fshelp.c:258:file `/EFI/almalinux/grubenv' not\nfound.\n",
+        "fshelp.c:258:file\n`/EFI/almalinux/grubenv' not found.\n",
+        "fshelp.c:258:file `/EFI/almalinux/grubenv'\nnot found.\n",
+    ])
+    def test_wrapped_grubenv_line(self, wrapped):
+        """GRUB breaks the line at the right edge of the console."""
+        errors = self._by_name("error: ../../grub-core/fs/" + wrapped
+                               + self.KERNEL + self.DRACUT)
+        create = errors['kernel_debug_booted']['suggested_fixes'][0]
+        assert '/boot/efi/EFI/almalinux/grubenv create' in create
+
+    def test_grubenv_line_of_a_boot_that_stopped_in_grub(self):
+        """The next boot found the file, so nothing is to be created."""
+        errors = self._by_name(
+            self.FIRMWARE + self.GRUBENV + "error: no such partition.\n"
+            + self.FIRMWARE + self.KERNEL + self.DRACUT)
+        assert errors['grub_efi_grubenv_missing']['earlier_boot']
+        assert len(errors['kernel_debug_booted']['suggested_fixes']) == 1
+
+    def test_grubenv_on_xfs_not_reported(self):
+        xfs = self.GRUBENV.replace('/EFI/redhat/', '/boot/grub2/')
+        assert self._by_name(xfs + self.KERNEL.replace('+debug', '')) == {}
+        errors = self._by_name(xfs + self.KERNEL + self.DRACUT)
+        assert not [e for e in errors.values() if e['category'] == 'grub']
+        assert len(errors['kernel_debug_booted']['suggested_fixes']) == 1
+
+    def test_working_debug_kernel_not_reported(self):
+        serial = self.FIRMWARE + self.GRUBENV + self.KERNEL + self.BOOTED
+        assert self._by_name(serial) == {}
+
+    def test_hints_of_a_new_boot_keep_a_fixed_error_cleared(self):
+        old = self.FIRMWARE + self.KERNEL + self.DRACUT
+        serial = (old + self.FIRMWARE + self.KERNEL + self.BOOTED
+                  + self.FIRMWARE + self.GRUBENV + self.KERNEL)
+        assert self._by_name(serial) == {}
+
+    def test_report_does_not_suggest_a_grub_reinstall(self):
+        report = DiagnosisReportFormatter().format_report(
+            _diagnose(self.GRUBENV + self.KERNEL + self.DRACUT))
+        assert self.EDITENV in report and self.GRUBBY in report
+        assert 'check which kernel booted before rebuilding' in report
+        assert 'reinstall GRUB' not in report
+
+    @pytest.mark.parametrize('line', [
+        GRUBENV, GRUBENV.replace('grubenv', 'grub.env'),
+        "[    0.000000] " + KERNEL, KERNEL.replace('+debug', ''), "\n",
+    ], ids=['grubenv', 'other file', 'debug', 'normal', 'blank'])
+    def test_large_console(self, line):
+        """The two rules stay fast on a 1 MB console."""
+        rules = [p for p in BOOT_ERROR_PATTERNS if p.name in (
+            'grub_efi_grubenv_missing', 'kernel_debug_booted')]
+        assert len(rules) == 2
+        serial = line * (1_000_000 // len(line))
+        start = time.monotonic()
+        for rule in rules:
+            for regex in rule.patterns:
+                re.findall(regex, serial, re.MULTILINE | re.IGNORECASE)
+        assert time.monotonic() - start < 5
+
+
+# ---------------------------------------------------------------------------
 # TestBusyBoxInitramfsDetection (Wave 2: Debian/Ubuntu dialect)
 # ---------------------------------------------------------------------------
 
@@ -3036,6 +3267,19 @@ class TestMachineIdDetection:
         names = [e['name'] for e in data['boot_errors']]
         assert 'machine_id_missing' in names
 
+    @pytest.mark.parametrize('line', [
+        "System cannot boot: Missing /etc/machine-id and /etc is mounted "
+        "read-only.",
+        "Cannot open /etc/machine-id: No such file or directory",
+    ])
+    def test_messages_of_systemd_detected(self, line):
+        """Texts of machine_id_setup() in systemd (v239 to v255)."""
+        data = _diagnose(
+            "Linux version 6.1.0-18-cloud-amd64 (debian-kernel@lists)\n"
+            f"[    2.104333] systemd[1]: {line}\n")
+        names = [e['name'] for e in data['boot_errors']]
+        assert names == ['machine_id_missing']
+
     def test_machine_id_cleared_by_completed_boot(self):
         """Boot continues with a transient ID, so a completed later boot
         clears the finding (no survives_boot_success)."""
@@ -3321,6 +3565,69 @@ class TestFstabDistroBroadening:
             if e['name'] == 'fstab_mount_failed'
         ]
         assert patterns == ['mount[430]: mount failed']
+
+
+class TestMountErrorsOutsideFstab:
+    """Startup-script and kubelet mount errors are not fstab errors (#304)."""
+
+    BOOT = "[    0.000000] Linux version 6.1.0-18-cloud-amd64 (gcc) #1 SMP\n"
+    DONE = "systemd[1]: Startup finished in 1.2s (kernel) + 9.0s (userspace).\n"
+    KUBELET = (
+        "kubelet[1543]: E0101 nestedpendingoperations.go:348] "
+        "MountVolume.SetUp failed for volume \"config\" : not found\n"
+    )
+
+    @pytest.mark.parametrize('message', [
+        "mount: /mnt/data: special device /dev/sdb does not exist.",
+        "mount: /mnt/data: can't find UUID=1234-abcd.",
+        "mount: /mnt/data: mount(2) system call failed: Not a directory.",
+    ])
+    def test_startup_script_mount_after_boot_is_ignored(self, message):
+        data = _diagnose(
+            self.BOOT + self.DONE
+            + f"google_metadata_script_runner[812]: startup-script: {message}\n"
+        )
+        assert data['boot_errors'] == []
+        assert data['diagnosis_status'] == 'healthy'
+
+    def test_kubelet_volume_error_is_ignored(self):
+        data = _diagnose(self.BOOT + self.KUBELET)
+        assert data['boot_errors'] == []
+
+    def test_failure_in_the_next_boot_is_reported(self):
+        """A finished boot does not vouch for the boot after it."""
+        data = _diagnose(
+            self.BOOT + self.DONE + self.BOOT
+            + "mount: /mnt/data: special device /dev/sdb does not exist.\n"
+        )
+        assert [e['name'] for e in data['boot_errors']] == [
+            'fstab_device_not_exist']
+
+    def test_error_after_boot_does_not_keep_a_resolved_one(self):
+        """The same text after a good boot must not revive an old failure."""
+        line = "mount: /mnt/data: special device /dev/sdb does not exist.\n"
+        data = _diagnose(self.BOOT + line + self.BOOT + self.DONE + line)
+        assert data['boot_errors'] == []
+
+    @pytest.mark.parametrize('line', [
+        "mount: /mnt/data: mount(2) system call failed: Not a directory.",
+        "systemd[1]: mnt-data.mount: Failed with result 'exit-code'.",
+    ])
+    def test_boot_time_mount_failure_is_still_reported(self, line):
+        data = _diagnose(self.BOOT + line + "\n")
+        assert [e['name'] for e in data['boot_errors']] == [
+            'fstab_mount_failed']
+
+    def test_kubelet_line_does_not_block_grub_repair(self):
+        from gce_rescue_v2.orchestration.repair import RepairOrchestrator
+        data = _diagnose(
+            self.BOOT + self.DONE + self.KUBELET
+            + "error: unknown filesystem.\nEntering rescue mode...\n"
+            "grub rescue> \n"
+        )
+        orchestrator = RepairOrchestrator(
+            Mock(), 'proj', 'zone-a', 'vm-1', logger=_make_logger())
+        assert orchestrator.get_fixable_categories(data) == ['grub']
 
 
 # ---------------------------------------------------------------------------

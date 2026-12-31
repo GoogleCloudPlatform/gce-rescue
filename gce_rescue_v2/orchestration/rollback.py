@@ -106,6 +106,46 @@ class RollbackHandler:
 
         return False
 
+    def wait_for_late_step(self, state_tracker: StateTracker,
+                           operations_map: dict) -> bool:
+        """
+        Wait for a disk operation that still ran when its step gave up.
+
+        It can change the disks at any time, so nothing is undone before it
+        has ended. If it made its change, the step counts as done and is
+        undone as well.
+
+        Args:
+            state_tracker: Tracker with operation states
+            operations_map: Map of operation names to operation instances
+
+        Returns:
+            False if the operation still runs, so nothing may be undone
+        """
+        for step in state_tracker.get_failed_operations():
+            running = (step.rollback_data or {}).get('operation')
+            if not running:
+                continue
+            self._log_info("")
+            self._log_info("Waiting for the disk operation, which is still"
+                           " running...")
+            operation = operations_map[step.operation_name]
+            done = operation.wait_again(step.rollback_data)
+            if done is None:
+                self._log_error("")
+                self._log_error("The disk operation is still running, so"
+                                " nothing was rolled back. The progress is"
+                                " still saved.")
+                self._log_error("To see its status:")
+                self._log_error(
+                    f"  gcloud compute operations describe {running['name']}"
+                    f" --zone={operation.zone} --project={operation.project}")
+                self._log_error("Once it is DONE, run the same command again to"
+                                " continue or roll back.")
+                return False
+            step.success = done
+        return True
+
     def rollback(self, state_tracker: StateTracker,
                  operations_map: dict,
                  label_for: Optional[Callable[[str], Optional[str]]] = None

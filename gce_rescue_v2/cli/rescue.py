@@ -98,6 +98,11 @@ def handle_rescue(args: argparse.Namespace) -> int:
             print_error(error_msg)
             return 1
 
+        os_err = preflight.check_fix_script_os(vm_info, args.fix_script)
+        if os_err:
+            print_error(os_err)
+            return 1
+
         # Local SSD safety gate (shared with repair). In --quiet mode, require
         # --force; the interactive path warns + confirms below.
         local_ssds, ssd_err = preflight.check_local_ssd_quiet_gate(
@@ -135,6 +140,16 @@ def handle_rescue(args: argparse.Namespace) -> int:
         )
         if policy_err:
             print_error(policy_err)
+            return 1
+
+        # Pre-flight: would Compute Engine accept the image for this VM?
+        firmware_err = preflight.check_rescue_image_firmware(
+            compute, vm_info, project, args.zone, args.instance_name,
+            session_id=session_id, command='rescue', mode=mode,
+            rescue_image_url=getattr(args, 'rescue_image', None),
+        )
+        if firmware_err:
+            print_error(firmware_err)
             return 1
 
     # Interactive confirmation (unless --quiet or resuming)
@@ -243,19 +258,44 @@ def handle_rescue(args: argparse.Namespace) -> int:
             logger.error("Rescue failed.")
             return 1
 
-        # Success output
+        # The VM is in rescue mode; report what happened in it.
+        is_win = orchestrator.os_type == OS_TYPE_WINDOWS
+        mounted = orchestrator.verification_succeeded
+        mount_error = getattr(orchestrator, 'mount_error', None)
+        fix_status = getattr(orchestrator, 'fix_script_status', None)
+        rescue_log = ("C:\\gce-rescue.log" if is_win
+                      else "/var/log/gce-rescue.log")
+        serial_cmd = (f"$ gcloud compute instances get-serial-port-output"
+                      f" {vm_name} --zone={zone} --project={project}")
+
         logger.info("")
         logger.info(f"Rescue mode enabled for instance [{vm_name}].")
         logger.info("")
 
         mount_path = (
-            "D:\\ (or next available drive letter)"
-            if orchestrator.os_type == OS_TYPE_WINDOWS
+            "D:\\ (or next available drive letter)" if is_win
             else "/mnt/sysroot"
         )
-        logger.info(f"Affected disk mounted at: {mount_path}")
-        if config.fix_script and orchestrator.verification_succeeded:
+        if mounted:
+            logger.info(f"Affected disk mounted at: {mount_path}")
+        elif mount_error:
+            logger.error(f"The affected disk was not mounted: {mount_error}")
+            if config.fix_script:
+                logger.info("Custom fix script did not run:"
+                            f" {args.fix_script}")
+        else:
+            logger.info(f"Affected disk expected at: {mount_path}"
+                        " (mount not confirmed)")
+        if fix_status == 'completed':
             logger.info(f"Custom fix script completed: {args.fix_script}")
+        elif fix_status == 'failed':
+            logger.error(f"Custom fix script failed: {args.fix_script}"
+                         f" ({orchestrator.fix_script_error})")
+            logger.info("       Its output is on the serial console:")
+            logger.info(f"       {serial_cmd}")
+        elif fix_status == 'unknown':
+            logger.info(f"{warning_prefix()} Could not confirm the result of"
+                        f" the custom fix script: {args.fix_script}")
         snapshot_name = orchestrator.snapshot_name
         snapshot_warning = getattr(orchestrator, 'snapshot_warning', None)
         if snapshot_warning:
@@ -279,10 +319,8 @@ def handle_rescue(args: argparse.Namespace) -> int:
             logger.info(f"Backup snapshot: {snapshot_name}")
         logger.info("")
 
-        if not orchestrator.verification_succeeded:
-            is_win = orchestrator.os_type == OS_TYPE_WINDOWS
+        if not mounted and not mount_error:
             wait_time = "1-2 minutes" if is_win else "30 seconds"
-            rescue_log = "C:\\gce-rescue.log" if is_win else "/var/log/gce-rescue.log"
             creds_note = ", credentials" if is_win else ""
             # Be explicit when verification actually timed out (vs. an unknown
             # state), including how long we waited so the user can decide whether
@@ -290,21 +328,23 @@ def handle_rescue(args: argparse.Namespace) -> int:
             vr = getattr(orchestrator, 'verification_result', None)
             if vr and vr.details and vr.details.get('timed_out'):
                 secs = vr.details.get('timeout_seconds')
+                running = "disk mount"
+                if config.fix_script:
+                    running += " or custom fix script"
                 logger.info(f"{note_prefix()} Startup verification timed out after"
-                            f" {secs}s; disk mount may still be in progress.")
+                            f" {secs}s; {running} may still be in progress.")
             else:
                 logger.info(f"{note_prefix()} Disk mount is still in progress.")
             logger.info(f"      Wait ~{wait_time} before connecting."
                         f" If disk is not available, check:")
             logger.info(f"      - Rescue log: {rescue_log}")
             logger.info(f"      - Serial console (mount status{creds_note}):")
-            logger.info(f"        $ gcloud compute instances get-serial-port-output"
-                        f" {vm_name} --zone={zone} --project={project}")
+            logger.info(f"        {serial_cmd}")
             logger.info("")
 
         logger.info("Next Steps:")
 
-        if orchestrator.os_type == OS_TYPE_WINDOWS:
+        if is_win:
             vm = compute.instances().get(
                 project=project, zone=zone, instance=vm_name
             ).execute()
@@ -334,9 +374,14 @@ def handle_rescue(args: argparse.Namespace) -> int:
             logger.info(f"   $ gcloud compute reset-windows-password {vm_name}"
                         f" --user=rescue_admin --zone={zone} --project={project}")
             logger.info("")
-            logger.info(
-                "2. Fix the issue (affected boot disk partitions are"
-                " mounted starting from D:\\ onward).")
+            if mount_error:
+                logger.info("2. Check why the disk was not mounted, e.g. with"
+                            f" Get-Disk (rescue log: {rescue_log}).")
+            else:
+                logger.info(
+                    "2. Fix the issue (affected boot disk partitions"
+                    f" {'are' if mounted else 'should be'}"
+                    " mounted starting from D:\\ onward).")
             logger.info("")
             logger.info("3. Restore original configuration:")
             logger.info(f"   $ gce-rescue restore {vm_name}"
@@ -352,7 +397,13 @@ def handle_rescue(args: argparse.Namespace) -> int:
                         f"/zones/{zone}/instances/{vm_name}"
                         f"?authuser=0&hl=en_US&useAdminProxy=true")
             logger.info("")
-            logger.info("2. Fix the issue (affected boot disk is mounted at /mnt/sysroot).")
+            if mount_error:
+                logger.info("2. Check why the disk was not mounted, e.g. with"
+                            f" lsblk -f (rescue log: {rescue_log}).")
+            else:
+                logger.info("2. Fix the issue (affected boot disk"
+                            f" {'is' if mounted else 'should be'}"
+                            " mounted at /mnt/sysroot).")
             logger.info("")
             logger.info("3. Restore original configuration:")
             logger.info(f"   $ gce-rescue restore {vm_name}"
@@ -362,12 +413,15 @@ def handle_rescue(args: argparse.Namespace) -> int:
 
         # json and yaml are printed by main(), also when the command fails
         current_result().status = 'RESCUE_MODE'
+        success = not mount_error and fix_status != 'failed'
+        if not success:
+            current_result().record_not_done('RESCUE_MODE')
         if args.format == 'table':
             print(OutputFormatter.format_output(
                 current_result().document('rescue', vm_name, zone, project, 0),
                 args.format))
 
-        return 0
+        return 0 if success else 1
 
     except Exception as e:
         error_msg = str(e)
