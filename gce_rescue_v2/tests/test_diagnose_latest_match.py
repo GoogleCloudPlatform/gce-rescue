@@ -198,20 +198,18 @@ class TestFstabDependencyAndMountFailures:
             'mount[900]: /mnt/b: mount attempt 100 failed']
 
     def test_retries_naming_no_mount_are_one_finding(self):
-        """kubelet names a volume, not a device or mount point."""
+        """The line names neither a device nor a mount point."""
         serial = _PAD + ''.join(
-            f"kubelet[1207]: E1226 10:{n // 60:02}:{n % 60:02}.000 "
-            f"nestedpendingoperations.go:348] MountVolume.SetUp failed for "
-            f'volume "data" (durationBeforeRetry {n}s)\n'
+            f"mount[{800 + n}]: attempt {n} failed\n"
             for n in range(200))
         assert len(_patterns(serial, 'fstab_mount_failed')) == 1
 
     def test_unnamed_retries_do_not_hide_a_named_mount(self):
         serial = (_PAD + "[FAILED] Failed to mount /mnt/a.\n" + ''.join(
-            f'kubelet[1207]: MountVolume.SetUp failed for volume "v" ({n})\n'
+            f'mount: attempt {n} failed\n'
             for n in range(50)))
         assert _patterns(serial, 'fstab_mount_failed') == [
-            'Failed to mount /mnt/a.', 'MountVolume.SetUp failed']
+            'Failed to mount /mnt/a.', 'mount: attempt 49 failed']
 
     def test_unit_name_before_the_match_tells_mounts_apart(self):
         """The rule matches from 'mount: Failed' on, after the unit name."""

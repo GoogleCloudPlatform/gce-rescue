@@ -3567,6 +3567,69 @@ class TestFstabDistroBroadening:
         assert patterns == ['mount[430]: mount failed']
 
 
+class TestMountErrorsOutsideFstab:
+    """Startup-script and kubelet mount errors are not fstab errors (#304)."""
+
+    BOOT = "[    0.000000] Linux version 6.1.0-18-cloud-amd64 (gcc) #1 SMP\n"
+    DONE = "systemd[1]: Startup finished in 1.2s (kernel) + 9.0s (userspace).\n"
+    KUBELET = (
+        "kubelet[1543]: E0101 nestedpendingoperations.go:348] "
+        "MountVolume.SetUp failed for volume \"config\" : not found\n"
+    )
+
+    @pytest.mark.parametrize('message', [
+        "mount: /mnt/data: special device /dev/sdb does not exist.",
+        "mount: /mnt/data: can't find UUID=1234-abcd.",
+        "mount: /mnt/data: mount(2) system call failed: Not a directory.",
+    ])
+    def test_startup_script_mount_after_boot_is_ignored(self, message):
+        data = _diagnose(
+            self.BOOT + self.DONE
+            + f"google_metadata_script_runner[812]: startup-script: {message}\n"
+        )
+        assert data['boot_errors'] == []
+        assert data['diagnosis_status'] == 'healthy'
+
+    def test_kubelet_volume_error_is_ignored(self):
+        data = _diagnose(self.BOOT + self.KUBELET)
+        assert data['boot_errors'] == []
+
+    def test_failure_in_the_next_boot_is_reported(self):
+        """A finished boot does not vouch for the boot after it."""
+        data = _diagnose(
+            self.BOOT + self.DONE + self.BOOT
+            + "mount: /mnt/data: special device /dev/sdb does not exist.\n"
+        )
+        assert [e['name'] for e in data['boot_errors']] == [
+            'fstab_device_not_exist']
+
+    def test_error_after_boot_does_not_keep_a_resolved_one(self):
+        """The same text after a good boot must not revive an old failure."""
+        line = "mount: /mnt/data: special device /dev/sdb does not exist.\n"
+        data = _diagnose(self.BOOT + line + self.BOOT + self.DONE + line)
+        assert data['boot_errors'] == []
+
+    @pytest.mark.parametrize('line', [
+        "mount: /mnt/data: mount(2) system call failed: Not a directory.",
+        "systemd[1]: mnt-data.mount: Failed with result 'exit-code'.",
+    ])
+    def test_boot_time_mount_failure_is_still_reported(self, line):
+        data = _diagnose(self.BOOT + line + "\n")
+        assert [e['name'] for e in data['boot_errors']] == [
+            'fstab_mount_failed']
+
+    def test_kubelet_line_does_not_block_grub_repair(self):
+        from gce_rescue_v2.orchestration.repair import RepairOrchestrator
+        data = _diagnose(
+            self.BOOT + self.DONE + self.KUBELET
+            + "error: unknown filesystem.\nEntering rescue mode...\n"
+            "grub rescue> \n"
+        )
+        orchestrator = RepairOrchestrator(
+            Mock(), 'proj', 'zone-a', 'vm-1', logger=_make_logger())
+        assert orchestrator.get_fixable_categories(data) == ['grub']
+
+
 # ---------------------------------------------------------------------------
 # TestDistroBroadeningRedTeamRegressions
 # ---------------------------------------------------------------------------

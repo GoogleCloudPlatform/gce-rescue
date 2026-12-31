@@ -629,11 +629,11 @@ class RepairOrchestrator:
             self._log_debug(
                 "disk_full excluded from repair because resize_disk_gb=0"
             )
-        if ('fstab' in categories and 'initramfs' in categories
+        if ('fstab' in categories and len(categories) > 1
                 and not self._extract_fstab_targets(diagnosis)):
             # fstab_fix.sh only comments out entries named in the findings;
-            # with none it does nothing, so it must not block the initramfs
-            # repair (seen live: a shutdown-time 'mount: ...' line on SLES).
+            # with none it does nothing, so it must not block the other
+            # repairs (seen live: a shutdown-time 'mount: ...' line on SLES).
             categories.remove('fstab')
             self._log_debug(
                 "fstab findings name no fstab entry; excluded so the other "

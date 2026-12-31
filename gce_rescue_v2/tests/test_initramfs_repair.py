@@ -2176,10 +2176,10 @@ class TestUntargetedFstabDoesNotBlock:
                       pattern='mount: Mount disappeared even though umount '
                               'process failed')
 
-    def test_untargeted_fstab_kept_without_initramfs(self):
+    def test_untargeted_fstab_dropped_for_grub(self):
         d = {'boot_errors': [self.UNTARGETED,
                              _err('grub_rescue_prompt', category='grub')]}
-        assert _orchestrator().get_fixable_categories(d) == ['fstab', 'grub']
+        assert _orchestrator().get_fixable_categories(d) == ['grub']
 
     def test_fstab_dropped_when_other_category_fixable(self):
         d = {'boot_errors': [self.UNTARGETED, _err('initramfs_no_root_fs')]}

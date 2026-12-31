@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `diagnose`: report that a debug kernel booted, with the `grubby` command that sets the normal kernel as default, and that `grubenv` is missing on the EFI partition, which makes GRUB ignore the saved default kernel. Both are warnings; the missing `grubenv` is only shown next to another finding, and `repair` does not reinstall GRUB for it. The initramfs guidance now says to check which kernel booted before rebuilding anything (#235)
 
 ### Fixed
+- `rescue`: the Linux mount script mounts the partition that has `/etc` and `/usr`, not the first ext or XFS one, and fails when none does, for example with root on LVM. Before, a disk with `/boot` first had `/boot` mounted and reported success (#314)
 - `repair`: wait for a boot completion marker before reporting a normal boot. If the latest boot has not completed within the wait budget, report it as unconfirmed (#318).
 - `repair`: after a failed machine type change, the message shows the machine type and the state that the VM really has, and how to start it if it is stopped. Before, it could say that the type was not changed although the change had finished after the time limit, or not mention that the VM was stopped. The original type is now also set back when the VM is still stopping after the failed start. Errors of the change and of the start always include the message of Compute Engine, and a CPU quota error at start is no longer shown as "Failed to create disk". Custom machine types are accepted, and a smaller type gets a warning on a VM with a custom type too (#322)
 - `repair`: when the restore phase of an earlier `repair`, or a `restore`, was interrupted, the next `repair` says so, prints the `restore` command that finishes it, changes nothing and exits with code 1, also with `--quiet`. Before, it could offer a Continue that failed, ask to start a stopped VM by hand, or report "No boot issues found" while the rescue disk was still there (#356)
@@ -71,6 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `repair`: an API error while preparing the machine type change, such as a missing `compute.machineTypes.list` permission, no longer stops the other repairs (#294)
 - `diagnose`: a console full of `A start job is running for ...` lines of a VM that waits for a LUKS passphrase is analysed in seconds instead of minutes (#330)
 - `repair`: `Failed to mount /mnt/data` now names the fstab entry to repair, and `mnt-my\x2ddata.mount` is read as `/mnt/my-data` instead of `/mnt/my/data`; before, the failed entry stayed in fstab (#311)
+- `diagnose` / `repair`: mount errors from startup scripts and kubelet are no longer read as fstab errors, and an fstab finding without a target no longer blocks another repair (#304)
 
 ## [2.7.1] - 2026-11-23
 

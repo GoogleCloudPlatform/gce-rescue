@@ -6,6 +6,7 @@ auto_repair: true
 patterns:
   - name: fstab_uuid_not_found
     severity: critical
+    ignore_after_boot: true
     description: "UUID specified in /etc/fstab cannot be found"
     regex:
       # (?!.*ALERT!): the BusyBox initramfs line 'ALERT!  UUID=... does not
@@ -39,6 +40,7 @@ patterns:
 
   - name: fstab_device_not_exist
     severity: critical
+    ignore_after_boot: true
     description: "Device specified in /etc/fstab does not exist"
     regex:
       - 'special device .* does not exist'
@@ -50,6 +52,7 @@ patterns:
 
   - name: fstab_mount_failed
     severity: critical
+    ignore_after_boot: true
     description: "Failed to mount filesystem listed in /etc/fstab"
     regex:
       # /sysroot failures happen inside the initrd (RHEL-family) and are
@@ -62,10 +65,12 @@ patterns:
       # systemd[1]: prefix. /sysroot stays carved out (initrd stage, owned
       # by initramfs_sysroot_mount_failed).
       - 'Failed to mount /(?!sysroot\b)\S+'
-      # (?!=): a '--mount=/dev/sdX' flag is not a mount failure. On Ubuntu,
-      # systemd-udevd routinely logs "snap auto-import --mount=/dev/sda1'
-      # failed with exit code 1", on healthy boots too.
-      - 'mount(?!=).*failed'
+      # Only messages printed by mount itself ('mount: ...', 'mount[430]: ...')
+      # or about a systemd mount unit ('mnt-data.mount: ...'). A loose
+      # 'mount.*failed' also matched kubelet 'MountVolume.SetUp failed' and
+      # the '--mount=/dev/sdX' flag of Ubuntu's snap auto-import.
+      - '(?<![\w./=-])mount(?:\[\d+\])?: .*failed'
+      - '[\w\\-]+\.mount: .*failed'
       - 'systemd.*Failed to mount (?!/sysroot)'
     fixes:
       - "Comment out or fix the problematic entry"
