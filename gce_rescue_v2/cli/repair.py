@@ -16,7 +16,8 @@ from googleapiclient.errors import HttpError
 from ..core.config import build_user_agent, DEFAULT_DISK_RESIZE_INCREMENT_GB
 from ..core.diagnosis import initramfs_kernel_versions
 from ..core.fix_catalog import (
-    SELINUX_RELABEL_IN_PROGRESS_MESSAGE, selinux_findings_only_relabel,
+    BOOT_HINT_PATTERNS, SELINUX_RELABEL_IN_PROGRESS_MESSAGE,
+    selinux_findings_only_relabel,
 )
 from ..core.machine_types import in_place_change_blocker
 from ..utils.colors import error_prefix, warning_prefix, clear_lines, green, bold
@@ -39,6 +40,7 @@ FIX_LABELS = {
     'fstab': 'Fix fstab',
     'filesystem': 'Fix filesystem',
     'disk_full': 'Fix disk full',
+    'machine_id': 'Fix machine ID',
     'initramfs': 'Rebuild initramfs',
     'selinux': 'Fix SELinux',
     'grub': 'Fix GRUB',
@@ -143,7 +145,10 @@ def _show_boot_verification(boot_verified: Optional[bool],
         print("Consider using rescue mode for manual investigation:")
         print(f"  $ gce-rescue rescue {vm_name} --zone={zone}"
               f" --project={project}")
-    # If None, skip silently (couldn't verify)
+    else:
+        print(f"{warning_prefix()} Boot could not be confirmed. Check the serial console:")
+        print(f"  $ gcloud compute instances get-serial-port-output {vm_name}"
+              f" --zone={zone} --project={project}")
 
 
 def _show_no_change_outcomes(result: Dict[str, Any],
@@ -864,12 +869,13 @@ def _run_oom_after_repair(result: Dict[str, Any], args: argparse.Namespace,
     return code
 
 
-def _org_policy_blocks_rescue(args: argparse.Namespace, compute, vm,
-                              project: str) -> bool:
-    """Pre-flight: print the error and return True if the rescue image is blocked.
+def _rescue_image_unusable(args: argparse.Namespace, compute, vm,
+                           project: str, session_id: str, mode: str) -> bool:
+    """Pre-flight: print the error and return True if the image cannot be used.
 
-    Catches constraints/compute.trustedImageProjects BEFORE stopping the VM
-    (zero downtime). Fails open if the policy can't be read. Issue #122.
+    Catches constraints/compute.trustedImageProjects (issue #122) and an image
+    with another firmware setting than the VM (issue #364) BEFORE stopping the
+    VM (zero downtime). Fails open if the policy or the image can't be read.
     Only called on paths that need a rescue disk; skipped without VM info.
     """
     if not vm:
@@ -885,13 +891,23 @@ def _org_policy_blocks_rescue(args: argparse.Namespace, compute, vm,
     if policy_err:
         print(f"{error_prefix()} {policy_err}", file=sys.stderr)
         return True
+    firmware_err = _preflight.check_rescue_image_firmware(
+        compute, vm, project, args.zone, args.instance_name,
+        session_id=session_id, command='repair', mode=mode,
+        rescue_image_url=getattr(args, 'rescue_image', None),
+    )
+    if firmware_err:
+        print(f"{error_prefix()} {firmware_err}", file=sys.stderr)
+        return True
     return False
 
 
 def _latest_boot_unknown(diagnosis: Dict[str, Any]) -> bool:
     """Whether the latest boot shows no error but has not finished either."""
     return (diagnosis.get('latest_boot') == 'not_completed'
-            and all(e.get('earlier_boot') for e in diagnosis['boot_errors']))
+            and all(e.get('earlier_boot')
+                    or e.get('name') in BOOT_HINT_PATTERNS
+                    for e in diagnosis['boot_errors']))
 
 
 def _show_earlier_errors(diagnosis: Dict[str, Any], stream=None) -> None:
@@ -1175,6 +1191,11 @@ def handle_repair(args: argparse.Namespace) -> int:
             return _show_repair_results(result, args.instance_name,
                                         zone=args.zone, project=project)
 
+        os_err = _preflight.check_fix_script_os(vm, args.fix_script)
+        if os_err:
+            print(f"{error_prefix()} {os_err}", file=sys.stderr)
+            return 1
+
     # Validate (credentials, IAM, Shielded/Confidential, OS detection)
     spinner = _Spinner("Validating permissions")
     if not debug:
@@ -1188,7 +1209,7 @@ def handle_repair(args: argparse.Namespace) -> int:
 
     # Custom fix script (--fix-script): skip diagnosis, run the supplied fix
     if config.fix_script:
-        if _org_policy_blocks_rescue(args, compute, vm, project):
+        if _rescue_image_unusable(args, compute, vm, project, session_id, mode):
             return 1
         return _run_custom_fix_script(args, orchestrator, project,
                                       config.fix_script, local_ssds=local_ssds)
@@ -1238,7 +1259,8 @@ def handle_repair(args: argparse.Namespace) -> int:
 
     if fixable and not orchestrator.validate_rescue_permissions():
         return 1
-    if fixable and _org_policy_blocks_rescue(args, compute, vm, project):
+    if fixable and _rescue_image_unusable(args, compute, vm, project,
+                                          session_id, mode):
         return 1
 
     oom, oom_exit = _prepare_oom_repair(
@@ -1275,6 +1297,7 @@ def handle_repair(args: argparse.Namespace) -> int:
             print(f"  [SELINUX] {SELINUX_RELABEL_IN_PROGRESS_MESSAGE}")
             if not manual:
                 return 0 if all(e['category'] == 'selinux' or e.get('earlier_boot')
+                                or e.get('name') in BOOT_HINT_PATTERNS
                                 for e in boot_errors) else 1
         for cat in manual:
             print(
@@ -1478,6 +1501,7 @@ def handle_repair(args: argparse.Namespace) -> int:
             'filesystem': 'Repair filesystem errors (fsck before mount)',
             'disk_full': disk_full_desc,
             'fstab': 'Fix /etc/fstab (comment out invalid entries)',
+            'machine_id': 'Regenerate /etc/machine-id',
             'initramfs': 'Rebuild the initramfs for the installed kernel',
             'selinux': ('Repair the SELinux policy or schedule a full '
                         'relabel'),

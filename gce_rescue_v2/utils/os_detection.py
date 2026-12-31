@@ -9,7 +9,8 @@ Detects VM characteristics:
 - Confidential VM configuration
 """
 
-from typing import Dict, Any, Tuple
+import re
+from typing import Dict, Any, Optional, Tuple
 from ..core.config import OS_TYPE_LINUX, OS_TYPE_WINDOWS
 
 # Architecture types
@@ -231,17 +232,24 @@ def get_rescue_disk_type(vm: Dict[str, Any], default: str = 'pd-balanced') -> st
     return default
 
 
-def managed_by_mig(vm: Dict[str, Any]) -> bool:
-    """Whether the VM belongs to a managed instance group.
+def created_by_mig(vm: Dict[str, Any]) -> Optional[str]:
+    """The managed instance group that created the VM, if one did.
 
     The MIG sets the 'created-by' metadata key to its instanceGroupManagers
-    URL, and recreates or reconfigures the VM from its instance template.
+    URL. The key stays when the VM is abandoned, so it does not show that the
+    VM still belongs to the group.
+
+    Returns:
+        The end of that URL, e.g.
+        'zones/us-central1-a/instanceGroupManagers/web'
     """
     for item in vm.get('metadata', {}).get('items', []) or []:
-        if (item.get('key') == 'created-by'
-                and '/instanceGroupManagers/' in (item.get('value') or '')):
-            return True
-    return False
+        if item.get('key') == 'created-by':
+            url = re.search(
+                r'(zones|regions)/[^/]+/instanceGroupManagers/[^/]+$',
+                item.get('value') or '')
+            return url.group() if url else None
+    return None
 
 
 def detect_architecture(vm: Dict[str, Any]) -> str:
@@ -304,17 +312,30 @@ def detect_boot_mode(vm: Dict[str, Any]) -> str:
     if boot_disk is None:
         return BOOT_MODE_UNKNOWN
 
+    boot_mode = boot_mode_from_features(boot_disk)
+    if (boot_mode != BOOT_MODE_UEFI
+            and (vm.get('shieldedInstanceConfig') or {}).get('enableSecureBoot')):
+        return BOOT_MODE_UEFI
+    return boot_mode
+
+
+def boot_mode_from_features(resource: Dict[str, Any]) -> str:
+    """Firmware mode of a disk or image, from its guest OS features.
+
+    Args:
+        resource: Attached disk or image resource from GCP API
+
+    Returns:
+        BOOT_MODE_UEFI, BOOT_MODE_BIOS, or BOOT_MODE_UNKNOWN when the
+        resource lists no guest OS features.
+    """
     features = {
         feature.get('type')
-        for feature in boot_disk.get('guestOsFeatures') or []
+        for feature in resource.get('guestOsFeatures') or []
         if isinstance(feature, dict)
     }
     if 'UEFI_COMPATIBLE' in features:
         return BOOT_MODE_UEFI
-
-    if (vm.get('shieldedInstanceConfig') or {}).get('enableSecureBoot'):
-        return BOOT_MODE_UEFI
-
     return BOOT_MODE_BIOS if features else BOOT_MODE_UNKNOWN
 
 

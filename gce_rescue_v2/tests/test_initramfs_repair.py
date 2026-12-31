@@ -634,6 +634,18 @@ class TestFixableGating:
                    SUPPORTED_FIX_CATEGORIES - {'initramfs'}):
             assert _orchestrator().get_fixable_categories(d) == ['grub']
 
+    def test_missing_efi_grubenv_does_not_reinstall_grub(self):
+        grubenv = _err('grub_efi_grubenv_missing', category='grub',
+                       pattern="error: file `/EFI/redhat/grubenv' not found")
+        debug = _err('kernel_debug_booted', category='kernel')
+        orch = _orchestrator()
+        assert orch.get_fixable_categories(
+            {'boot_errors': [grubenv, debug]}) == []
+        assert orch.get_fixable_categories({'boot_errors': [
+            grubenv, _err('grub_kernel_not_found', category='grub',
+                          pattern="file `/boot/initrd.img-6.1' not found"),
+        ]}) == ['initramfs']
+
     # Device-mapper root (LVM / LUKS): the rescue flow mounts plain
     # partitions only, so the rebuild would end in a safe FAILED after a
     # full stop/rescue/restore cycle. Gate it out up front.
@@ -953,10 +965,18 @@ class TestBootVerificationWait:
             .return_value.execute.call_count
         return result, sum(sleeps), fetches
 
-    def test_non_initramfs_waits_45s_once(self):
+    def test_non_initramfs_waits_for_completion(self):
+        from gce_rescue_v2.orchestration.repair import BOOT_WAIT_SECONDS
         result, waited, fetches = self._run([self.HANG], ['fstab'])
-        assert waited == 45 and fetches == 1
-        assert result['verified'] is True
+        assert waited == BOOT_WAIT_SECONDS and fetches > 1
+        assert result['verified'] is None
+
+    @pytest.mark.parametrize('serial,verified', [(HANG, None), (DONE, True)])
+    def test_debug_kernel_hint_needs_a_completed_boot(self, serial, verified):
+        serial = serial.replace(f'{RHEL9} ', f'{RHEL9}+debug ')
+        assert '+debug' in serial
+        result, _, _ = self._run([serial], ['fstab'])
+        assert result == {'verified': verified, 'errors': []}
 
     def test_no_categories_waits_45s_once(self):
         result, waited, fetches = self._run([self.DONE], None)
@@ -975,7 +995,7 @@ class TestBootVerificationWait:
         from gce_rescue_v2.orchestration.repair import INITRAMFS_BOOT_WAIT_SECONDS
         result, waited, fetches = self._run([self.HANG], ['initramfs'])
         assert waited == INITRAMFS_BOOT_WAIT_SECONDS
-        assert result['verified'] is True
+        assert result['verified'] is None
 
     def test_initramfs_stops_early_when_boot_completes(self):
         result, waited, fetches = self._run([self.HANG, self.DONE], ['initramfs'])

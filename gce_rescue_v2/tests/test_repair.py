@@ -258,8 +258,8 @@ class TestFixExecutionOrdering:
     def test_execution_order_constant(self):
         """filesystem first, disk_full before fstab, selinux before grub, plus windows_boot_manager."""
         assert FIX_EXECUTION_ORDER == [
-            'filesystem', 'disk_full', 'fstab', 'initramfs', 'selinux', 'grub',
-            'windows_boot_manager',
+            'filesystem', 'disk_full', 'fstab', 'machine_id', 'initramfs',
+            'selinux', 'grub', 'windows_boot_manager',
         ]
 
     def test_categories_sorted_into_execution_order(self):
@@ -1911,7 +1911,7 @@ class TestSupportedCategories:
     def test_supported_set_is_exactly_the_shipped_scripts(self):
         """The full auto-repairable set — update when a new fix script lands."""
         assert SUPPORTED_FIX_CATEGORIES == {
-            'fstab', 'grub', 'disk_full', 'initramfs', 'selinux',
+            'fstab', 'grub', 'disk_full', 'initramfs', 'machine_id', 'selinux',
             'windows_boot_manager',
         }
 
@@ -3086,6 +3086,32 @@ class TestDiskFullRepair:
         assert 'requires explicit --resize-disk-gb' in out
 
 
+@pytest.mark.parametrize("completed", [False, True])
+def test_linux_boot_verification_requires_latest_boot_completion(completed):
+    compute = _make_compute()
+    serial = (
+        "Linux version 6.1 old\n"
+        "Reached target multi-user.target\n"
+        "Linux version 6.1 new\n"
+        "Starting device discovery\n"
+    )
+    if completed:
+        serial += "Reached target multi-user.target\n"
+    request = Mock()
+    request.execute.return_value = {"contents": serial}
+    compute.instances.return_value.getSerialPortOutput.return_value = request
+    orch = RepairOrchestrator(compute, "proj", "zone-a", "vm", logger=_make_logger())
+    orch._os_type = "linux"
+    orch._create_tracked_client = lambda label: compute
+    sleeps = []
+    with patch("gce_rescue_v2.orchestration.repair.time.sleep",
+               side_effect=lambda s: sleeps.append(s)), \
+            patch("gce_rescue_v2.orchestration.repair.sys.stdout"):
+        result = orch._verify_boot_after_repair()
+    assert result["verified"] is (True if completed else None)
+    assert sum(sleeps) == (45 if completed else 150)
+
+
 class TestWindowsBootVerificationWait:
     """Boot verification wait budget for windows_boot_manager repairs."""
 
@@ -3143,7 +3169,7 @@ class TestWindowsBootVerificationWait:
         assert result['verified'] is True
         assert result['errors'] == []
 
-    def test_windows_boot_manager_uses_full_180s_budget_when_quiet(self):
+    def test_windows_boot_manager_cannot_confirm_quiet_boot(self):
         from gce_rescue_v2.orchestration.repair import WINDOWS_BOOT_WAIT_SECONDS
 
         compute = _make_compute()
@@ -3174,7 +3200,7 @@ class TestWindowsBootVerificationWait:
             result = orch._verify_boot_after_repair(['windows_boot_manager'])
 
         assert sum(sleeps) == WINDOWS_BOOT_WAIT_SECONDS
-        assert result['verified'] is True
+        assert result['verified'] is None
         assert result['errors'] == []
 
     @pytest.mark.parametrize("previous_error", [
@@ -3299,6 +3325,6 @@ class TestWindowsBootVerificationWait:
             result = orch._verify_boot_after_repair(['windows_boot_manager'])
 
         assert sum(sleeps) == WINDOWS_BOOT_WAIT_SECONDS
-        assert result['verified'] is True
+        assert result['verified'] is None
         assert result['errors'] == []
 
