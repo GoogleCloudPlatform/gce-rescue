@@ -411,15 +411,30 @@ def handle_rescue(args: argparse.Namespace) -> int:
 
         logger.info("")
 
-        # json and yaml are printed by main(), also when the command fails
-        current_result().status = 'RESCUE_MODE'
+        # The VM is in rescue mode, also when the disk or the fix script failed.
+        result = current_result()
+        result.status = 'RESCUE_MODE'
         success = not mount_error and fix_status != 'failed'
         if not success:
-            current_result().record_not_done('RESCUE_MODE')
+            result.record_not_done('RESCUE_MODE')
+        if mount_error:
+            result.record_error(
+                f"The affected disk was not mounted: {mount_error}",
+                'Verify Startup')
+        elif fix_status == 'failed':
+            result.record_error(
+                f"Custom fix script failed: {orchestrator.fix_script_error}",
+                'Custom Fix Script')
+
         if args.format == 'table':
             print(OutputFormatter.format_output(
-                current_result().document('rescue', vm_name, zone, project, 0),
+                result.document('rescue', vm_name, zone, project, 0),
                 args.format))
+
+        # json and yaml are printed by main(), also when the command fails
+        result.fields['mountStatus'] = ('mounted' if mounted else
+                                        'failed' if mount_error else
+                                        'unconfirmed')
 
         return 0 if success else 1
 

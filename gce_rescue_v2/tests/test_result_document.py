@@ -11,7 +11,10 @@ import pytest
 import yaml
 
 from .simulated_gce import PROJECT, VM, ZONE, SimulatedGCE
-from .test_simulated_vm import FSTAB_TIMEOUT, OUT_OF_MEMORY
+from .test_simulated_vm import (  # noqa: F401
+    BOOT, BOOTED, FIX_FAILED, FSTAB_TIMEOUT, OUT_OF_MEMORY, RESCUE_CALLS,
+    fix_script,
+)
 
 PARSERS = {'json': json.loads, 'yaml': yaml.safe_load}
 
@@ -60,6 +63,7 @@ def broken(gce, fault):
 def test_rescue_and_restore(run, gce):
     code, document = run('rescue', '--quiet')
     assert (code, common(document)) == (0, outcome('RESCUE_MODE', True))
+    assert document['mountStatus'] == 'mounted'
     assert 'error' not in document
     # The user still sees the progress and the next steps.
     assert 'Rescuing instance [vm-1]' in gce.output
@@ -168,6 +172,75 @@ def test_vm_in_wrong_state(run, gce, command):
     code, document = run(command, '--quiet')
     assert (code, common(document)) == (1, outcome('FAILED', False))
     assert 'rescue mode' in document['error']
+
+
+def test_mount_not_confirmed(run, gce):
+    gce.startup_output = ''
+    code, document = run('rescue', '--quiet')
+    assert (code, common(document)) == (0, outcome('RESCUE_MODE', True))
+    assert document['mountStatus'] == 'unconfirmed'
+
+
+def test_failed_mount(run, gce):
+    gce.startup_output = 'ERROR: All mount attempts failed\n'
+    code, document = run('rescue', '--quiet')
+    # The VM is in rescue mode, so it still has to be restored.
+    assert (code, common(document)) == (1, outcome('RESCUE_MODE', False))
+    assert document['mountStatus'] == 'failed'
+    assert 'All mount attempts failed' in document['error']
+    assert document['failedStep'] == 'Verify Startup'
+
+
+def test_failed_mount_of_repair(run, gce, fix_script):
+    gce.startup_output = 'ERROR: All mount attempts failed\n'
+    code, document = run('repair', '--quiet', fix_script())
+    assert (code, common(document)) == (1, outcome('FAILED', False))
+    assert 'All mount attempts failed' in document['error']
+    assert document['failedStep'] == 'Verify Startup'
+
+
+def test_failed_fix_script(run, gce, fix_script):
+    gce.startup_output = FIX_FAILED
+    code, document = run('rescue', '--quiet', fix_script())
+    assert (code, common(document)) == (1, outcome('RESCUE_MODE', False))
+    assert document['mountStatus'] == 'mounted'
+    assert 'exit code 3' in document['error']
+    assert document['failedStep'] == 'Custom Fix Script'
+
+
+@pytest.mark.parametrize('command', ['rescue', 'repair'])
+def test_fix_script_for_the_other_os(run, fix_script, command):
+    code, document = run(command, '--quiet', fix_script('fix.ps1'))
+    assert (code, document['failedStep']) == (1, 'Pre-flight')
+    assert 'OS mismatch' in document['error']
+
+
+def test_repair_of_an_unfinished_boot(run, gce):
+    gce.serial = BOOT + BOOTED + BOOT
+    code, document = run('repair', '--quiet')
+    assert (code, common(document)) == (1, outcome('FAILED', False))
+    assert 'neither finished nor showed an error' in document['error']
+    assert document['failedStep'] == 'Diagnose VM'
+
+
+@pytest.mark.parametrize('command', ['rescue', 'repair'])
+def test_image_with_other_firmware(run, gce, command):
+    gce.set_firmware(False)
+    broken(gce, FSTAB_TIMEOUT)
+    code, document = run(command, '--quiet')
+    assert (code, common(document)) == (1, outcome('FAILED', False))
+    assert 'does not match the firmware' in document['error']
+    assert document['failedStep'] == 'Pre-flight'
+
+
+def test_repair_after_an_interrupted_restore(run, gce):
+    broken(gce, FSTAB_TIMEOUT)
+    gce.interrupt(len(RESCUE_CALLS) + 2)
+    assert gce.run('repair', '--quiet') == 130
+    code, document = run('repair', '--quiet')
+    assert (code, common(document)) == (1, outcome('FAILED', False))
+    assert 'was interrupted' in document['error']
+    assert document['failedStep'] == 'Pre-flight'
 
 
 # --- other ways to end ------------------------------------------------------

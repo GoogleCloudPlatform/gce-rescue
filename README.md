@@ -200,9 +200,10 @@ gce-rescue rescue my-vm --zone=us-central1-a --quiet --format=json 2>rescue.log 
 |-------|-------------|
 | `instanceName`, `zone`, `project`, `operation` | What the command ran on, and the command itself |
 | `success` | `true` when the command did its work. `false` when it failed, was cancelled or rolled back an earlier run |
-| `status` | `RESCUE_MODE` after `rescue`, `RUNNING` after `restore` and `repair`; otherwise `FAILED`, `ABORTED` (declined at a prompt), `ROLLED_BACK` or `INTERRUPTED` |
+| `status` | `RESCUE_MODE` after `rescue`, also when its disk could not be mounted or the `--fix-script` failed; `RUNNING` after `restore` and `repair`; otherwise `FAILED`, `ABORTED` (declined at a prompt), `ROLLED_BACK` or `INTERRUPTED` |
 | `error`, `failedStep` | Only when the exit code is not 0: the reason, and the step that failed (`null` if no step can be named) |
-| `repairStatus`, `fixes`, `fixedCount`, `bootVerified`, `bootErrors`, `snapshotName` | Only for `repair`: what was repaired and how the VM booted afterwards |
+| `mountStatus` | Only for `rescue`, once the VM is in rescue mode: `mounted`, `failed`, or `unconfirmed` when the disk mount was not confirmed in time |
+| `repairStatus`, `fixes`, `fixedCount`, `bootVerified`, `bootErrors`, `snapshotName` | Only for `repair`: what was repaired and how the VM booted afterwards (`bootVerified` is `null` when the boot could not be confirmed) |
 
 A successful `diagnose` prints the diagnosis with `operation` and `success`
 added; its `status` is the state of the VM.

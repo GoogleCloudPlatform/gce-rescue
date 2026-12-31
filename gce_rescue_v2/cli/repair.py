@@ -1024,9 +1024,9 @@ def _show_unknown_boot(diagnosis: Dict[str, Any], args: argparse.Namespace,
                        project: str) -> None:
     """Say that the latest boot neither finished nor failed in time."""
     location = f"{args.instance_name} --zone={args.zone} --project={project}"
-    print(f"{error_prefix()} The latest boot of instance "
-          f"[{args.instance_name}] neither finished nor showed an error. "
-          "Nothing was changed.", file=sys.stderr)
+    print_error(f"The latest boot of instance [{args.instance_name}] neither"
+                " finished nor showed an error. Nothing was changed.",
+                'Diagnose VM')
     _show_earlier_errors(diagnosis, sys.stderr)
     print("", file=sys.stderr)
     print("Run repair again in a few minutes:", file=sys.stderr)
@@ -1299,7 +1299,7 @@ def handle_repair(args: argparse.Namespace) -> int:
 
         os_err = _preflight.check_fix_script_os(vm, args.fix_script)
         if os_err:
-            print(f"{error_prefix()} {os_err}", file=sys.stderr)
+            print_error(os_err)
             return 1
 
     # Validate (credentials, IAM, Shielded/Confidential, OS detection)
