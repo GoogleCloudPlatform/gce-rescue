@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `diagnose`: report that a debug kernel booted, with the `grubby` command that sets the normal kernel as default, and that `grubenv` is missing on the EFI partition, which makes GRUB ignore the saved default kernel. Both are warnings; the missing `grubenv` is only shown next to another finding, and `repair` does not reinstall GRUB for it. The initramfs guidance now says to check which kernel booted before rebuilding anything (#235)
 
 ### Fixed
+- `rescue`: the Linux mount script mounts the partition that has `/etc` and `/usr`, not the first ext or XFS one, and fails when none does, for example with root on LVM. Before, a disk with `/boot` first had `/boot` mounted and reported success (#314)
 - `repair`: wait for a boot completion marker before reporting a normal boot. If the latest boot has not completed within the wait budget, report it as unconfirmed (#318).
 - `repair`: when the restore phase of an earlier `repair`, or a `restore`, was interrupted, the next `repair` says so, prints the `restore` command that finishes it, changes nothing and exits with code 1, also with `--quiet`. Before, it could offer a Continue that failed, ask to start a stopped VM by hand, or report "No boot issues found" while the rescue disk was still there (#356)
 - `diagnose`: detect newer Linux kernel Oops and general protection fault message formats (#327)
