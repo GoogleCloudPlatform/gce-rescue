@@ -334,7 +334,7 @@ class TestShippedPatterns:
 
     def test_kernel_patterns_present(self):
         kernel_patterns = [p for p in BOOT_ERROR_PATTERNS if p.category == 'kernel']
-        assert len(kernel_patterns) == 8
+        assert len(kernel_patterns) == 9
 
     def test_kernel_patterns_have_inline_fixes(self):
         """All kernel patterns should have inline fixes from merged YAML."""
@@ -458,7 +458,7 @@ class TestShippedPatterns:
 
     def test_grub_patterns_present(self):
         grub_patterns = [p for p in BOOT_ERROR_PATTERNS if p.category == 'grub']
-        assert len(grub_patterns) == 12
+        assert len(grub_patterns) == 13
 
     def test_grub_pattern_names_prefixed(self):
         """grub pattern names should carry the category prefix."""

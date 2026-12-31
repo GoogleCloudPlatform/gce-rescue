@@ -139,6 +139,19 @@ patterns:
       - "Check /boot for disk-full or filesystem damage before reinstalling: df -h /mnt/sysroot/boot and fsck -y on the unmounted /boot partition"
       - "Regenerate the GRUB config after reinstalling: update-grub (Debian-family) or grub2-mkconfig -o /boot/grub2/grub.cfg (RHEL-family)"
 
+  # Not a failure by itself. The initramfs of a kernel-debug package often
+  # lacks the storage driver, so the boot ends in the dracut shell.
+  - name: kernel_debug_booted
+    severity: warning
+    description: "A debug kernel booted instead of the normal kernel"
+    regex:
+      # Start of the line or after the kernel timestamp, so the copy of the
+      # kernel log that rsyslog prints ('kernel: Linux version') is ignored.
+      - '^(?:\[[\d\. ]+\] ?)?Linux version [0-9][\w.~-]*\+debug(?=\s)'
+    fixes:
+      # The engine replaces VERSION with the release without '+debug'.
+      - "A debug kernel booted; set the normal kernel as default: grubby --set-default=/boot/vmlinuz-VERSION (after booting it from the GRUB menu, or in a chroot from rescue mode)"
+
   # Catch-all for panics not matched by the specific patterns above.
   # The negative lookahead prevents double-reporting the same panic line:
   # the engine only dedupes identical (category, description) pairs, so
