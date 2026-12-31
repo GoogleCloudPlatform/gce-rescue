@@ -471,6 +471,7 @@ def test_rescue_rollback_clears_checkpoint(stub_rescue, monkeypatch):
 
     # Let _rollback run (undo the no-op stub from fixture)
     monkeypatch.undo()
+    monkeypatch.setattr(CheckpointManager, 'mark_rollback_started', lambda *a: True)
 
     # Re-apply all stubs except _rollback
     for op_cls in ALL_RESCUE_OPS:

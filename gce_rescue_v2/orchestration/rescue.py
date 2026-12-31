@@ -418,6 +418,8 @@ class RescueOrchestrator:
         Args:
             checkpoint: Checkpoint data from previous interrupted operation
         """
+        if checkpoint.rollback_started():
+            raise ValueError("Rollback has started; finish rollback before resuming.")
         self._resume_from_step = checkpoint.current_step
         self._resumed_context = checkpoint.context
         self.checkpoint_manager.set_session_id(checkpoint.session_id)
@@ -1599,6 +1601,9 @@ fi
             self.rollback_from_checkpoint = True
             self._log_error("")
             self._log_error("Operation failed. The progress is still saved.")
+            return
+        if not self.checkpoint_manager.mark_rollback_started():
+            self._log_error("Cannot save rollback intent; no steps were undone.")
             return
         self._log_error("")
         self._log_error("Operation failed, rolling back...")

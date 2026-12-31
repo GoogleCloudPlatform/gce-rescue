@@ -93,7 +93,11 @@ def _prompt_incomplete_operation(checkpoint: CheckpointData, operation_type: str
     lines_printed += 1
     print("What would you like to do?")
     lines_printed += 1
-    print(f"  [1] Continue  Resume from \"{next_step_name}\"")
+    rolling_back = checkpoint.rollback_started()
+    if rolling_back:
+        print("  Rollback was started; forward progress may have been undone.")
+    else:
+        print(f"  [1] Continue  Resume from \"{next_step_name}\"")
     lines_printed += 1
     print("  [2] Rollback  Undo completed steps and restore original state")
     lines_printed += 1
@@ -104,9 +108,10 @@ def _prompt_incomplete_operation(checkpoint: CheckpointData, operation_type: str
 
     while True:
         try:
-            response = input("Enter your choice (1/2/3): ").strip()
+            response = input("Enter your choice (2/3): " if rolling_back else
+                             "Enter your choice (1/2/3): ").strip()
             lines_printed += 1  # input line
-            if response == '1':
+            if response == '1' and not rolling_back:
                 # Clear the warning message when continuing
                 clear_lines(lines_printed)
                 return 'continue'
@@ -115,7 +120,8 @@ def _prompt_incomplete_operation(checkpoint: CheckpointData, operation_type: str
             elif response == '3':
                 return 'abort'
             else:
-                print("Please enter 1, 2, or 3.")
+                print("Please enter 2 or 3." if rolling_back else
+                      "Please enter 1, 2, or 3.")
                 lines_printed += 1
         except (KeyboardInterrupt, EOFError):
             print("\nAborted.")
@@ -164,9 +170,10 @@ def _print_quiet_checkpoint_block(checkpoint: CheckpointData, command: str,
     print("", file=file)
     # Resuming is offered by the command that owns the checkpoint (rescue
     # for repair's own rescue phase).
-    print(f"To resume the interrupted {checkpoint.operation} instead, run "
-          f"without --quiet and choose Continue:", file=file)
-    print(f"  $ gce-rescue {checkpoint.operation} {vm_name} {flags}", file=file)
+    if not checkpoint.rollback_started():
+        print(f"To resume the interrupted {checkpoint.operation} instead, run "
+              f"without --quiet and choose Continue:", file=file)
+        print(f"  $ gce-rescue {checkpoint.operation} {vm_name} {flags}", file=file)
 
 
 def _print_partial_rescue(checkpoint: CheckpointData, vm_name: str, zone: str,
@@ -177,8 +184,10 @@ def _print_partial_rescue(checkpoint: CheckpointData, vm_name: str, zone: str,
           f" {safe_text(checkpoint.total_steps)} steps, so there is nothing to"
           f" restore yet. Nothing was changed.", file=sys.stderr)
     print("", file=sys.stderr)
-    print("Run rescue and choose Continue to finish it, or Rollback to undo"
-          " it:", file=sys.stderr)
+    print("Run rescue and choose Rollback to finish undoing it:" if
+          checkpoint.rollback_started() else
+          "Run rescue and choose Continue to finish it, or Rollback to undo it:",
+          file=sys.stderr)
     print(f"  $ gce-rescue rescue {vm_name} --zone={zone} --project={project}",
           file=sys.stderr)
 
@@ -191,7 +200,9 @@ def _print_interrupted_restore(checkpoint: CheckpointData, vm_name: str,
           f" {safe_text(checkpoint.total_steps)} steps. It has to be finished"
           f" before repair can run. Nothing was changed.", file=sys.stderr)
     print("", file=sys.stderr)
-    print("Run restore and choose Continue to finish it:", file=sys.stderr)
+    print("Run restore and choose Rollback to finish undoing it:" if
+          checkpoint.rollback_started() else
+          "Run restore and choose Continue to finish it:", file=sys.stderr)
     print(f"  $ gce-rescue restore {vm_name} --zone={zone} --project={project}",
           file=sys.stderr)
 
@@ -664,6 +675,9 @@ def _handle_restore_checkpoint_rollback(compute, project: str, zone: str, vm_nam
         return not skipped
 
     # Perform rollback with progress indicator
+    if not CheckpointManager(compute, project, zone, vm_name, logger).mark_rollback_started(checkpoint):
+        print(f"{error_prefix()} Cannot save rollback intent; nothing was undone.", file=sys.stderr)
+        return False
     print(f"\nRolling back to rescue mode for instance [{vm_name}]:")
     spinner = _Spinner("  Undoing changes")
     spinner.start()
@@ -929,6 +943,9 @@ def _handle_checkpoint_rollback(compute, project: str, zone: str, vm_name: str,
         return not skipped
 
     # Perform rollback with progress indicator
+    if not CheckpointManager(compute, project, zone, vm_name, logger).mark_rollback_started(checkpoint):
+        print(f"{error_prefix()} Cannot save rollback intent; nothing was undone.", file=sys.stderr)
+        return False
     print(f"\nRolling back instance [{vm_name}]:")
     spinner = _Spinner("  Undoing changes")
     spinner.start()

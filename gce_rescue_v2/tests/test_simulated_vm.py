@@ -463,9 +463,11 @@ def test_rescue_rollback_can_be_repeated(gce, position, fault):
     gce.interrupt('attach boot-disk')
     gce.run('rescue', '--quiet')
 
-    getattr(gce, fault)(position)
+    # The first metadata write records rollback intent before any undo.
+    getattr(gce, fault)(position + 1)
     gce.run('rescue', choice='2')
-    assert plain(gce.calls)[:position] == RESCUE_ROLLBACK_CALLS[:position]
+    assert gce.calls[0] == 'setMetadata'
+    assert plain(gce.calls)[1:position + 1] == RESCUE_ROLLBACK_CALLS[:position]
     if (fault, position) == ('fail', 1):
         # The original disk could not be detached: stay on the rescue disk.
         assert gce.in_rescue_mode()
@@ -482,9 +484,10 @@ def test_restore_rollback_can_be_repeated(rescued, position, fault):
     rescued.interrupt(10)  # the metadata was put back
     rescued.run('restore', '--quiet')
 
-    getattr(rescued, fault)(position)
+    getattr(rescued, fault)(position + 1)
     rescued.run('restore', choice='2')
-    assert (plain(rescued.calls)[:position]
+    assert rescued.calls[0] == 'setMetadata'
+    assert (plain(rescued.calls)[1:position + 1]
             == RESTORE_ROLLBACK_CALLS[:position])
     output = rescued.output
     if 'gce-rescue-checkpoint' in rescued.metadata():
@@ -519,6 +522,44 @@ def test_failed_rollback_of_a_first_run_can_be_repeated(gce):
     assert gce.run('rescue', '--quiet') == 1
     assert gce.vm['status'] == 'TERMINATED'
 
+    assert gce.run('rescue', choice='2') == 0
+    assert_restored(gce, before)
+
+
+def test_failed_rescue_rollback_cannot_continue(gce):
+    before = gce.vm_state()
+    gce.fail('start', times=2)  # rescue start and the rollback start
+    assert gce.run('rescue', '--quiet') == 1
+    assert 'gce-rescue-checkpoint' in gce.metadata()
+    assert gce.run('rescue', choice='3') == 0
+    assert 'Rollback was started' in gce.output
+    assert '[1] Continue' not in gce.output
+    assert gce.run('rescue', choice='2') == 0
+    assert_restored(gce, before)
+
+
+def test_failed_restore_rollback_cannot_continue(rescued):
+    rescued.fail('start', times=2)  # original start and the rollback start
+    assert rescued.run('restore', '--quiet') == 1
+    assert 'gce-rescue-checkpoint' in rescued.metadata()
+    assert rescued.run('restore', choice='3') == 0
+    assert 'Rollback was started' in rescued.output
+    assert '[1] Continue' not in rescued.output
+    assert rescued.run('restore', choice='2') == 0
+    assert rescued.in_rescue_mode()
+    assert rescued.run('restore', '--quiet') == 0
+    assert_restored(rescued, rescued.original)
+
+
+def test_rollback_does_not_start_if_intent_cannot_be_saved(gce):
+    before = gce.vm_state()
+    gce.interrupt('attach boot-disk')
+    assert gce.run('rescue', '--quiet') == 130
+    interrupted = gce.vm_state()
+    gce.fail('setMetadata', times=3)
+    assert gce.run('rescue', choice='2') == 1
+    assert gce.vm_state() == interrupted
+    assert gce.calls == ['setMetadata'] * 3
     assert gce.run('rescue', choice='2') == 0
     assert_restored(gce, before)
 

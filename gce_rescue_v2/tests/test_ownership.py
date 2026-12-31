@@ -512,6 +512,7 @@ class TestRollbackVetting:
         ]
 
     def test_rollback_handler_never_sees_forged_steps(self, monkeypatch, capsys):
+        monkeypatch.setattr(CheckpointManager, 'mark_rollback_started', lambda *a: True)
         compute = _compute(
             disks={'rescue-disk-42': {'description': 'someone else'}},
             snapshots={'prod-backup': {'description': 'nightly'}})
@@ -635,6 +636,7 @@ class TestRollbackVetting:
         ('rescue-disk-1', {'description': rescue_disk_description(INSTANCE_ID, VM)}, True),
     ])
     def test_reconciled_rescue_disk_is_vetted(self, monkeypatch, capsys, disk, record, owned):
+        monkeypatch.setattr(CheckpointManager, 'mark_rollback_started', lambda *a: True)
         # Only a harmless step is checkpointed; reconciliation finds the
         # named disk in the zone and adds the delete itself.
         checkpoint = CheckpointData(
