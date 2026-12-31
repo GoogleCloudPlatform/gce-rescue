@@ -245,7 +245,8 @@ class StartVMOperation(BaseOperation):
                 error_detail = suggestion.format(
                     vm_name=vm_name,
                     zone=self.zone,
-                    project=self.project
+                    project=self.project,
+                    api_error=error_msg
                 )
             else:
                 error_detail = f"Failed to start VM: {error_msg}"

@@ -13,6 +13,9 @@ from .base import BaseOperation, OperationResult, extract_error_message
 from ..core.error_messages import get_error_suggestion
 from ..core.machine_types import machine_type_name
 
+# States a VM passes through while it starts or stops.
+_TRANSITIONAL_STATES = ('PROVISIONING', 'STAGING', 'STOPPING')
+
 
 class SetMachineTypeOperation(BaseOperation):
     """Operation that changes the machine type of a stopped VM."""
@@ -105,8 +108,9 @@ class SetMachineTypeOperation(BaseOperation):
         """
         Set the original machine type back.
 
-        The VM must be stopped; a running VM is left unchanged and the
-        rollback reports failure.
+        A VM that is still starting or stopping, e.g. after a failed start,
+        is waited for. A running VM is left unchanged and the rollback
+        reports failure.
 
         Args:
             rollback_data (dict): Data from `execute()`.
@@ -131,10 +135,11 @@ class SetMachineTypeOperation(BaseOperation):
             if machine_type_name(vm.get('machineType', '')) == previous_type:
                 self._log_debug(f"VM already uses machine type {previous_type}")
                 return True
-            if vm.get('status') != 'TERMINATED':
+            status = self._settled_status(vm_name, vm.get('status'))
+            if status != 'TERMINATED':
                 self._log_error(
                     f"Cannot restore machine type {previous_type} on {vm_name}: "
-                    f"VM is {vm.get('status')}, it must be stopped"
+                    f"VM is {status}, it must be stopped"
                 )
                 return False
             if not self._set_machine_type(compute, vm_name, previous_type):
@@ -152,8 +157,25 @@ class SetMachineTypeOperation(BaseOperation):
             )
             return False
 
+    def _settled_status(self, vm_name: str, status: str) -> str:
+        """Wait for a VM that is starting or stopping; return its status."""
+        if status not in _TRANSITIONAL_STATES:
+            return status
+
+        def get_status():
+            nonlocal status
+            status = self.compute.instances().get(
+                project=self.project, zone=self.zone, instance=vm_name
+            ).execute()['status']
+            return status if status in _TRANSITIONAL_STATES else 'settled'
+
+        self._log_debug(f"VM is {status}, waiting for TERMINATED...")
+        self._wait_for_status(get_status, 'settled')
+        return status
+
     def _set_machine_type(self, compute, vm_name: str, machine_type: str,
                           timeout: int = 300) -> bool:
+        self._last_operation_error = None
         operation = compute.instances().setMachineType(
             requestId=str(uuid4()),
             project=self.project,
@@ -161,13 +183,22 @@ class SetMachineTypeOperation(BaseOperation):
             instance=vm_name,
             body={'machineType': f'zones/{self.zone}/machineTypes/{machine_type}'}
         ).execute()
-        return self._wait_for_operation(operation, timeout)
+        if self._wait_for_operation(operation, timeout):
+            return True
+        if self._last_operation_error:
+            return False
+        # Out of time, but the change may have finished since the last poll.
+        vm = self.compute.instances().get(
+            project=self.project, zone=self.zone, instance=vm_name
+        ).execute()
+        return machine_type_name(vm.get('machineType', '')) == machine_type
 
     def _failure(self, error_msg: str, vm_name: str) -> OperationResult:
         suggestion = get_error_suggestion(error_msg, operation='set_machine_type')
         if suggestion:
             error_detail = suggestion.format(
-                vm_name=vm_name, zone=self.zone, project=self.project
+                vm_name=vm_name, zone=self.zone, project=self.project,
+                api_error=error_msg
             )
         else:
             error_detail = f"Failed to change machine type: {error_msg}"
