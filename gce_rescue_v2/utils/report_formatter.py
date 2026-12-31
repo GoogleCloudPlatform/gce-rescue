@@ -8,7 +8,7 @@ import re
 import textwrap
 from typing import Dict, Any, List, Optional
 from ..core.diagnosis import SEVERITY_ORDER, failed_mount_point
-from ..core.fix_catalog import CATEGORY_FIX_GUIDANCE
+from ..core.fix_catalog import CATEGORY_FIX_GUIDANCE, GRUB_EFI_GRUBENV_PATTERN
 from .colors import red, yellow, green, bold, dim
 from .safe_text import safe_text
 
@@ -239,6 +239,8 @@ class DiagnosisReportFormatter:
         seen = set()
         for err in errors:
             cat = err['category']
+            if err.get('name') == GRUB_EFI_GRUBENV_PATTERN:
+                continue  # needs its own fix, not a GRUB reinstall
             if cat not in seen:
                 seen.add(cat)
                 categories.append(cat)
@@ -319,7 +321,7 @@ class DiagnosisReportFormatter:
                 else (err['category'] != 'fstab'
                       or _extract_identifier(err.get('detected_pattern', '')))
                 for err in errors
-                if err['category'] in SUPPORTED_FIX_CATEGORIES
+                if err['category'] in auto_fixable
             )
             if not has_targets:
                 auto_fixable = []

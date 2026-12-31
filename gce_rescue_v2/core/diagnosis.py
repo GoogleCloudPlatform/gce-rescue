@@ -13,6 +13,12 @@ import logging
 
 import yaml
 
+from .fix_catalog import (
+    BOOT_HINT_PATTERNS,
+    GRUB_EFI_GRUBENV_PATTERN,
+    KERNEL_DEBUG_PATTERN,
+)
+
 logger = logging.getLogger(__name__)
 
 VALID_SEVERITIES = {'critical', 'error', 'warning'}
@@ -40,6 +46,9 @@ class BootErrorPattern:
     #   'any' (the default) runs everywhere. Prevents cross-fire, e.g.
     #   Windows boot-manager patterns matching text in a Linux buffer.
     os: str = 'any'
+    # ignore_after_boot: matches printed after the same boot has finished
+    #   are ignored (e.g. a 'mount' that failed in a startup script).
+    ignore_after_boot: bool = False
 
 
 @dataclass
@@ -156,6 +165,12 @@ def _validate_pattern_file(data: dict, filename: str) -> None:
                 f"'{pattern['severity']}' (must be one of: {', '.join(sorted(VALID_SEVERITIES))})"
             )
 
+        if not isinstance(pattern.get('ignore_after_boot', False), bool):
+            raise ValueError(
+                f"{filename}: pattern '{pattern['name']}': "
+                f"'ignore_after_boot' must be a boolean"
+            )
+
         if not isinstance(pattern['regex'], list) or len(pattern['regex']) == 0:
             raise ValueError(
                 f"{filename}: pattern '{pattern['name']}' must have at least one regex"
@@ -215,6 +230,7 @@ def _load_patterns_from_yaml(
                 survives_boot_success=survives,
                 detect_only=detect_only,
                 os=os_scope,
+                ignore_after_boot=p.get('ignore_after_boot', False),
             ))
 
     return all_patterns
@@ -229,6 +245,9 @@ SURVIVES_BOOT_SUCCESS_CATEGORIES = frozenset(
     p.category for p in BOOT_ERROR_PATTERNS if p.survives_boot_success)
 DETECT_ONLY_CATEGORIES = frozenset(
     p.category for p in BOOT_ERROR_PATTERNS if p.detect_only)
+IGNORE_AFTER_BOOT_PATTERNS = frozenset(
+    p.name for p in BOOT_ERROR_PATTERNS if p.ignore_after_boot)
+
 
 # Categories whose findings record the version of the kernel that failed to
 # boot. initramfs repair rebuilds the initramfs of exactly that kernel.
@@ -395,7 +414,7 @@ def failed_mount_point(detected_pattern: str) -> str:
     return path
 
 
-def _select_matches(pattern_def, text: str, in_latest_boot):
+def _select_matches(pattern_def, text: str, in_latest_boot, after_boot):
     """Pick the match(es) that represent a pattern definition.
 
     One candidate per line: when several expressions match the same line, the
@@ -414,12 +433,16 @@ def _select_matches(pattern_def, text: str, in_latest_boot):
         text: Console text.
         in_latest_boot: Tells for a position in text whether the latest boot
             printed it.
+        after_boot: Tells for a position in text whether the boot that
+            printed it had already finished.
     """
     by_line = {}  # line start -> (expression index, match)
     for idx, regex_pattern in enumerate(pattern_def.patterns):
         try:
-            found = list(re.finditer(
-                regex_pattern, text, re.MULTILINE | re.IGNORECASE))
+            found = [m for m in re.finditer(
+                         regex_pattern, text, re.MULTILINE | re.IGNORECASE)
+                     if not (pattern_def.ignore_after_boot
+                             and after_boot(m.start()))]
         except re.error as e:
             logger.error(f"Invalid regex pattern: {regex_pattern} - {e}")
             continue
@@ -526,6 +549,27 @@ def merge_windows_serial_output(port1: str, port2: str, vm_status: str) -> str:
     if vm_status == 'RUNNING' and latest_boot_completed(port1):
         port2 = latest_boot_output(port2)
     return f"{port1}{PORT2_HEADER}{port2}"
+
+
+def finished_boot_spans(serial_output: str) -> List[Tuple[int, int]]:
+    """Return the (start, end) spans printed after their own boot finished.
+
+    Each span runs from the first success marker of a boot to the start of
+    the next boot, so a finished boot never vouches for the one after it.
+    """
+    bounds = [0]
+    bounds += [m.start()
+               for m in _boundaries(_BOOT_BOUNDARY_RE, serial_output)]
+    bounds.append(len(serial_output))
+    spans = []
+    for start, end in zip(bounds, bounds[1:]):
+        boot = serial_output[start:end]
+        found = [re.search(marker, boot, re.IGNORECASE)
+                 for marker in BOOT_SUCCESS_MARKERS]
+        done = [m.end() for m in found if m]
+        if done:
+            spans.append((start + min(done), end))
+    return spans
 
 
 # OOM kill evidence: the kill line ('Memory cgroup out of memory: Killed
@@ -907,6 +951,10 @@ def analyze_serial_output(
         )
 
     detected_errors: List[DetectedError] = []
+    finished_spans = finished_boot_spans(serial_output)
+
+    def _after_boot(pos: int) -> bool:
+        return any(start <= pos < end for start, end in finished_spans)
 
     # Check each pattern. Serial console buffers accumulate across reboots,
     # so use the newest matching line over all of the pattern's expressions
@@ -932,10 +980,17 @@ def analyze_serial_output(
             continue
         multi = pattern_def.name in _FSTAB_MULTI_MATCH_NAMES
         for match in _select_matches(
-                pattern_def, serial_output, _in_latest_boot):
+                pattern_def, serial_output, _in_latest_boot, _after_boot):
             logger.info(f"Detected pattern: {pattern_def.name} - {match.group(0)}")
 
-            earlier_boot = not _in_latest_boot(match.start())
+            boot_pos = match.start()
+            if pattern_def.name in BOOT_HINT_PATTERNS:
+                # A boot without firmware lines starts at 'Linux version'.
+                # GRUB's lines and the time stamp before it belong to it.
+                following = _BOOT_BOUNDARY_RE.search(serial_output, boot_pos)
+                if following and following.group(1):  # 'Linux version'
+                    boot_pos = following.start()
+            earlier_boot = not _in_latest_boot(boot_pos)
             # Avoid duplicate errors for the same category
             if any(err.category == pattern_def.category
                    and err.earlier_boot == earlier_boot
@@ -969,6 +1024,12 @@ def analyze_serial_output(
                 kernel_version = extract_grub_initrd_kernel_version(
                     match.group(0)
                 )
+            elif pattern_def.name == GRUB_EFI_GRUBENV_PATTERN:
+                vendor = match.group(0).split('/grubenv')[0].rsplit('/', 1)[1]
+                fixes = [fix.replace('VENDOR', vendor) for fix in fixes]
+            elif pattern_def.name == KERNEL_DEBUG_PATTERN:
+                version = match.group(0).split()[-1].rsplit('+', 1)[0]
+                fixes = [fix.replace('VERSION', version) for fix in fixes]
 
             detected_errors.append(DetectedError(
                 name=pattern_def.name,
@@ -983,6 +1044,14 @@ def analyze_serial_output(
                 root_device=root_device,
                 earlier_boot=earlier_boot
             ))
+
+    # A new default kernel is only kept when grubenv exists.
+    for debug in detected_errors:
+        if debug.name == KERNEL_DEBUG_PATTERN:
+            debug.suggested_fixes[:0] = [
+                fix for err in detected_errors for fix in err.suggested_fixes
+                if err.name == GRUB_EFI_GRUBENV_PATTERN
+                and err.earlier_boot == debug.earlier_boot]
 
     # Deduplicate with two tiers:
     # Tier 1 (catch-all): emergency mode - remove if ANY other error exists
@@ -1093,15 +1162,19 @@ def analyze_serial_output(
         # Skip survives-boot-success categories: they are exempt from
         # suppression anyway, so a post-marker ssh/filesystem line must not
         # veto the clearing of stale boot-blocker noise from an older boot.
+        # Hints do not show that the boot failed.
         last_error_pos = -1
         for err in all_detected:
-            if err.category in SURVIVES_BOOT_SUCCESS_CATEGORIES:
+            if (err.category in SURVIVES_BOOT_SUCCESS_CATEGORIES
+                    or err.name in BOOT_HINT_PATTERNS):
                 continue
             for match in re.finditer(
                 re.escape(err.detected_pattern), serial_output, re.IGNORECASE
             ):
+                if (err.name in IGNORE_AFTER_BOOT_PATTERNS
+                        and _after_boot(match.start())):
+                    continue
                 last_error_pos = max(last_error_pos, match.end())
-
         # Boot succeeded only if success marker appears AFTER all errors
         boot_completed = (
             last_success_pos > 0 and last_success_pos > last_error_pos
@@ -1166,6 +1239,13 @@ def analyze_serial_output(
                     e for e in detected_errors if e.category != 'disk_full'
                 ]
 
+    # A missing grubenv alone is no fault: the VM boots without it.
+    detected_errors = [
+        e for e in detected_errors
+        if e.name != GRUB_EFI_GRUBENV_PATTERN
+        or any(other is not e and other.earlier_boot == e.earlier_boot
+               for other in detected_errors)
+    ]
 
     # Only the latest boot can justify a change. What an earlier boot printed
     # stays in the report as history, without fix commands.

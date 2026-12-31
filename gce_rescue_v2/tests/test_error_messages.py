@@ -8,6 +8,7 @@ from gce_rescue_v2.core.error_messages import (
     PERMISSION_DENIED,
     MACHINE_TYPE_CHANGE_FAILED,
     DISK_CREATE_FAILED,
+    VM_START_QUOTA_EXCEEDED,
     VM_NOT_FOUND,
 )
 
@@ -50,6 +51,12 @@ class TestMachineTypeChangeMapping:
         err = "Quota 'CPUS' exceeded. Limit: 24.0 in region us-central1."
         assert (get_error_suggestion(err, operation='set_machine_type')
                 is MACHINE_TYPE_CHANGE_FAILED)
+
+    def test_cpu_quota_at_start(self):
+        err = "Quota 'CPUS' exceeded. Limit: 24.0 in region us-central1."
+        suggestion = get_error_suggestion(err, operation='start_vm')
+        assert suggestion is VM_START_QUOTA_EXCEEDED
+        assert err in suggestion.format(vm_name='vm-1', api_error=err)
 
     def test_unknown_machine_type(self):
         err = ("The resource 'projects/p/zones/us-central1-a/machineTypes/"

@@ -16,7 +16,8 @@ from googleapiclient.errors import HttpError
 from ..core.config import build_user_agent, DEFAULT_DISK_RESIZE_INCREMENT_GB
 from ..core.diagnosis import initramfs_kernel_versions
 from ..core.fix_catalog import (
-    SELINUX_RELABEL_IN_PROGRESS_MESSAGE, selinux_findings_only_relabel,
+    BOOT_HINT_PATTERNS, SELINUX_RELABEL_IN_PROGRESS_MESSAGE,
+    selinux_findings_only_relabel,
 )
 from ..core.machine_types import in_place_change_blocker
 from ..utils.colors import error_prefix, warning_prefix, clear_lines, green, bold
@@ -474,6 +475,25 @@ def _memory_gb(machine_type: Optional[Dict[str, Any]]) -> str:
     return f"{memory_mb / 1024:g} GB" if memory_mb else "unknown memory"
 
 
+# What a lookup at the Compute Engine API can fail with.
+_LOOKUP_ERRORS = (HttpError, httplib2.HttpLib2Error, GoogleAuthError, OSError)
+
+
+def _lookup_error(exc: Exception) -> str:
+    reason = exc.reason if isinstance(exc, HttpError) else exc
+    return (f"the Compute Engine API lookup failed: "
+            f"{safe_text(str(reason))}")
+
+
+def _look_up_machine_type(oom: Dict[str, Any], machine_type: str,
+                          orchestrator) -> None:
+    """Add a type that the zone's list does not have, such as a custom one."""
+    if machine_type not in oom['machine_types']:
+        found = orchestrator.find_machine_type(machine_type)
+        if found:
+            oom['machine_types'][machine_type] = found
+
+
 def _check_machine_type(oom: Dict[str, Any], machine_type: str, zone: str,
                         project: str) -> Tuple[Optional[str], Optional[str]]:
     """Validate a requested machine type against the zone's types.
@@ -535,14 +555,15 @@ def _prepare_oom_repair(args: argparse.Namespace, orchestrator,
                        f"{missing} (included in "
                        f"roles/compute.instanceAdmin.v1).")
         else:
-            oom = orchestrator.propose_machine_type()
-    except (HttpError, httplib2.HttpLib2Error, GoogleAuthError,
-            OSError) as exc:
+            proposal = orchestrator.propose_machine_type()
+            if config.machine_type:
+                _look_up_machine_type(proposal, config.machine_type,
+                                      orchestrator)
+            oom = proposal
+    except _LOOKUP_ERRORS as exc:
         # These lookups only serve the machine type change, so a failure
         # must not stop the other repairs.
-        reason = exc.reason if isinstance(exc, HttpError) else exc
-        message = (f"[OOM] machine type not changed: the Compute Engine API "
-                   f"lookup failed: {safe_text(str(reason))}")
+        message = f"[OOM] machine type not changed: {_lookup_error(exc)}"
 
     if oom is None:
         if not has_other_fixes:
@@ -580,12 +601,14 @@ def _prepare_oom_repair(args: argparse.Namespace, orchestrator,
     return oom, None
 
 
-def _prompt_machine_type(oom: Dict[str, Any], zone: str, project: str,
-                         advice: List[str]) -> Tuple[Optional[str], int]:
+def _prompt_machine_type(oom: Dict[str, Any], orchestrator, zone: str,
+                         project: str, advice: List[str]
+                         ) -> Tuple[Optional[str], int]:
     """Prompt for the machine type of the oom repair.
 
     Args:
         oom: The machine type repair from _prepare_oom_repair().
+        orchestrator: Looks up a type that is not in the zone's list.
         zone: Zone of the VM.
         project: Project of the VM.
         advice: Lines shown before the question, for a one-time event.
@@ -632,7 +655,11 @@ def _prompt_machine_type(oom: Dict[str, Any], zone: str, project: str,
             print("  Please enter a machine type, or 'n' to skip.")
             lines_printed += 1
             continue
-        error, warning = _check_machine_type(oom, raw, zone, project)
+        try:
+            _look_up_machine_type(oom, raw, orchestrator)
+            error, warning = _check_machine_type(oom, raw, zone, project)
+        except _LOOKUP_ERRORS as exc:
+            error = f"Machine type {raw} not checked: {_lookup_error(exc)}"
         if error:
             print(f"  {error}")
             lines_printed += 1
@@ -672,13 +699,21 @@ def _show_machine_type_results(result: Dict[str, Any], vm_name: str,
     print("", file=sys.stderr)
     print(f"{error_prefix()} Machine type change to {new_type} failed: "
           f"{result.get('error')}", file=sys.stderr)
-    previous_type = result.get('previous_machine_type')
-    if previous_type is None:
-        print("The machine type was not changed.", file=sys.stderr)
-    elif result.get('restored'):
-        print(f"Instance [{vm_name}] runs again with its original machine "
-              f"type {previous_type}.", file=sys.stderr)
-    else:
+    # The change can still finish after the time limit, so this is what the
+    # VM has now, not what the steps above were meant to do.
+    status = result.get('vm_status')
+    current_type = result.get('vm_machine_type')
+    if status and current_type:
+        state = {'RUNNING': 'running', 'TERMINATED': 'stopped'}.get(
+            status, status)
+        kind = 'the new' if current_type == new_type else 'its original'
+        print(f"Instance [{vm_name}] is {state} with {kind} machine type "
+              f"{current_type}.", file=sys.stderr)
+    if status == 'TERMINATED':
+        print("Start it with:", file=sys.stderr)
+        print(f"  $ gcloud compute instances start {vm_name} "
+              f"--zone={zone} --project={project}", file=sys.stderr)
+    elif status != 'RUNNING':
         print("Check the instance state:", file=sys.stderr)
         print(f"  $ gcloud compute instances describe {vm_name} "
               f"--zone={zone} --project={project} "
@@ -728,12 +763,14 @@ def _run_oom_only_repair(args: argparse.Namespace, orchestrator,
             print(line)
         total_printed_lines = len(intro_block)
         if oom['target'] is None:
-            target, prompt_lines = _prompt_machine_type(oom, args.zone, project, [
+            advice = [
                 "  If this happened only once, answer 'n' and try a restart "
                 "first:",
                 f"    $ gcloud compute instances reset {args.instance_name} "
                 f"--zone={args.zone} --project={project}",
-            ])
+            ]
+            target, prompt_lines = _prompt_machine_type(
+                oom, orchestrator, args.zone, project, advice)
             total_printed_lines += prompt_lines
             if target is None:
                 return 1
@@ -904,7 +941,9 @@ def _rescue_image_unusable(args: argparse.Namespace, compute, vm,
 def _latest_boot_unknown(diagnosis: Dict[str, Any]) -> bool:
     """Whether the latest boot shows no error but has not finished either."""
     return (diagnosis.get('latest_boot') == 'not_completed'
-            and all(e.get('earlier_boot') for e in diagnosis['boot_errors']))
+            and all(e.get('earlier_boot')
+                    or e.get('name') in BOOT_HINT_PATTERNS
+                    for e in diagnosis['boot_errors']))
 
 
 def _show_earlier_errors(diagnosis: Dict[str, Any], stream=None) -> None:
@@ -1294,6 +1333,7 @@ def handle_repair(args: argparse.Namespace) -> int:
             print(f"  [SELINUX] {SELINUX_RELABEL_IN_PROGRESS_MESSAGE}")
             if not manual:
                 return 0 if all(e['category'] == 'selinux' or e.get('earlier_boot')
+                                or e.get('name') in BOOT_HINT_PATTERNS
                                 for e in boot_errors) else 1
         for cat in manual:
             print(
@@ -1454,10 +1494,12 @@ def handle_repair(args: argparse.Namespace) -> int:
                     print(line)
                 total_printed_lines += len(intro_block)
                 plan_block = ["", "  Repair plan:"]
-            target, prompt_lines = _prompt_machine_type(oom, args.zone, project, [
+            advice = [
                 "  If this happened only once, answer 'n': this repair "
                 "restarts the VM anyway.",
-            ])
+            ]
+            target, prompt_lines = _prompt_machine_type(
+                oom, orchestrator, args.zone, project, advice)
             total_printed_lines += prompt_lines
             if target is None:
                 return 1

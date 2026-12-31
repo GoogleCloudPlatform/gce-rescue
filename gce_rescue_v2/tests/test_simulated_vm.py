@@ -15,6 +15,7 @@ from unittest import mock
 
 import pytest
 
+from . import simulated_gce
 from .simulated_gce import (
     BIOS_IMAGE, BOOT_DISK, PROJECT, ZONE, ApiError, SimulatedGCE,
 )
@@ -667,6 +668,120 @@ def test_unfinished_machine_type_change_without_capacity(out_of_memory):
     assert gce.vm_state() == before
 
 
+CPU_QUOTA = "Quota 'CPUS' exceeded. Limit: 24.0 in region us-central1."
+RUNNING_ORIGINAL = ('Instance [vm-1] is running with its original machine '
+                    'type e2-small.')
+
+
+def test_refused_machine_type_change(out_of_memory):
+    gce = out_of_memory
+    before = gce.vm_state()
+    gce.fail('setMachineType', message=CPU_QUOTA)
+    assert gce.run(*OOM_REPAIR) == 1
+    assert CPU_QUOTA in gce.output
+    assert RUNNING_ORIGINAL in gce.output
+    assert gce.vm_state() == before
+
+
+def test_refused_machine_type_change_and_no_restart(out_of_memory):
+    """The message says that the VM is stopped, why, and how to start it."""
+    gce = out_of_memory
+    gce.fail('setMachineType', message=CPU_QUOTA)
+    gce.fail('start', message='The zone has no capacity')
+    assert gce.run(*OOM_REPAIR) == 1
+    assert gce.vm['status'] == 'TERMINATED'
+    assert CPU_QUOTA in gce.output
+    assert ('could not be started again: Failed to start VM: The zone has no '
+            'capacity') in gce.output
+    assert ('Instance [vm-1] is stopped with its original machine type '
+            'e2-small.') in gce.output
+    assert 'gcloud compute instances start vm-1' in gce.output
+
+
+def test_cpu_quota_error_at_start(out_of_memory):
+    gce = out_of_memory
+    before = gce.vm_state()
+    gce.fail('start', message=CPU_QUOTA)
+    assert gce.run(*OOM_REPAIR) == 1
+    assert CPU_QUOTA in gce.output
+    assert 'Failed to start VM: quota exceeded' in gce.output
+    assert 'disk' not in gce.output
+    assert RUNNING_ORIGINAL in gce.output
+    assert gce.vm_state() == before
+
+
+def test_change_that_finishes_at_the_time_limit(out_of_memory, monkeypatch):
+    """The last poll is too early, but the VM already has the new type."""
+    gce = out_of_memory
+    expected = dict(gce.vm_state(), machineType='e2-medium')
+    monkeypatch.setitem(simulated_gce._DURATION, 'setMachineType', 301)
+    gce.run(*OOM_REPAIR)
+    assert 'Machine type changed e2-small -> e2-medium' in gce.output
+    assert gce.vm_state() == expected
+
+
+def test_change_that_finishes_after_the_time_limit(out_of_memory, monkeypatch):
+    """It finishes while the VM is started again with its old type."""
+    gce = out_of_memory
+    expected = dict(gce.vm_state(), machineType='e2-medium')
+    monkeypatch.setitem(simulated_gce._DURATION, 'setMachineType', 305)
+    assert gce.run(*OOM_REPAIR) == 1
+    assert 'Timeout waiting for machine type change' in gce.output
+    assert ('Instance [vm-1] is running with the new machine type '
+            'e2-medium.') in gce.output
+    assert gce.vm_state() == expected
+
+
+def test_vm_still_stopping_after_a_failed_start(out_of_memory):
+    """The original type is set back once the VM has stopped."""
+    gce = out_of_memory
+    before = gce.vm_state()
+    gce.fail('start')
+    gce.stopping_after_failed_start = 20
+    assert gce.run(*OOM_REPAIR) == 1
+    assert RUNNING_ORIGINAL in gce.output
+    assert gce.vm_state() == before
+
+
+def _custom_vm():
+    gce = SimulatedGCE(machine_type='e2-custom-2-6144')
+    gce.console_fault = OUT_OF_MEMORY
+    gce.reboot()
+    return gce
+
+
+def test_change_to_a_custom_machine_type():
+    gce = _custom_vm()
+    expected = dict(gce.vm_state(), machineType='e2-custom-2-10240')
+    with gce.active():
+        gce.run('repair', '--quiet', '--machine-type=e2-custom-2-10240')
+    assert 'has no more memory' not in gce.output
+    assert gce.vm_state() == expected
+
+
+def test_smaller_type_for_a_custom_vm_gets_a_warning():
+    gce = _custom_vm()
+    with gce.active():
+        gce.run(*OOM_REPAIR)
+    assert ('e2-medium (4 GB) has no more memory than e2-custom-2-6144 '
+            '(6 GB)') in gce.output
+
+
+def test_custom_vm_without_permission_to_look_up_its_type():
+    gce = _custom_vm()
+    gce.denied.add('compute.machineTypes.get')
+    with gce.active():
+        gce.run(*OOM_REPAIR)
+    assert gce.vm['machineType'].endswith('e2-medium')
+
+
+@pytest.mark.parametrize('name', ['e2-huge', 'E2_huge', 'e2/huge'])
+def test_unknown_machine_type_changes_nothing(out_of_memory, name):
+    assert out_of_memory.run('repair', '--quiet', f'--machine-type={name}') == 1
+    assert f'Machine type {name} is not available' in out_of_memory.output
+    assert out_of_memory.calls == []
+
+
 def test_vm_started_by_hand_after_an_interrupted_change(out_of_memory):
     gce = out_of_memory
     before = gce.vm_state()
@@ -709,6 +824,213 @@ def test_machine_type_change_without_saved_progress(out_of_memory):
     gce.run(*OOM_REPAIR)
     assert 'the progress could not be saved' in gce.output
     assert gce.vm_state() == expected
+
+
+# --- disk operations that end after the limit (#323) -------------------------
+
+# The commands wait 300 seconds for an operation.
+RESCUE_DISK_CALLS = [
+    'detach boot-disk', 'attach rescue-disk', 'attach boot-disk']
+RESTORE_DISK_CALLS = [
+    'detach rescue-disk', 'detach boot-disk', 'attach boot-disk']
+
+
+@pytest.mark.parametrize('call', RESCUE_DISK_CALLS)
+def test_rescue_goes_on_when_the_disks_have_changed(gce, call):
+    gce.delay(call, 301)
+    assert gce.run('rescue', '--quiet') == 0
+    assert plain(gce.calls) == RESCUE_CALLS
+    assert gce.in_rescue_mode()
+
+
+@pytest.mark.parametrize('call', RESTORE_DISK_CALLS)
+def test_restore_goes_on_when_the_disks_have_changed(rescued, call):
+    rescued.delay(call, 301)
+    assert rescued.run('restore', '--quiet') == 0
+    assert plain(rescued.calls) == RESTORE_CALLS
+    assert_restored(rescued, rescued.original)
+
+
+@pytest.mark.parametrize('failing, call', [
+    ('insert', 'attach boot-disk'), ('start', 'detach rescue-disk')])
+def test_rollback_goes_on_when_the_disks_have_changed(gce, failing, call):
+    before = gce.vm_state()
+    gce.fail(failing)
+    gce.delay(call, 301)
+    assert gce.run('rescue', '--quiet') == 1
+    assert_restored(gce, before)
+
+
+@pytest.mark.parametrize('resumed', [False, True])
+@pytest.mark.parametrize('call', RESCUE_DISK_CALLS)
+def test_late_change_of_a_rescue_is_undone(gce, call, resumed):
+    before = gce.vm_state()
+    if resumed:
+        gce.interrupt('stop')
+        gce.run('rescue', '--quiet')
+    gce.delay(call, 400)
+    assert gce.run('rescue', choice='1') == 1
+    assert_restored(gce, before)
+
+
+@pytest.mark.parametrize('resumed', [False, True])
+@pytest.mark.parametrize('call', RESTORE_DISK_CALLS)
+def test_late_change_of_a_restore_is_undone(rescued, call, resumed):
+    if resumed:
+        rescued.interrupt('stop')
+        rescued.run('restore', '--quiet')
+    rescued.delay(call, 400)
+    assert rescued.run('restore', choice='1') == 1
+    assert rescued.in_rescue_mode()
+    assert rescued.run('restore', '--quiet') == 0
+    assert_restored(rescued, rescued.original)
+
+
+@pytest.mark.parametrize('call', RESCUE_DISK_CALLS)
+def test_late_operation_that_fails_is_not_undone(gce, call):
+    before = gce.vm_state()
+    gce.delay(call, 400, 'RESOURCE_NOT_READY')
+    assert gce.run('rescue', '--quiet') == 1
+    assert_restored(gce, before)
+    assert 'ROLLBACK FAILED' not in gce.output
+
+
+@pytest.mark.parametrize('choice', ['1', '2'])
+@pytest.mark.parametrize('call', RESCUE_DISK_CALLS)
+def test_rescue_undoes_nothing_while_a_disk_operation_runs(gce, call, choice):
+    before = gce.vm_state()
+    gce.delay(call, 1000)
+    assert gce.run('rescue', '--quiet') == 1
+    assert plain(gce.calls)[-1] == call
+    assert 'gcloud compute operations describe operation-' in gce.output
+
+    assert gce.run('rescue', choice=choice) == 0
+    if choice == '1':
+        assert gce.in_rescue_mode()
+        assert gce.run('restore', '--quiet') == 0
+    assert_restored(gce, before)
+
+
+@pytest.mark.parametrize('choice', ['1', '2'])
+@pytest.mark.parametrize('call', RESTORE_DISK_CALLS)
+def test_restore_undoes_nothing_while_a_disk_operation_runs(
+        rescued, call, choice):
+    rescued.delay(call, 1000)
+    assert rescued.run('restore', '--quiet') == 1
+    assert plain(rescued.calls)[-1] == call
+
+    assert rescued.run('restore', choice=choice) == 0
+    if choice == '2':
+        assert rescued.in_rescue_mode()
+        assert rescued.run('restore', '--quiet') == 0
+    assert_restored(rescued, rescued.original)
+
+
+# --- VMs that are not supported (#323) ---------------------------------------
+
+def regional_boot_disk(gce):
+    disk = gce.vm['disks'][0]
+    disk['source'] = disk['source'].replace(
+        f'zones/{ZONE}', 'regions/us-central1')
+
+
+def customer_key_on_boot_disk(gce):
+    gce.vm['disks'][0]['diskEncryptionKey'] = {'sha256': 'aGFzaA=='}
+
+
+def customer_key_on_data_disk(gce):
+    gce.vm['disks'][1]['diskEncryptionKey'] = {'sha256': 'aGFzaA=='}
+
+
+def created_by_group(gce, scope=f'zones/{ZONE}'):
+    gce.vm['metadata']['items'].append({
+        'key': 'created-by',
+        'value': f'projects/123/{scope}/instanceGroupManagers/web'})
+
+
+def in_zonal_group(gce):
+    created_by_group(gce)
+    gce.groups = [f'zones/{ZONE}/unmanaged', f'zones/{ZONE}/web']
+
+
+def in_regional_group(gce):
+    created_by_group(gce, 'regions/us-central1')
+    gce.groups = ['regions/us-central1/web']
+
+
+def in_unknown_group(gce):
+    in_zonal_group(gce)
+    gce.denied.add('compute.instances.listReferrers')
+
+
+@pytest.mark.parametrize('command', ['rescue', 'repair'])
+@pytest.mark.parametrize('kind, messages', [
+    (regional_boot_disk, [
+        'Regional boot disk [boot-disk] is not supported',
+        'can only detach and re-attach a zonal boot disk',
+        '--disk=boot-disk --disk-scope=regional']),
+    (customer_key_on_boot_disk, [
+        'Disk [boot-disk] has a customer-supplied encryption key',
+        'needs the key to start the VM again',
+        'start vm-1 --csek-key-file=KEY_FILE --zone=us-central1-a']),
+    (customer_key_on_data_disk, [
+        'Disk [data-disk] has a customer-supplied encryption key']),
+    (in_zonal_group, [
+        'VM belongs to managed instance group [web]',
+        'can recreate a stopped VM from its instance template',
+        'abandon-instances web --instances=vm-1 --zone=us-central1-a'
+        ' --project=test-project']),
+    (in_regional_group, [
+        'VM belongs to managed instance group [web]',
+        'abandon-instances web --instances=vm-1 --region=us-central1'
+        ' --project=test-project']),
+    (in_unknown_group, [
+        "Required 'compute.instances.listReferrers' permission",
+        'gcloud compute instances remove-metadata vm-1 --keys=created-by'
+        ' --zone=us-central1-a --project=test-project']),
+])
+def test_unsupported_vm_is_not_changed(gce_with_data_disk, command, kind,
+                                       messages):
+    gce = gce_with_data_disk
+    kind(gce)
+    gce.console_fault = FSTAB_TIMEOUT
+    gce.reboot()
+    before = gce.vm_state()
+
+    assert gce.run(command, '--quiet') == 1
+    assert gce.calls == []
+    assert gce.vm_state() == before
+    for message in messages:
+        assert message in gce.output
+
+
+@pytest.mark.parametrize('groups', [[], [f'zones/{ZONE}/unmanaged']])
+def test_vm_that_its_group_has_abandoned(gce, groups):
+    """The created-by key stays on it."""
+    created_by_group(gce)
+    gce.groups = groups
+    before = gce.vm_state()
+    assert gce.run('rescue', '--quiet') == 0
+    assert gce.run('restore', '--quiet') == 0
+    assert gce.vm_state() == before
+
+
+def test_machine_type_of_a_vm_that_its_group_has_abandoned(out_of_memory):
+    created_by_group(out_of_memory)
+    out_of_memory.run(*OOM_REPAIR)
+    assert out_of_memory.calls == MACHINE_TYPE_CALLS
+
+
+def test_disk_with_a_cloud_kms_key(gce):
+    gce.vm['disks'][0]['diskEncryptionKey'] = {
+        'kmsKeyName': 'projects/p/locations/l/keyRings/r/cryptoKeys/k'}
+    assert gce.run('rescue', '--quiet') == 0
+
+
+@pytest.mark.parametrize('kind', [customer_key_on_boot_disk, in_zonal_group])
+def test_unsupported_vm_in_rescue_mode_is_restored(rescued, kind):
+    kind(rescued)
+    assert rescued.run('restore', '--quiet') == 0
 
 
 # --- safety snapshot --------------------------------------------------------
@@ -1217,6 +1539,46 @@ def test_boot_without_any_result(gce):
     gce.serial = BOOT + BOOTED + BOOT
     assert gce.run('repair', '--quiet') == 1
     assert 'neither finished nor showed an error' in gce.output
+    assert gce.calls == []
+
+
+NO_GRUBENV = "error: file `/EFI/redhat/grubenv' not found.\n"
+DEBUG_BOOT = BOOT.replace('-cloud-amd64', '-1.el9.x86_64+debug')
+
+
+def test_repair_waits_for_the_result_of_a_debug_kernel(gce):
+    """That a debug kernel booted does not say whether the boot failed."""
+    gce.console_fault = FSTAB_TIMEOUT
+    gce.serial = DEBUG_BOOT
+    gce.print_later(100, FSTAB_TIMEOUT)
+    assert gce.run('repair', '--quiet') == 0
+    assert 'has not finished yet' in gce.output
+    assert plain(gce.calls) == RESCUE_CALLS + RESTORE_CALLS
+
+
+@pytest.mark.parametrize('end,message', [
+    ('[    1.000000] systemd[1]: Detected KVM.\n',
+     'Boot could not be confirmed'),
+    (BOOTED, 'VM is booting normally'),
+], ids=['unfinished', 'finished'])
+@pytest.mark.parametrize('boot', [BOOT, NO_GRUBENV + DEBUG_BOOT])
+def test_debug_kernel_is_no_failed_boot_check(gce, boot, end, message):
+    """The boot after the machine type change decides, not the kernel."""
+    gce.serial = OUT_OF_MEMORY
+    gce.print_later(45, boot + end)
+    assert gce.run(*OOM_REPAIR) == 0
+    assert boot in gce.serial
+    assert message in gce.output
+
+
+@pytest.mark.parametrize('boot', [
+    BOOT, DEBUG_BOOT, NO_GRUBENV + BOOT, NO_GRUBENV + DEBUG_BOOT])
+def test_relabel_on_a_debug_kernel_is_left_alone(gce, boot):
+    gce.serial = boot + ('*** Warning -- SELinux targeted policy relabel is '
+                         'required.\n')
+    assert gce.run('repair', '--quiet') == 0
+    assert 'A relabel is in progress' in gce.output
+    assert 'rescue mode' not in gce.output
     assert gce.calls == []
 
 

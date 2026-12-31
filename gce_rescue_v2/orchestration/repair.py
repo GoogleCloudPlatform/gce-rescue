@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Dict, Any, Optional, List, Set, Tuple
 
 from googleapiclient import discovery
+from googleapiclient.errors import HttpError
 import google_auth_httplib2
 import httplib2
 
@@ -43,11 +44,13 @@ from ..core.diagnosis import (
     oom_kills_only_memcg,
 )
 from ..core.fix_catalog import (
+    BOOT_HINT_PATTERNS, GRUB_EFI_GRUBENV_PATTERN,
     INITRAMFS_REBUILD_PATTERNS, SUPPORTED_FIX_CATEGORIES,
     grub_findings_only_missing_initrd, selinux_findings_only_relabel,
 )
 from ..core.machine_types import (
-    in_place_change_blocker, machine_type_name, next_larger_machine_type,
+    in_place_change_blocker, is_valid_name, machine_type_name,
+    next_larger_machine_type,
 )
 from ..operations import (
     DiagnoseOperation, SetMachineTypeOperation, StartVMOperation,
@@ -55,9 +58,7 @@ from ..operations import (
 )
 from ..utils.colors import green, red
 from ..utils.snapshots import find_safety_snapshots
-from ..utils.os_detection import (
-    detect_boot_mode, detect_os_flavor, managed_by_mig,
-)
+from ..utils.os_detection import detect_boot_mode, detect_os_flavor
 # Composition helpers shared with the rescue orchestrator (re-exported here
 # for backward compatibility; RESCUE_COMPLETE_MARKER is the marker used by
 # the rescue startup script).
@@ -580,6 +581,8 @@ class RepairOrchestrator:
         seen = set()
         for err in diagnosis.get('boot_errors', []):
             cat = err.get('category', '')
+            if err.get('name') == GRUB_EFI_GRUBENV_PATTERN:
+                continue  # GRUB itself is intact
             if cat in SUPPORTED_FIX_CATEGORIES and cat not in seen:
                 seen.add(cat)
                 categories.append(cat)
@@ -626,11 +629,11 @@ class RepairOrchestrator:
             self._log_debug(
                 "disk_full excluded from repair because resize_disk_gb=0"
             )
-        if ('fstab' in categories and 'initramfs' in categories
+        if ('fstab' in categories and len(categories) > 1
                 and not self._extract_fstab_targets(diagnosis)):
             # fstab_fix.sh only comments out entries named in the findings;
-            # with none it does nothing, so it must not block the initramfs
-            # repair (seen live: a shutdown-time 'mount: ...' line on SLES).
+            # with none it does nothing, so it must not block the other
+            # repairs (seen live: a shutdown-time 'mount: ...' line on SLES).
             categories.remove('fstab')
             self._log_debug(
                 "fstab findings name no fstab entry; excluded so the other "
@@ -657,6 +660,8 @@ class RepairOrchestrator:
         seen = set()
         for err in diagnosis.get('boot_errors', []):
             cat = err.get('category', '')
+            if err.get('name') in BOOT_HINT_PATTERNS:
+                continue  # explains a failure, is none itself
             if cat not in SUPPORTED_FIX_CATEGORIES and cat not in seen:
                 seen.add(cat)
                 categories.append(cat)
@@ -768,8 +773,7 @@ class RepairOrchestrator:
         Returns None when the machine type repair applies: the diagnosis
         has an oom finding, the latest boot has a kill, at least one kill
         in that boot was VM-wide (not a memory cgroup hitting its own
-        limit), no managed instance group would revert the change from
-        its template, and Compute Engine supports the change for this VM.
+        limit), and Compute Engine supports the change for this VM.
 
         Kills stay in the serial buffer across reboots, so only the latest
         boot is looked at, the same as the check after the change
@@ -778,12 +782,6 @@ class RepairOrchestrator:
         if not any(e.get('category') == 'oom'
                    for e in diagnosis.get('boot_errors', [])):
             return "no out-of-memory kill was detected"
-        if managed_by_mig(self._vm_info or {}):
-            return (
-                "the VM belongs to a managed instance group, which recreates "
-                "it from its instance template; change the machine type in "
-                "the template instead"
-            )
         compute = self._create_tracked_client(self._ua('oom-serial'))
         serial_output = compute.instances().getSerialPortOutput(
             project=self.project, zone=self.zone, instance=self.vm_name
@@ -840,7 +838,8 @@ class RepairOrchestrator:
             Dict with 'current' (machine type name), 'proposed' (the
             machineTypes item, or None for custom types and types already
             at the largest size of their series) and 'machine_types' (the
-            zone's machineTypes items by name).
+            zone's machineTypes items by name, plus the current type when it
+            is a custom type).
         """
         current = machine_type_name((self._vm_info or {}).get('machineType', ''))
         compute = self._create_tracked_client(self._ua('machine-types'))
@@ -852,11 +851,41 @@ class RepairOrchestrator:
             request = compute.machineTypes().list_next(
                 previous_request=request, previous_response=response
             )
+        by_name = {mt.get('name'): mt for mt in machine_types}
+        if current not in by_name:
+            try:
+                current_type = self.find_machine_type(current)
+            except HttpError as e:
+                # Only its memory is unknown then; the change is possible.
+                self._log_debug(f"Could not look up {current}: {e}")
+                current_type = None
+            if current_type:
+                by_name[current] = current_type
         return {
             'current': current,
             'proposed': next_larger_machine_type(current, machine_types),
-            'machine_types': {mt.get('name'): mt for mt in machine_types},
+            'machine_types': by_name,
         }
+
+    def find_machine_type(self, name: str) -> Optional[Dict[str, Any]]:
+        """Look up one machine type of the zone.
+
+        Unlike machineTypes.list, this also finds custom types.
+
+        Returns:
+            The machineTypes item, or None if there is no such type.
+        """
+        if not is_valid_name(name):
+            return None
+        compute = self._create_tracked_client(self._ua('machine-type'))
+        try:
+            return compute.machineTypes().get(
+                project=self.project, zone=self.zone, machineType=name
+            ).execute()
+        except HttpError as e:
+            if e.resp.status == 404:
+                return None
+            raise
 
     def save_machine_type_change(self, value: Optional[str]) -> bool:
         """Save the machine type change in progress, or remove it with None.
@@ -915,18 +944,23 @@ class RepairOrchestrator:
             return False
         return self.save_machine_type_change(f"{current} {machine_type}")
 
-    def _machine_type_change_done(self) -> None:
-        """Forget the saved change, unless the VM still has to be started."""
+    def _machine_type_change_done(self) -> Dict[str, Any]:
+        """Forget the saved change, unless the VM still has to be started.
+
+        Returns:
+            The VM as it is now, empty if it could not be read.
+        """
         try:
             vm = self.compute.instances().get(
                 project=self.project, zone=self.zone, instance=self.vm_name
             ).execute()
         except Exception as e:  # pylint: disable=broad-except
             self._log_debug(f"Could not read the VM: {e}")
-            return
+            return {}
         if (vm.get('status') == 'RUNNING'
                 and not self.save_machine_type_change(None)):
             self._log_debug("The saved machine type change was not removed")
+        return vm
 
     def _change_machine_type(self, machine_type: str,
                              previous_type: Optional[str]) -> Dict[str, Any]:
@@ -940,17 +974,20 @@ class RepairOrchestrator:
         back and the VM started with it.
 
         Returns:
-            Dict with the same keys as execute(), plus new_machine_type,
-            previous_machine_type once the type was changed, and restored
-            (whether the VM runs again with its original type) when it
-            failed to start with the new one.
+            Dict with the same keys as execute(), plus new_machine_type and
+            previous_machine_type once the type was changed. When it failed,
+            also vm_status and vm_machine_type: what the VM really has at
+            the end, None if it could not be read.
         """
         self._fix_label = 'oom'
         start_time = time.time()
 
         def result(status: str, error: Optional[str] = None, **extra):
             if status != 'success':
-                self._machine_type_change_done()
+                vm = self._machine_type_change_done()
+                extra['vm_status'] = vm.get('status')
+                extra['vm_machine_type'] = (
+                    machine_type_name(vm.get('machineType', '')) or None)
             return {
                 'status': status,
                 'fixed_count': 1 if status == 'success' else 0,
@@ -979,8 +1016,8 @@ class RepairOrchestrator:
             tracking_label=self._ua('set-machine-type')
         )
         if not changed.success:
-            stop_vm.rollback(stopped.rollback_data,
-                             tracking_label=self._ua('rollback-vm-stop'))
+            if stopped.rollback_data['original_status'] == 'RUNNING':
+                self._start_again(start_vm, 'rollback-vm-stop')
             return result('failed', changed.error or changed.message)
         if previous_type:
             changed.rollback_data['previous_machine_type'] = previous_type
@@ -995,24 +1032,12 @@ class RepairOrchestrator:
                 f"VM did not start with {machine_type}; restoring "
                 f"{previous_type}"
             )
-            restored = (
-                set_type.rollback(changed.rollback_data,
-                                  tracking_label=self._ua('rollback-set-machine-type'))
-                and start_vm.execute(
-                    vm_name=self.vm_name, timeout=self.config.vm_start_timeout,
-                    tracking_label=self._ua('vm-start-original')
-                ).success
-            )
-            if not restored:
-                self._log_error(
-                    f"Could not start the VM with its original machine type "
-                    f"{previous_type}. Check it with: gcloud compute instances "
-                    f"describe {self.vm_name} --zone={self.zone} "
-                    f"--project={self.project}"
-                )
+            if set_type.rollback(
+                    changed.rollback_data,
+                    tracking_label=self._ua('rollback-set-machine-type')):
+                self._start_again(start_vm, 'vm-start-original')
             return result('failed', started.error or started.message,
-                          previous_machine_type=previous_type,
-                          restored=restored)
+                          previous_machine_type=previous_type)
 
         self._machine_type_change_done()
         boot_check = self._verify_boot_after_repair(latest_boot_only=True)
@@ -1023,6 +1048,16 @@ class RepairOrchestrator:
             boot_verified=boot_check.get('verified'),
             boot_errors_after=boot_check.get('errors', []),
         )
+
+    def _start_again(self, start_vm: StartVMOperation, step: str) -> None:
+        """Start the VM after a failed change; say why if it does not start."""
+        started = start_vm.execute(
+            vm_name=self.vm_name, timeout=self.config.vm_start_timeout,
+            tracking_label=self._ua(step)
+        )
+        if not started.success:
+            self._log_error(
+                f"The VM could not be started again: {started.message}")
 
     def _run_repair_flow(self, repair_script: Optional[str] = None,
                          fix_script: Optional[str] = None,
@@ -2134,7 +2169,11 @@ class RepairOrchestrator:
             sys.stdout.write("\r" + " " * 60 + "\r")
             sys.stdout.flush()
 
-            if diagnosis.diagnosis_status == 'healthy':
+            # Hints do not show that the boot failed.
+            errors = [e for e in diagnosis.boot_errors
+                      if e.name not in BOOT_HINT_PATTERNS]
+            if (diagnosis.diagnosis_status == 'healthy'
+                    or (diagnosis.boot_errors and not errors)):
                 if not boot_completed:
                     self._log_debug("Boot completion could not be confirmed")
                     return {'verified': None, 'errors': []}
@@ -2143,7 +2182,7 @@ class RepairOrchestrator:
             elif diagnosis.diagnosis_status == 'boot_errors_detected':
                 error_descs = [
                     f"{e.category}: {e.description}"
-                    for e in diagnosis.boot_errors if not e.earlier_boot
+                    for e in errors if not e.earlier_boot
                 ]
                 if not error_descs:
                     if diagnosis.latest_boot == 'completed':
