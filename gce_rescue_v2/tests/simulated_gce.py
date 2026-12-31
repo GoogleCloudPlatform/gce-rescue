@@ -132,6 +132,18 @@ class ApiError(Exception):
         self.status = status
 
 
+class _Tee(io.StringIO):
+    """Keeps what is written to it, and copies it to another stream."""
+
+    def __init__(self, copy_to: io.StringIO):
+        super().__init__()
+        self._copy_to = copy_to
+
+    def write(self, text: str) -> int:
+        self._copy_to.write(text)
+        return super().write(text)
+
+
 class _Fault:
     def __init__(self, kind: str, call: Union[str, int], times: Optional[int],
                  message: str = '', seconds: float = 0):
@@ -243,8 +255,9 @@ class SimulatedGCE:
             finish: str = 'y') -> int:
         """Run a gce-rescue command and return its exit code.
 
-        What it printed is in `output`, the requests it made in `calls` and
-        the questions it asked in `questions`.
+        What it printed is in `output` (`stdout` has the standard output
+        alone), the requests it made in `calls` and the questions it asked in
+        `questions`.
 
         Args:
             command: 'rescue', 'restore', 'repair' or 'diagnose'.
@@ -265,14 +278,16 @@ class SimulatedGCE:
                 f'--project={PROJECT}', *flags]
         output = (io.TextIOWrapper(io.BytesIO(), encoding=self.encoding)
                   if self.encoding else io.StringIO())
+        stdout = _Tee(output)
         try:
             with mock.patch.object(sys, 'argv', argv), \
-                    contextlib.redirect_stdout(output), \
+                    contextlib.redirect_stdout(stdout), \
                     contextlib.redirect_stderr(output):
                 code = main()
         finally:
             output.seek(0)
             self.output = output.read()
+            self.stdout = stdout.getvalue()
             print(self.output)  # shown by pytest when the test fails
             if self._unsupported:
                 # Raised here because the commands handle most exceptions.

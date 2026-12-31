@@ -17,9 +17,13 @@ from ..orchestration.ownership import (
     detach_disk_command, zonal_disk_name, zonal_disk_source,
 )
 from ..utils.colors import error_prefix, warning_prefix, clear_lines
+from ..utils.command_result import PREFLIGHT, current_result
 from ..utils.safe_text import safe_text
-from .output import _Spinner
+from .output import _Spinner, print_error
 from .preflight import _create_tracked_client
+
+# Failed step in the result document when an interrupted run is undone.
+ROLLBACK = 'Rollback'
 
 
 def _warn_ignored_checkpoint(checkpoint_mgr: CheckpointManager, vm_name: str,
@@ -147,8 +151,10 @@ def _print_quiet_checkpoint_block(checkpoint: CheckpointData, command: str,
     started = safe_text(checkpoint.started_at[:19].replace('T', ' '))
     flags = f"--zone={zone} --project={project}"
 
-    print(f"{error_prefix()} An incomplete {checkpoint.operation} operation was "
-          f"detected for instance [{vm_name}].", file=file)
+    message = (f"An incomplete {checkpoint.operation} operation was "
+               f"detected for instance [{vm_name}].")
+    print(f"{error_prefix()} {message}", file=file)
+    current_result().record_error(message, PREFLIGHT)
     print("", file=file)
     print(f"  Started:    {started} ({checkpoint.get_age_display()})", file=file)
     print(f"  Progress:   {safe_text(checkpoint.current_step)} of"
@@ -172,10 +178,10 @@ def _print_quiet_checkpoint_block(checkpoint: CheckpointData, command: str,
 def _print_partial_rescue(checkpoint: CheckpointData, vm_name: str, zone: str,
                           project: str) -> None:
     """Explain that restore cannot undo a rescue that was interrupted."""
-    print(f"{error_prefix()} The rescue of instance [{vm_name}] was interrupted"
-          f" after {safe_text(checkpoint.current_step)} of"
-          f" {safe_text(checkpoint.total_steps)} steps, so there is nothing to"
-          f" restore yet. Nothing was changed.", file=sys.stderr)
+    print_error(f"The rescue of instance [{vm_name}] was interrupted"
+                f" after {safe_text(checkpoint.current_step)} of"
+                f" {safe_text(checkpoint.total_steps)} steps, so there is"
+                f" nothing to restore yet. Nothing was changed.")
     print("", file=sys.stderr)
     print("Run rescue and choose Continue to finish it, or Rollback to undo"
           " it:", file=sys.stderr)
@@ -186,10 +192,10 @@ def _print_partial_rescue(checkpoint: CheckpointData, vm_name: str, zone: str,
 def _print_interrupted_restore(checkpoint: CheckpointData, vm_name: str,
                                zone: str, project: str) -> None:
     """Explain that repair cannot run until the restore is finished."""
-    print(f"{error_prefix()} The restore of instance [{vm_name}] was interrupted"
-          f" after {safe_text(checkpoint.current_step)} of"
-          f" {safe_text(checkpoint.total_steps)} steps. It has to be finished"
-          f" before repair can run. Nothing was changed.", file=sys.stderr)
+    print_error(f"The restore of instance [{vm_name}] was interrupted"
+                f" after {safe_text(checkpoint.current_step)} of"
+                f" {safe_text(checkpoint.total_steps)} steps. It has to be"
+                f" finished before repair can run. Nothing was changed.")
     print("", file=sys.stderr)
     print("Run restore and choose Continue to finish it:", file=sys.stderr)
     print(f"  $ gce-rescue restore {vm_name} --zone={zone} --project={project}",
@@ -453,6 +459,15 @@ def _print_skipped_rollback(skipped: List[str], vm_name: str,
 _CHANGING_STATES = ('STOPPING', 'PROVISIONING', 'STAGING')
 
 
+def _record_rollback(success: bool) -> None:
+    """Record how the rollback of an interrupted run ended."""
+    if success:
+        current_result().record_not_done('ROLLED_BACK')
+    else:
+        current_result().record_error(
+            "Some steps could not be rolled back.", ROLLBACK)
+
+
 def _read_vm(compute, project: str, zone: str, vm_name: str,
              tracking_label: str, timeout: int = 300) -> Dict[str, Any]:
     """Read the VM, waiting while it is still stopping or starting."""
@@ -632,9 +647,9 @@ def _handle_restore_checkpoint_rollback(compute, project: str, zone: str, vm_nam
     blocked = _reconcile_restore_state(compute, project, zone, vm_name,
                                        checkpoint, state_tracker, logger)
     if blocked == 'metadata':
-        print(f"{error_prefix()} Cannot roll back: the original metadata of"
-              f" instance [{vm_name}] is already back and the rescue metadata"
-              f" is gone. Nothing was changed.", file=sys.stderr)
+        print_error(f"Cannot roll back: the original metadata of"
+                    f" instance [{vm_name}] is already back and the rescue"
+                    f" metadata is gone. Nothing was changed.", ROLLBACK)
         print("Run the same command again and choose Continue to finish the"
               " restore.", file=sys.stderr)
         return False
@@ -644,6 +659,7 @@ def _handle_restore_checkpoint_rollback(compute, project: str, zone: str, vm_nam
         print(f"\nThe restore of instance [{vm_name}] was already complete: it"
               f" runs from its original disk and the rescue disk is deleted."
               f" Nothing was rolled back.")
+        current_result().status = 'RUNNING'
         return True
 
     notes: List[str] = []
@@ -661,6 +677,7 @@ def _handle_restore_checkpoint_rollback(compute, project: str, zone: str, vm_nam
             print(f"Checkpoint cleared for instance [{vm_name}].")
         else:
             print(f"\nNo changes were made. Checkpoint cleared for instance [{vm_name}].")
+        _record_rollback(not skipped)
         return not skipped
 
     # Perform rollback with progress indicator
@@ -694,11 +711,12 @@ def _handle_restore_checkpoint_rollback(compute, project: str, zone: str, vm_nam
     elif success:
         print(f"Instance [{vm_name}] is back in rescue mode.")
     else:
-        print(f"{error_prefix()} Rollback completed with errors."
-              f" Manual intervention may be required.", file=sys.stderr)
+        print_error("Rollback completed with errors."
+                    " Manual intervention may be required.", ROLLBACK)
         print("The progress is still saved. Run the same command again to"
               " retry the rollback.", file=sys.stderr)
 
+    _record_rollback(success)
     return success
 
 
@@ -926,6 +944,7 @@ def _handle_checkpoint_rollback(compute, project: str, zone: str, vm_name: str,
             print(f"Checkpoint cleared for instance [{vm_name}].")
         else:
             print(f"\nNo changes were made. Checkpoint cleared for instance [{vm_name}].")
+        _record_rollback(not skipped)
         return not skipped
 
     # Perform rollback with progress indicator
@@ -959,11 +978,12 @@ def _handle_checkpoint_rollback(compute, project: str, zone: str, vm_name: str,
     elif success:
         print(f"Instance [{vm_name}] has been restored to its original state.")
     else:
-        print(f"{error_prefix()} Rollback completed with errors."
-              f" Manual intervention may be required.", file=sys.stderr)
+        print_error("Rollback completed with errors."
+                    " Manual intervention may be required.", ROLLBACK)
         print("The progress is still saved. Run the same command again to"
               " retry the rollback.", file=sys.stderr)
 
+    _record_rollback(success)
     return success
 
 
@@ -973,9 +993,9 @@ def _roll_back_failed_resume(compute, project: str, zone: str, vm_name: str,
     checkpoint = CheckpointManager(
         compute, project, zone, vm_name, logger).load_checkpoint()
     if not checkpoint or checkpoint.operation != operation:
-        print(f"{error_prefix()} Could not read the saved progress of instance"
-              f" [{vm_name}], so nothing was rolled back. Run the same command"
-              f" again to continue or roll back.", file=sys.stderr)
+        print_error(f"Could not read the saved progress of instance"
+                    f" [{vm_name}], so nothing was rolled back. Run the same"
+                    f" command again to continue or roll back.", ROLLBACK)
         return
     handler = (_handle_checkpoint_rollback if operation == 'rescue'
                else _handle_restore_checkpoint_rollback)

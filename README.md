@@ -184,7 +184,29 @@ More info: [Application Default Credentials](https://cloud.google.com/docs/authe
 | `--verification-timeout` | Seconds to wait for the rescue VM startup script to complete (serial console marker). Overrides the OS-aware default (Linux: 300, Windows: 600). Raise it for slow-booting VMs. Available for `rescue` and `repair`. |
 | `--machine-type` | Machine type `repair` moves the VM to when it finds out-of-memory kills (e.g. `e2-medium`). Without it, `repair` proposes the next size of the same series and asks for confirmation; with `--quiet`, the change is skipped and `repair` exits with code 1. If the VM ran out of memory only once, try a restart first (`gcloud compute instances reset`): a larger machine type costs more to run. Needs `compute.instances.setMachineType`. Custom types such as `e2-custom-2-8192` work too. |
 | `--quiet` | No confirmation prompts (for automation) |
-| `--format` | Output format: `json`, `yaml`, `table` |
+| `--format` | Output format: `json`, `yaml`, `table`. See [JSON and YAML output](#json-and-yaml-output) |
+
+### JSON and YAML output
+
+With `--format=json` or `--format=yaml`, stdout gets one document and nothing
+else, on success and on failure. Progress, prompts and messages go to stderr.
+Exit codes are the same as without `--format`.
+
+```bash
+gce-rescue rescue my-vm --zone=us-central1-a --quiet --format=json 2>rescue.log | jq .status
+```
+
+| Field | Description |
+|-------|-------------|
+| `instanceName`, `zone`, `project`, `operation` | What the command ran on, and the command itself |
+| `success` | `true` when the command did its work. `false` when it failed, was cancelled or rolled back an earlier run |
+| `status` | `RESCUE_MODE` after `rescue`, also when its disk could not be mounted or the `--fix-script` failed; `RUNNING` after `restore` and `repair`; otherwise `FAILED`, `ABORTED` (declined at a prompt), `ROLLED_BACK` or `INTERRUPTED` |
+| `error`, `failedStep` | Only when the exit code is not 0: the reason, and the step that failed (`null` if no step can be named) |
+| `mountStatus` | Only for `rescue`, once the VM is in rescue mode: `mounted`, `failed`, or `unconfirmed` when the disk mount was not confirmed in time |
+| `repairStatus`, `fixes`, `fixedCount`, `bootVerified`, `bootErrors`, `snapshotName` | Only for `repair`: what was repaired and how the VM booted afterwards (`bootVerified` is `null` when the boot could not be confirmed) |
+
+A successful `diagnose` prints the diagnosis with `operation` and `success`
+added; its `status` is the state of the VM.
 
 ### Update check
 
