@@ -80,7 +80,7 @@ _METHODS = {
     'snapshots': ('get', 'list', 'delete'),
     'images': ('get', 'getFromFamily'),
     'projects': ('get', 'getEffectiveOrgPolicy'),
-    'machineTypes': ('list',),
+    'machineTypes': ('get', 'list'),
     'zoneOperations': ('get',),
 }
 
@@ -174,6 +174,8 @@ class SimulatedGCE:
         self.uefi: Optional[bool] = None
         self.snapshots: Dict[str, Dict[str, Any]] = {}
         self.snapshot_status = 'READY'
+        # Seconds the VM keeps stopping after a start that failed.
+        self.stopping_after_failed_start = 0
         # Instance groups the VM is in, e.g. 'zones/us-central1-a/web'.
         self.groups: List[str] = []
         self._faults: List[_Fault] = []
@@ -453,6 +455,7 @@ class SimulatedGCE:
         name = f'operation-{len(self._operations) + 1}'
         error = fault.message if kind in ('fail', 'late') else None
         self._operations[name] = {
+            'call': call,
             'done_at': self.now + (
                 fault.seconds if kind == 'late'
                 else _DURATION.get(call, _DEFAULT_DURATION)),
@@ -472,7 +475,7 @@ class SimulatedGCE:
 
     def _settle(self):
         """Finish the operations whose time has come."""
-        for operation in self._operations.values():
+        for operation in list(self._operations.values()):
             if operation['status'] == 'RUNNING' and self.now >= operation['done_at']:
                 operation['status'] = 'DONE'
                 try:
@@ -482,6 +485,13 @@ class SimulatedGCE:
                     operation['error'] = str(exc)
                 if operation['error'] and self.vm['status'] == 'STOPPING':
                     self.vm['status'] = 'RUNNING'
+                if (operation['error'] and operation.get('call') == 'start'
+                        and self.stopping_after_failed_start):
+                    self.vm['status'] = 'STOPPING'
+                    self._operations[f'{operation["call"]}-{self.now}'] = {
+                        'done_at': self.now + self.stopping_after_failed_start,
+                        'effect': lambda: self.vm.update(status='TERMINATED'),
+                        'error': None, 'status': 'RUNNING'}
         self._run_startup_script()
 
     def _operations_get(self, name, query, payload):
@@ -537,6 +547,17 @@ class SimulatedGCE:
     def _machineTypes_list(self, name, query, payload):
         self._need('compute.machineTypes.list')
         return {'items': _MACHINE_TYPES}
+
+    def _machineTypes_get(self, name, query, payload):
+        self._need('compute.machineTypes.get')
+        custom = re.fullmatch(r'(?:[a-z0-9]+-)?custom-(\d+)-(\d+)', name)
+        if custom:  # not in the list
+            return {'name': name, 'guestCpus': int(custom.group(1)),
+                    'memoryMb': int(custom.group(2))}
+        for machine_type in _MACHINE_TYPES:
+            if machine_type['name'] == name:
+                return machine_type
+        raise ApiError(404, f"The resource 'machineTypes/{name}' was not found")
 
     # --- snapshots ---------------------------------------------------------
 
