@@ -58,6 +58,12 @@ grub_release() {
     chroot_leave
 }
 
+# Whether grub.cfg file $1 only loads another one and has no boot entries.
+grub_is_wrapper() {
+    grep -qE '^[[:space:]]*configfile[[:space:]]' "$1" \
+        && ! grep -qE '^[[:space:]]*(menuentry|blscfg)' "$1"
+}
+
 log "=== GRUB repair started ==="
 
 if [ ! -d "$SYSROOT" ] || ! mountpoint -q "$SYSROOT"; then
@@ -68,16 +74,11 @@ else
 #    nothing is downloaded.
 chroot_enter --no-dns
 
-# 2. Check for separate /boot partition on target disk and mount if unmounted
-if [ -d "$SYSROOT/boot" ] && ! mountpoint -q "$SYSROOT/boot"; then
-    boot_dev=$(lsblk -rf /dev/disk/by-id/google-${disk:-affected-disk} 2>/dev/null | grep -iE 'ext[2-4]|xfs' | grep -v "$(mountpoint -d $SYSROOT 2>/dev/null)" | head -1 | awk '{print $1}')
-    if [ -n "$boot_dev" ] && [ -b "/dev/$boot_dev" ]; then
-        if grep -qE '\s+/boot\s+' "$SYSROOT/etc/fstab" 2>/dev/null; then
-            log "Mounting separate /boot partition /dev/$boot_dev to $SYSROOT/boot"
-            grub_mount "/dev/$boot_dev" /boot
-        fi
-    fi
-fi
+# 2. Mount a separate /boot, the partition that fstab names. Without it, the
+#    configuration would go to the empty folder, which GRUB never reads.
+if ! chroot_mount_target /boot; then
+    repair_result "FAILED:could not mount the separate /boot partition"
+else
 
 # 3. Mount EFI partition if present and unmounted
 if [ -d "$SYSROOT/boot/efi" ] && ! mountpoint -q "$SYSROOT/boot/efi"; then
@@ -168,7 +169,9 @@ elif [ -x "$SYSROOT/usr/sbin/grub2-mkconfig" ] || [ -x "$SYSROOT/sbin/grub2-mkco
     cfg_dest="/boot/grub2/grub.cfg"
     if [ "$uefi" = true ] && [ -d "$SYSROOT/boot/efi/EFI" ]; then
         efi_cfg=$(find "$SYSROOT/boot/efi/EFI" -name "grub.cfg" 2>/dev/null | head -1)
-        if [ -n "$efi_cfg" ]; then
+        # Newer releases (RHEL 9) have a wrapper there that only loads
+        # /boot/grub2/grub.cfg, and grub2-mkconfig refuses to overwrite it.
+        if [ -n "$efi_cfg" ] && ! grub_is_wrapper "$efi_cfg"; then
             cfg_dest="${efi_cfg#$SYSROOT}"
         fi
     fi
@@ -254,6 +257,8 @@ else
         repair_result "FAILED:0 fixes applied"
     fi
 fi
+
+fi # end /boot guard
 
 grub_release
 

@@ -389,7 +389,7 @@ source "$SCRIPT" 2>/dev/null
 SYSROOT="$ROOT"
 CHROOT_HOST_RESOLV="$WORK/host-resolv.conf"
 # The partition an fstab entry names; the real lookup needs a disk.
-selinux_resolve_spec() { echo "/dev/fake-${1#LABEL=}"; }
+chroot_resolve_spec() { echo "/dev/fake-${1#LABEL=}"; }
 mountpoint() {
     [ "$2" = "$SYSROOT" ] || grep -qxF "$2" "$WORK/mounted" 2>/dev/null
 }
