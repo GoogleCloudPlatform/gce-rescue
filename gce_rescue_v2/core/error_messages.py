@@ -21,7 +21,6 @@ Provides user-friendly error messages with:
 - Actionable steps to resolve
 """
 
-import re
 from typing import Optional
 
 from ..utils.colors import error_prefix
@@ -38,15 +37,15 @@ class ErrorSuggestion:
         self.commands = commands or []
 
     def format(self, vm_name: str = None, zone: str = None, project: str = None,
-               disk_name: str = None, api_message: str = None) -> str:
+               disk_name: str = None, api_error: str = None) -> str:
         """Format the error with context-specific details.
 
-        `api_message` is what Compute Engine said, shown below the message.
+        The causes are only guesses, so pass the message of the API as
+        api_error to show it too.
         """
         lines = [f"{error_prefix()} {self.message}"]
-
-        if api_message:
-            lines.append(f"  Compute Engine: {api_message}")
+        if api_error:
+            lines.append(f"Compute Engine reported: {api_error}")
 
         if self.causes:
             lines.append("")
@@ -131,6 +130,20 @@ VM_START_TIMEOUT = ErrorSuggestion(
         "gcloud compute instances describe {vm_name} --zone={zone} --project={project} --format='value(status)'",
         "gcloud compute instances get-serial-port-output {vm_name} --zone={zone} --project={project}",
         "gcloud compute project-info describe --project={project} --format='value(quotas)'",
+    ]
+)
+
+VM_START_QUOTA_EXCEEDED = ErrorSuggestion(
+    message="Failed to start VM: quota exceeded",
+    causes=[
+        "The region's quota for CPUs, GPUs or IP addresses is used up",
+    ],
+    suggestions=[
+        "Check the region's quotas and request an increase if needed",
+        "Or stop VMs in the region that are not needed",
+    ],
+    commands=[
+        "gcloud compute regions list --project={project}",
     ]
 )
 
@@ -220,19 +233,6 @@ DISK_CREATE_FAILED = ErrorSuggestion(
         "gcloud compute disks list --project={project} --filter='name~rescue'",
         "gcloud compute project-info describe --project={project} --format='value(quotas)'",
         "gcloud compute images list --project={project} --filter='family=debian-12'",
-    ]
-)
-
-DISK_NAME_EXISTS = ErrorSuggestion(
-    message="Failed to create disk: a disk with this name already exists",
-    causes=[
-        "Something else created a disk with this name in the zone",
-    ],
-    suggestions=[
-        "Run the command again: every new rescue uses another disk name",
-    ],
-    commands=[
-        "gcloud compute disks describe {disk_name} --zone={zone} --project={project}",
     ]
 )
 
@@ -477,10 +477,6 @@ def get_error_suggestion(error_msg: str, operation: str = None) -> Optional[Erro
     """
     error_lower = error_msg.lower()
 
-    # Disk name taken
-    if operation == 'create_disk' and 'already exists' in error_lower:
-        return DISK_NAME_EXISTS
-
     # Org-policy image restriction (check before generic permission/403 errors,
     # which a trustedImageProjects violation can otherwise be mistaken for).
     if 'trustedimageprojects' in error_lower or 'trusted image' in error_lower:
@@ -495,7 +491,7 @@ def get_error_suggestion(error_msg: str, operation: str = None) -> Optional[Erro
         return INSUFFICIENT_SCOPES
 
     # Permission errors
-    if 'permission' in error_lower or 'forbidden' in error_lower or re.search(r'\b403\b', error_lower):
+    if 'permission' in error_lower or 'forbidden' in error_lower or '403' in error_lower:
         return PERMISSION_DENIED
 
     # Authentication errors
@@ -508,12 +504,17 @@ def get_error_suggestion(error_msg: str, operation: str = None) -> Optional[Erro
             'quota' in error_lower or 'machinetype' in error_lower):
         return MACHINE_TYPE_CHANGE_FAILED
 
+    # A VM that cannot start for lack of quota (check before the generic
+    # quota check, which describes disks)
+    if operation == 'start_vm' and 'quota' in error_lower:
+        return VM_START_QUOTA_EXCEEDED
+
     # Disk resize cooldown / rate limit (check before generic 'limit' quota check)
     if 'cannot be resized' in error_lower or 'rate limit' in error_lower:
         return DISK_RESIZE_RATE_LIMITED
 
     # Not found errors
-    if 'not found' in error_lower or re.search(r'\b404\b', error_lower):
+    if 'not found' in error_lower or '404' in error_lower:
         if operation and 'disk' in operation:
             return DISK_CREATE_FAILED
         return VM_NOT_FOUND
