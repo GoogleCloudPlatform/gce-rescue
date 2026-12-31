@@ -504,8 +504,8 @@ def _extract_identifier(detected_pattern: str) -> Optional[str]:
     decoded = _decode_systemd_escapes(detected_pattern)
 
     patterns = [
-        # UUID= style
-        (r'UUID=([\w-]+)', 'UUID={}'),
+        # UUID= style (not PARTUUID=)
+        (r'(?<!PART)UUID=([\w-]+)', 'UUID={}'),
         # /dev/disk/by-uuid/ style
         (r'/by-uuid/([\w-]+)', 'UUID={}'),
         # systemd escaped: dev-disk-by-uuid-UUID.device
@@ -516,8 +516,10 @@ def _extract_identifier(detected_pattern: str) -> Optional[str]:
         (r'dev-disk-by-partuuid-([\w-]+)\.device', 'PARTUUID={}'),
         # /dev/sdXN device
         (r'/dev/(sd[a-z]+\d*)', '/dev/{}'),
-        # LABEL= style
-        (r'LABEL=([\w-]+)', 'LABEL={}'),
+        # LABEL= style (not PARTLABEL=)
+        (r'(?<!PART)LABEL=([\w-]+)', 'LABEL={}'),
+        # PARTLABEL= style
+        (r'PARTLABEL=([\w-]+)', 'PARTLABEL={}'),
         # /dev/disk/by-label/ style
         (r'/by-label/([\w-]+)', 'LABEL={}'),
     ]
