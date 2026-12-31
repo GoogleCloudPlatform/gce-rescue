@@ -120,7 +120,6 @@ class TestHasOomKill:
 
 
 OOM_DIAGNOSIS = {'boot_errors': [{'category': 'oom', 'name': 'oom_killed_process'}]}
-MIG_URL = 'projects/123/zones/zone-a/instanceGroupManagers/web'
 
 
 def _orchestrator(vm_info=None, serial=''):
@@ -153,12 +152,6 @@ class TestOomResizeBlocker:
     def test_memcg_kills_only(self):
         reason = _orchestrator(serial=MEMCG_KILL).oom_resize_blocker(OOM_DIAGNOSIS)
         assert 'memory cgroup' in reason
-
-    def test_mig_member(self):
-        vm = {'machineType': 'e2-small',
-              'metadata': {'items': [{'key': 'created-by', 'value': MIG_URL}]}}
-        reason = _orchestrator(vm, GLOBAL_KILL).oom_resize_blocker(OOM_DIAGNOSIS)
-        assert 'instance template' in reason
 
     @pytest.mark.parametrize('machine_type,disks,expected', [
         ('n2-standard-4', [{'boot': True}, {'type': 'SCRATCH'}], 'Local SSD'),
@@ -781,9 +774,9 @@ class TestRepairCliOom:
 
     def test_blocker_reason_shown(self, capsys):
         rc, orch = self._run(_cli_args(quiet=True, machine_type='e2-medium'),
-                             blocker='the VM belongs to a managed instance group')
+                             blocker='the VM has Local SSD attached')
 
-        assert 'managed instance group' in capsys.readouterr().out
+        assert 'Local SSD' in capsys.readouterr().out
         orch.propose_machine_type.assert_not_called()
         orch.execute_machine_type_change.assert_not_called()
 

@@ -133,6 +133,15 @@ resize is skipped, or a prompt cannot be answered. With `--quiet`, a VM
 already in rescue mode is left untouched. The command prints how to continue
 or restore the VM and exits with **1**.
 
+### Rescue exit codes
+
+`rescue` exits with **0** if the VM is in rescue mode, even if the disk mount
+could not be confirmed in time.
+
+It exits with **1** if the VM could not be put into rescue mode, its disk could
+not be mounted, or the `--fix-script` failed. In the last two cases the VM
+stays in rescue mode, so that you can look into it.
+
 <details>
 <summary><b>Sample output: diagnose</b></summary>
 
@@ -171,9 +180,9 @@ More info: [Application Default Credentials](https://cloud.google.com/docs/authe
 | `--project` | GCP project (default: current gcloud config) |
 | `--no-snapshot` | Skip safety snapshot (faster). `repair` refuses it for filesystem and disk-full repairs, which need the snapshot as their only way back. |
 | `--rescue-image` | Custom rescue disk image URL (must match VM's OS family + architecture + firmware). Useful for restricted-image org policies or hardened rescue environments. Needed for a VM that boots with BIOS, which means that its boot disk lists guest OS features without `UEFI_COMPATIBLE`, or none (older or imported images): the default images are UEFI images, and Compute Engine only accepts a rescue disk with the UEFI setting of the VM. Use an image without `UEFI_COMPATIBLE`; `gcloud compute images describe IMAGE --project=PROJECT --format='value(guestOsFeatures[].type)'` shows the features of an image. Available for `rescue` and `repair`. |
-| `--fix-script` | Path to a custom fix script (bash on Linux, PowerShell on Windows) to run against the affected disk after it is mounted — skips diagnosis. With `repair` the VM is restored and boot-verified afterwards; with `rescue` it stays in rescue mode for inspection. The affected disk is mounted at `/mnt/sysroot` on Linux; on Windows its partitions get drive letters from `D:` onward (iterate non-`C:` volumes rather than assuming `D:`). Linux scripts receive two exported environment variables describing the affected disk: `OS_FLAVOR` (the boot disk's license name, e.g. `debian-12-bookworm`, `rhel-9-server`, `ubuntu-2204-lts`; the disk name if it has no license, or `unknown`) and `BOOT_MODE` (`uefi`, `bios` or `unknown`, read from the VM's boot disk configuration before rescue, not from the rescue VM's firmware). |
+| `--fix-script` | Path to a custom fix script (bash on Linux, PowerShell on Windows) to run against the affected disk after it is mounted — skips diagnosis. With `repair` the VM is restored and boot-verified afterwards; with `rescue` it stays in rescue mode for inspection. The affected disk is mounted at `/mnt/sysroot` on Linux; on Windows its partitions get drive letters from `D:` onward (iterate non-`C:` volumes rather than assuming `D:`). Linux scripts receive two exported environment variables describing the affected disk: `OS_FLAVOR` (the boot disk's license name, e.g. `debian-12-bookworm`, `rhel-9-server`, `ubuntu-2204-lts`; the disk name if it has no license, or `unknown`) and `BOOT_MODE` (`uefi`, `bios` or `unknown`, read from the VM's boot disk configuration before rescue, not from the rescue VM's firmware). The script must fit the VM's OS: a `.ps1` file is refused for Linux and a `.sh` file for Windows. The fix counts as failed if a bash script ends with an exit code other than 0, or if the script prints `GCE-REPAIR-RESULT:FAILED:<reason>`. A PowerShell script must not call `exit`, which would end the whole startup script. |
 | `--verification-timeout` | Seconds to wait for the rescue VM startup script to complete (serial console marker). Overrides the OS-aware default (Linux: 300, Windows: 600). Raise it for slow-booting VMs. Available for `rescue` and `repair`. |
-| `--machine-type` | Machine type `repair` moves the VM to when it finds out-of-memory kills (e.g. `e2-medium`). Without it, `repair` proposes the next size of the same series and asks for confirmation. Custom types such as `e2-custom-2-8192` work too. With `--quiet`, the change is skipped and `repair` exits with code 1. If the VM ran out of memory only once, try a restart first (`gcloud compute instances reset`): a larger machine type costs more to run. Needs `compute.instances.setMachineType`. |
+| `--machine-type` | Machine type `repair` moves the VM to when it finds out-of-memory kills (e.g. `e2-medium`). Without it, `repair` proposes the next size of the same series and asks for confirmation; with `--quiet`, the change is skipped and `repair` exits with code 1. If the VM ran out of memory only once, try a restart first (`gcloud compute instances reset`): a larger machine type costs more to run. Needs `compute.instances.setMachineType`. Custom types such as `e2-custom-2-8192` work too. |
 | `--quiet` | No confirmation prompts (for automation) |
 | `--format` | Output format: `json`, `yaml`, `table` |
 
@@ -225,6 +234,7 @@ gcloud projects add-iam-policy-binding PROJECT_ID \
 | `compute.projects.get` | x | x | x | x |
 | `compute.instances.get` | x | x | x | x |
 | `compute.instances.getSerialPortOutput` | x | x | x | |
+| `compute.instances.listReferrers` | | x† | x† | |
 | `compute.instances.stop` | | x | x | x |
 | `compute.instances.start` | | x | x | x |
 | `compute.instances.attachDisk` | | x | x | x |
@@ -241,6 +251,8 @@ gcloud projects add-iam-policy-binding PROJECT_ID \
 | `compute.snapshots.delete` | | x* | x* | |
 
 \* Skippable with `--no-snapshot`, except for filesystem and disk-full repairs
+
+† Only for a VM that was created by a managed instance group
 
 </details>
 
