@@ -170,8 +170,8 @@ if [ -n "$disk_p" ]; then
     log "=== Startup script completed successfully ==="
 
 else
-    log "ERROR: No root filesystem found!"
-    log "The root may be on LVM, which is not supported."
+    log "ERROR: No supported filesystem found!"
+    log "No partition has /etc and /usr. The root may be on LVM, which is not supported."
     log "Detected partitions:"
     lsblk -rf /dev/disk/by-id/google-${disk} | tee -a "$LOGFILE"
     echo "FAILED: No root file system found" > "$STATUS_FILE"

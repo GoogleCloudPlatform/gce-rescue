@@ -1533,7 +1533,8 @@ if [ -n "$disk_p" ]; then
 
     log "=== Mount Complete ==="
 else
-    log "ERROR: No root filesystem found. The root may be on LVM, which is not supported."
+    log "ERROR: No supported filesystem found!"
+    log "No partition has /etc and /usr. The root may be on LVM, which is not supported."
     exit 1
 fi
 """

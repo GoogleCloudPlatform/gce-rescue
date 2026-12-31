@@ -1,10 +1,13 @@
 """The Linux mount script must pick the root partition, not the first one."""
+import os
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from gce_rescue_v2.operations.verify_startup import STARTUP_FAILURE_MARKERS
 from gce_rescue_v2.orchestration.rescue import RescueOrchestrator
 
 SCRIPT = Path(__file__).parents[1] / 'startup_scripts' / 'rescue_mount.sh'
@@ -19,31 +22,41 @@ umount() { rm -rf "$1/etc" "$1/usr"; }
 '''
 
 
+def run(tmp_path, block, second, root_dev):
+    # From a file: bash on Windows cuts off a long '-c' argument.
+    path = tmp_path / 'probe.sh'
+    path.write_bytes((FAKES + block + 'echo "$disk_p"').encode())
+    result = subprocess.run(
+        [shutil.which('bash'), path.as_posix()],
+        env={**os.environ, 'SECOND': second, 'ROOT_DEV': root_dev},
+        capture_output=True, text=True, check=True, timeout=60)
+    return result.stdout.strip()
+
+
 @pytest.mark.parametrize('second, root_dev, expected', [
     ('sdb2 xfs', 'sdb2', 'sdb2 xfs'),       # /boot is listed first
     ('sdb2 LVM2_member', 'none', ''),       # root is inside LVM
 ])
-def test_picks_root_partition(second, root_dev, expected):
+def test_picks_root_partition(tmp_path, second, root_dev, expected):
     text = SCRIPT.read_text()
     block = text.split('log "Detecting filesystem type..."')[1]
     block = block.split('rmdir "$probe_dir"')[0]
 
-    result = subprocess.run(
-        ['bash', '-c', FAKES + block + 'echo "$disk_p"'],
-        env={'PATH': '/usr/bin:/bin', 'SECOND': second, 'ROOT_DEV': root_dev},
-        capture_output=True, text=True, check=True)
-
-    assert result.stdout.strip() == expected
+    assert run(tmp_path, block, second, root_dev) == expected
 
 
-def test_fallback_script_picks_root_partition():
+def test_fallback_script_picks_root_partition(tmp_path):
     text = RescueOrchestrator._get_linux_fallback_script(
         SimpleNamespace(original_disk_name='test'))
-    block = 'disk_p=""' + text.split('disk_p=""')[1].split('rmdir "$probe_dir"')[0]
+    block = text.split('disk_p=""')[1].split('rmdir "$probe_dir"')[0]
 
-    result = subprocess.run(
-        ['bash', '-c', FAKES + block + 'echo "$disk_p"'],
-        env={'PATH': '/usr/bin:/bin', 'SECOND': 'sdb2 xfs', 'ROOT_DEV': 'sdb2'},
-        capture_output=True, text=True, check=True)
+    assert run(tmp_path, 'disk_p=""' + block, 'sdb2 xfs', 'sdb2') == 'sdb2 xfs'
 
-    assert result.stdout.strip() == 'sdb2 xfs'
+
+def test_no_root_partition_is_reported_as_a_failure():
+    marker = 'ERROR: No supported filesystem found!'
+    fallback = RescueOrchestrator._get_linux_fallback_script(
+        SimpleNamespace(original_disk_name='test'))
+    for text in (SCRIPT.read_text(), fallback):
+        assert marker in text
+    assert marker in STARTUP_FAILURE_MARKERS
