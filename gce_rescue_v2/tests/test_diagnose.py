@@ -5157,6 +5157,18 @@ class TestNetworkBootDetection:
         names = [e.name for e in result.boot_errors]
         assert 'network_wait_online_hung' in names
 
+
+    def test_wait_online_hung_ubuntu_job_form_detected(self):
+        serial = (
+            "[    0.000000] Linux version 6.8.0-31-generic\n"
+            "Job systemd-networkd-wait-online.se\u2026start "
+            "running (1min 1s / no limit)\n"
+        )
+        result = analyze_serial_output(serial, 'test-vm', 'zone-a',
+            'TERMINATED')
+        names = [e.name for e in result.boot_errors]
+        assert 'network_wait_online_hung' in names
+
     def test_wait_online_seconds_elapsed_not_hung(self):
         serial = (
             "[    0.000000] Linux version 6.8.0-31-generic\n"

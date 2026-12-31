@@ -75,6 +75,7 @@ patterns:
       # Full description, unit-name, and 80-column truncated forms
       # ('A start job is running for…to be Configured (2min / no limit)').
       - 'A start job is running for[^\n]*(?:systemd-networkd-wait-online(?:\.service)?|Wait for Network to be Configured|…[^\n]*\bConfigured)\s*\((?:\d+h\s*)?\d+min(?:\s*\d+s)?\s*/\s*no limit\)'
+      - 'Job systemd-networkd-wait-online[^\n(]*running\s*\((?:\d+h\s*)?\d+min(?:\s*\d+s)?\s*/\s*no limit\)'
     fixes:
       - "The VM has no working network configuration - check that the primary interface is managed: on Ubuntu/Debian, /etc/netplan/*.yaml needs the netplan generator (/mnt/sysroot/lib/systemd/system-generators/netplan, from the netplan.io package) or systemd-networkd never configures the NIC"
       - "From rescue mode, inspect /mnt/sysroot/etc/netplan/ (or network/interfaces, sysconfig/network-scripts, NetworkManager system-connections) and revert the most recent change"
