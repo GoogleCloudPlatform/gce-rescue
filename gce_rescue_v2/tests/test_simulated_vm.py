@@ -565,6 +565,35 @@ def test_rollback_does_not_start_if_intent_cannot_be_saved(gce):
     assert_restored(gce, before)
 
 
+def test_failed_rescue_rolls_back_when_checkpoint_cannot_be_saved(gce):
+    before = gce.vm_state()
+    gce.fail('setMetadata', times=3)
+    gce.fail('start', times=1)
+    assert gce.run('rescue', '--quiet') == 1
+    assert_restored(gce, before)
+
+
+def test_failed_rollback_retries_saving_intent(gce, monkeypatch):
+    from gce_rescue_v2.orchestration.checkpoint import CheckpointManager
+
+    before = gce.vm_state()
+    mark = CheckpointManager.mark_rollback_started
+    calls = []
+
+    def fail_once(manager, *args):
+        calls.append(True)
+        return False if len(calls) == 1 else mark(manager, *args)
+
+    monkeypatch.setattr(CheckpointManager, 'mark_rollback_started', fail_once)
+    gce.fail('start', times=2)
+    assert gce.run('rescue', '--quiet') == 1
+    assert len(calls) == 2
+    assert gce.run('rescue', choice='3') == 0
+    assert '[1] Continue' not in gce.output
+    assert gce.run('rescue', choice='2') == 0
+    assert_restored(gce, before)
+
+
 @pytest.mark.parametrize('position', range(1, 18))
 @pytest.mark.parametrize('choice', ['1', '2'])
 def test_interrupted_restore_with_large_metadata(position, choice):

@@ -1602,9 +1602,9 @@ fi
             self._log_error("")
             self._log_error("Operation failed. The progress is still saved.")
             return
-        if not self.checkpoint_manager.mark_rollback_started():
-            self._log_error("Cannot save rollback intent; no steps were undone.")
-            return
+        marked = self.checkpoint_manager.mark_rollback_started()
+        if not marked:
+            self._log_error("Cannot save rollback intent; attempting to restore the VM anyway.")
         self._log_error("")
         self._log_error("Operation failed, rolling back...")
         rollback_success = self.rollback_handler.rollback(
@@ -1619,6 +1619,9 @@ fi
         if rollback_success:
             self.checkpoint_manager.clear_checkpoint()
         else:
+            if not marked and not self.checkpoint_manager.mark_rollback_started():
+                self._log_error("Rollback intent could not be saved. Do not Continue; "
+                                "check the VM and choose Rollback.")
             self._log_error("")
             self._log_error("=" * 60)
             self._log_error("CRITICAL: ROLLBACK FAILED!")
