@@ -1,9 +1,10 @@
 """Tests for DiagnosisReportFormatter."""
 
 import pytest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from gce_rescue_v2.core.diagnosis import BOOT_ERROR_PATTERNS
 from gce_rescue_v2.core.fix_catalog import SUPPORTED_FIX_CATEGORIES
+from gce_rescue_v2.orchestration.repair import RepairOrchestrator
 from gce_rescue_v2.utils.report_formatter import DiagnosisReportFormatter
 
 
@@ -833,6 +834,40 @@ def test_identifier_keeps_the_fstab_prefix(formatter, line, spec):
         }],
     })
     assert f'Identifier: {spec}\n' in report
+
+
+def _missing_device(device):
+    return {
+        'vm_name': 'test-vm', 'zone': 'us-central1-a', 'status': 'RUNNING',
+        'diagnosis_status': 'boot_errors_detected',
+        'boot_errors': [{
+            'name': 'fstab_device_not_exist', 'category': 'fstab',
+            'severity': 'critical', 'description': 'Device does not exist',
+            'detected_pattern': f'special device {device} does not exist',
+        }],
+    }
+
+
+@pytest.mark.parametrize('device, target', [
+    ('/dev/nvme0n2', '/dev/nvme0n2'),
+    ('/dev/nvme1n1p2', '/dev/nvme1n1p2'),
+    ('/dev/disk/by-partuuid/abcd1234-01', 'PARTUUID=abcd1234-01'),
+    ('/dev/disk/by-partlabel/data', 'PARTLABEL=data'),
+])
+def test_auto_repair_shown_for_every_device_path(formatter, device, target):
+    """The report offers the repair for the entry it can fix (#390)."""
+    diagnosis = _missing_device(device)
+    report = formatter.format_report(diagnosis)
+    assert f'Identifier: {target}\n' in report
+    assert 'Auto-repair (recommended):' in report
+    orchestrator = RepairOrchestrator(Mock(), 'proj', 'zone-a', 'test-vm')
+    assert orchestrator._extract_fstab_targets(diagnosis) == [target]
+
+
+def test_no_auto_repair_for_a_path_repair_cannot_target(formatter):
+    report = formatter.format_report(
+        _missing_device('/dev/disk/by-id/google-data'))
+    assert 'Auto-repair' not in report
 
 
 @pytest.mark.parametrize(
