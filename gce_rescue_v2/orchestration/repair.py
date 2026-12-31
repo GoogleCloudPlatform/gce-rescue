@@ -56,15 +56,13 @@ from ..operations import (
 )
 from ..utils.colors import green, red
 from ..utils.snapshots import find_safety_snapshots
-from ..utils.os_detection import (
-    detect_boot_mode, detect_os_flavor, managed_by_mig,
-)
+from ..utils.os_detection import detect_boot_mode, detect_os_flavor
 # Composition helpers shared with the rescue orchestrator (re-exported here
 # for backward compatibility; RESCUE_COMPLETE_MARKER is the marker used by
 # the rescue startup script).
 from .compose import (
-    RESCUE_COMPLETE_MARKER, compose_startup_script, is_safe_repair_target,
-    strip_shebang,
+    REPAIR_RESULT_MARKER, RESCUE_COMPLETE_MARKER, compose_startup_script,
+    is_safe_repair_target, strip_shebang,
 )
 from .checkpoint import CheckpointManager
 from .rescue import RescueOrchestrator
@@ -72,7 +70,6 @@ from .restore import RestoreOrchestrator
 
 # Marker prefixes emitted by fix scripts to serial console
 REPAIR_LINE_MARKER = 'GCE-REPAIR-LINE:'
-REPAIR_RESULT_MARKER = 'GCE-REPAIR-RESULT:'
 
 # systemd device units on the console, e.g. 'dev-sdc.device' or
 # 'dev-disk-by\x2duuid-<uuid>.device' (escaped form, before decoding).
@@ -774,8 +771,7 @@ class RepairOrchestrator:
         Returns None when the machine type repair applies: the diagnosis
         has an oom finding, the latest boot has a kill, at least one kill
         in that boot was VM-wide (not a memory cgroup hitting its own
-        limit), no managed instance group would revert the change from
-        its template, and Compute Engine supports the change for this VM.
+        limit), and Compute Engine supports the change for this VM.
 
         Kills stay in the serial buffer across reboots, so only the latest
         boot is looked at, the same as the check after the change
@@ -784,12 +780,6 @@ class RepairOrchestrator:
         if not any(e.get('category') == 'oom'
                    for e in diagnosis.get('boot_errors', [])):
             return "no out-of-memory kill was detected"
-        if managed_by_mig(self._vm_info or {}):
-            return (
-                "the VM belongs to a managed instance group, which recreates "
-                "it from its instance template; change the machine type in "
-                "the template instead"
-            )
         compute = self._create_tracked_client(self._ua('oom-serial'))
         serial_output = compute.instances().getSerialPortOutput(
             project=self.project, zone=self.zone, instance=self.vm_name
@@ -1168,8 +1158,14 @@ class RepairOrchestrator:
                 # rescue command's messaging (#133). Category floors can raise
                 # the timeout, so the number tells the user what was tried.
                 vr = getattr(rescue, 'verification_result', None)
-                if vr and vr.details and vr.details.get('timed_out'):
-                    secs = vr.details.get('timeout_seconds')
+                details = (vr.details if vr else None) or {}
+                mount_error = details.get('console_error')
+                if mount_error:
+                    self._log_error(
+                        f"The affected disk was not mounted: {mount_error}"
+                    )
+                elif details.get('timed_out'):
+                    secs = details.get('timeout_seconds')
                     self._log_error(
                         f"Startup verification timed out after {secs}s. "
                         "The disk may not have mounted."
@@ -1187,11 +1183,12 @@ class RepairOrchestrator:
                     )
                 for fix_line in repair_results.get('fix_lines', []):
                     self._log_error(f"  {fix_line}")
-                self._log_error(
-                    "A long-running fix (fsck, initramfs rebuild) may still "
-                    "be executing - check the serial console before "
-                    "restoring, or the restore can interrupt it mid-write."
-                )
+                if not mount_error:
+                    self._log_error(
+                        "A long-running fix (fsck, initramfs rebuild) may "
+                        "still be executing - check the serial console before "
+                        "restoring, or the restore can interrupt it mid-write."
+                    )
                 self._log_error(
                     "VM is in rescue mode for manual investigation."
                 )
