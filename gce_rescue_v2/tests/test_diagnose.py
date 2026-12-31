@@ -3630,6 +3630,77 @@ class TestMountErrorsOutsideFstab:
         assert orchestrator.get_fixable_categories(data) == ['grub']
 
 
+class TestMissingDeviceIsNotCorruption:
+    """Mounting a device that does not exist is not corruption (#379)."""
+
+    BOOT = "[    0.000000] Linux version 6.1.0-18-cloud-amd64 (gcc) #1 SMP\n"
+    DONE = "systemd[1]: Startup finished in 1.2s (kernel) + 9.0s (userspace).\n"
+    BLOCKDEV = "[   21.500000] /dev/sdz: Can't open blockdev\n"
+    MISSING = "mount: /mnt/data: special device /dev/sdz does not exist.\n"
+
+    @staticmethod
+    def _filesystem_findings(serial):
+        return [e['detected_pattern'] for e in _diagnose(serial)['boot_errors']
+                if e['category'] == 'filesystem']
+
+    def test_startup_script_mount_after_boot_is_healthy(self):
+        data = _diagnose(
+            self.BOOT + self.DONE + self.BLOCKDEV
+            + "google_metadata_script_runner[812]: startup-script: "
+            + self.MISSING)
+        assert data['boot_errors'] == []
+        assert data['diagnosis_status'] == 'healthy'
+
+    def test_kernel_line_alone_after_boot_is_ignored(self):
+        assert self._filesystem_findings(
+            self.BOOT + self.DONE + self.BLOCKDEV) == []
+
+    @pytest.mark.parametrize('lines', [
+        BLOCKDEV + MISSING,
+        MISSING + BLOCKDEV,
+    ])
+    def test_missing_device_during_boot_is_only_an_fstab_error(self, lines):
+        data = _diagnose(self.BOOT + lines)
+        assert [e['name'] for e in data['boot_errors']] == [
+            'fstab_device_not_exist']
+
+    def test_unopenable_device_during_boot_is_reported(self):
+        assert self._filesystem_findings(
+            self.BOOT + self.BLOCKDEV + self.DONE) == [
+                "/dev/sdz: Can't open blockdev"]
+
+    def test_another_missing_device_does_not_hide_a_damaged_one(self):
+        damaged = "[    4.129800] /dev/sdb: Can't open blockdev\n"
+        assert self._filesystem_findings(
+            self.BOOT + damaged + self.BLOCKDEV + self.MISSING) == [
+                "/dev/sdb: Can't open blockdev"]
+
+    @pytest.mark.parametrize('line', [
+        "EXT4-fs error (device sdb1): ext4_find_entry:1463: inode #2",
+        "XFS (sdb1): Metadata corruption detected at xfs_agf_read_verify",
+    ])
+    def test_corruption_after_boot_is_still_reported(self, line):
+        """Only the blockdev line depends on the boot having finished."""
+        findings = self._filesystem_findings(
+            self.BOOT + self.DONE + self.BLOCKDEV + self.MISSING
+            + f"[   60.000000] {line}\n")
+        assert len(findings) == 1
+        assert findings[0] in line
+
+    @pytest.mark.parametrize('earlier_boot', [DONE, MISSING])
+    def test_earlier_boot_does_not_excuse_the_latest_one(self, earlier_boot):
+        assert self._filesystem_findings(
+            self.BOOT + earlier_boot + self.BOOT + self.BLOCKDEV) == [
+                "/dev/sdz: Can't open blockdev"]
+
+    def test_later_boot_does_not_excuse_an_earlier_one(self):
+        data = _diagnose(
+            self.BOOT + self.BLOCKDEV + self.BOOT + self.MISSING)
+        assert {e['category']: e.get('earlier_boot', False)
+                for e in data['boot_errors']} == {
+                    'filesystem': True, 'fstab': False}
+
+
 # ---------------------------------------------------------------------------
 # TestDistroBroadeningRedTeamRegressions
 # ---------------------------------------------------------------------------

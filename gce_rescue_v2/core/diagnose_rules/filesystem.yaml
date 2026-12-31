@@ -59,6 +59,17 @@ patterns:
       # 'Unmount' is not at the message start).
       - 'XFS \([\w-]+\): Corruption (?:detected|warning)\. Unmount'
       - 'EXT4-fs error \(device'
+    fixes:
+      - "From rescue mode, check the unmounted disk: fsck -y /dev/sdX (ext) or xfs_repair /dev/sdX (XFS)"
+      - "If corruption persists, check disk health in GCP Console and restore from a snapshot"
+
+  - name: filesystem_device_unopenable
+    severity: critical
+    # The kernel prints the same line when a startup script mounts a device
+    # that is not there.
+    ignore_after_boot: true
+    description: "Filesystem corruption detected on a disk"
+    regex:
       # Severe corruption (superblock + partition table destroyed) makes the
       # device unopenable, so fsck/mount emit this instead of "Bad magic
       # number". Anchored to a real device path to avoid matching prose.
@@ -67,7 +78,9 @@ patterns:
       # the line appears on every initramfs load failure with no corruption
       # present (confirmed live: repair fsck reported NO_ISSUES). Those
       # boots are owned by initramfs.yaml.
-      - "/dev/(?!root\\b)\\S+: Can't open blockdev"
+      # The 'device' group: ignored when the same boot reports that this
+      # device does not exist.
+      - "(?P<device>/dev/(?!root\\b)\\S+): Can't open blockdev"
     fixes:
       - "From rescue mode, check the unmounted disk: fsck -y /dev/sdX (ext) or xfs_repair /dev/sdX (XFS)"
       - "If corruption persists, check disk health in GCP Console and restore from a snapshot"
