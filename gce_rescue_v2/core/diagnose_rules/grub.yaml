@@ -79,6 +79,20 @@ patterns:
       - "If GRUB modules (*.mod) are missing or corrupt, reinstall GRUB: grub-install /dev/sdX (Debian-family) or grub2-install /dev/sdX (RHEL-family)"
       - "Check that /boot (or the EFI system partition) is intact and not full: df -h /mnt/sysroot/boot"
 
+  # A cause, not a failure: GRUB still boots, but without saved_entry it
+  # takes the first entry, which can be a debug kernel. The engine reports
+  # this only next to another finding of the same boot, and `repair` does not
+  # reinstall GRUB for it (fix_catalog.GRUB_EFI_GRUBENV_PATTERN).
+  - name: grub_efi_grubenv_missing
+    severity: warning
+    description: "GRUB environment file missing on the EFI partition (the saved default kernel is ignored)"
+    regex:
+      # GRUB can wrap the line here too, see grub_kernel_not_found.
+      - '^[ \t]*error: (?:\S+\.c:\d+:)?file\s*.?/efi/[\w.-]+/grubenv.?\s+not\s+found'
+    fixes:
+      # The engine replaces VENDOR with the directory GRUB names.
+      - "The GRUB environment file is missing; recreate it first: grub2-editenv /boot/efi/EFI/VENDOR/grubenv create"
+
   - name: grub_kernel_not_found
     severity: critical
     description: "Kernel or initrd file referenced by the GRUB config not found"

@@ -16,7 +16,8 @@ from googleapiclient.errors import HttpError
 from ..core.config import build_user_agent, DEFAULT_DISK_RESIZE_INCREMENT_GB
 from ..core.diagnosis import initramfs_kernel_versions
 from ..core.fix_catalog import (
-    SELINUX_RELABEL_IN_PROGRESS_MESSAGE, selinux_findings_only_relabel,
+    BOOT_HINT_PATTERNS, SELINUX_RELABEL_IN_PROGRESS_MESSAGE,
+    selinux_findings_only_relabel,
 )
 from ..core.machine_types import in_place_change_blocker
 from ..utils.colors import error_prefix, warning_prefix, clear_lines, green, bold
@@ -904,7 +905,9 @@ def _rescue_image_unusable(args: argparse.Namespace, compute, vm,
 def _latest_boot_unknown(diagnosis: Dict[str, Any]) -> bool:
     """Whether the latest boot shows no error but has not finished either."""
     return (diagnosis.get('latest_boot') == 'not_completed'
-            and all(e.get('earlier_boot') for e in diagnosis['boot_errors']))
+            and all(e.get('earlier_boot')
+                    or e.get('name') in BOOT_HINT_PATTERNS
+                    for e in diagnosis['boot_errors']))
 
 
 def _show_earlier_errors(diagnosis: Dict[str, Any], stream=None) -> None:
@@ -1294,6 +1297,7 @@ def handle_repair(args: argparse.Namespace) -> int:
             print(f"  [SELINUX] {SELINUX_RELABEL_IN_PROGRESS_MESSAGE}")
             if not manual:
                 return 0 if all(e['category'] == 'selinux' or e.get('earlier_boot')
+                                or e.get('name') in BOOT_HINT_PATTERNS
                                 for e in boot_errors) else 1
         for cat in manual:
             print(
