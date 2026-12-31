@@ -124,6 +124,17 @@ _FIX_DATA = _load_fix_files()
 (CATEGORY_FIX_GUIDANCE, SUPPORTED_FIX_CATEGORIES, DETECT_ONLY_CATEGORIES,
  _PATTERN_FIXES) = _build_exports(_FIX_DATA)
 
+# Missing grubenv on the EFI partition: explains why GRUB took another boot
+# entry. Reinstalling GRUB does not bring the file back.
+GRUB_EFI_GRUBENV_PATTERN = 'grub_efi_grubenv_missing'
+KERNEL_DEBUG_PATTERN = 'kernel_debug_booted'
+
+# Findings that explain a failure but do not show that the boot failed.
+BOOT_HINT_PATTERNS = frozenset({
+    GRUB_EFI_GRUBENV_PATTERN,
+    KERNEL_DEBUG_PATTERN,
+})
+
 # initramfs findings that an initramfs rebuild can fix: a missing, corrupt
 # or driver-less image. The other initramfs patterns describe symptoms a
 # rebuild cannot change (root= names a device that no longer exists, the
@@ -154,7 +165,8 @@ def grub_findings_only_missing_initrd(boot_errors: List[Dict[str, Any]]) -> bool
     problem, not GRUB damage: the initramfs repair rebuilds the image and
     regenerates the GRUB config, so GRUB is not reinstalled.
     """
-    grub_errors = [err for err in boot_errors if err.get('category') == 'grub']
+    grub_errors = [err for err in boot_errors if err.get('category') == 'grub'
+                   and err.get('name') != GRUB_EFI_GRUBENV_PATTERN]
     return bool(grub_errors) and all(
         err.get('name') == 'grub_kernel_not_found'
         and GRUB_INITRD_NOT_FOUND_RE.search(err.get('detected_pattern', '') or '')

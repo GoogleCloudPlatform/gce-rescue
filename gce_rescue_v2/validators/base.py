@@ -112,6 +112,8 @@ class ValidationResults:
 
             # Print general fix suggestions for other errors
             elif result.details and 'fix' in result.details:
+                if 'reason' in result.details:
+                    print(f"      {result.details['reason']}")
                 print(f"      {result.details['fix']}")
 
             print()

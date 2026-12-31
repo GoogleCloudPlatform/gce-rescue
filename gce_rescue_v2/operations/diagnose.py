@@ -13,6 +13,7 @@ from ..core.diagnosis import (
     analyze_serial_output, DiagnosisResult, merge_windows_serial_output,
     restarted_since, without_latest_boot,
 )
+from ..core.fix_catalog import BOOT_HINT_PATTERNS
 from ..utils.os_detection import (
     detect_os_type, detect_os_flavor, detect_architecture, detect_license_type,
 )
@@ -544,6 +545,7 @@ class DiagnoseOperation(BaseOperation):
 
         def has_current_error(diagnosis):
             return any(not e.get('earlier_boot')
+                       and e.get('name') not in BOOT_HINT_PATTERNS
                        for e in diagnosis['boot_errors'])
 
         watched = None

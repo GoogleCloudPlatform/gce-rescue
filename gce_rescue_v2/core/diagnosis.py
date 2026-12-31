@@ -13,6 +13,12 @@ import logging
 
 import yaml
 
+from .fix_catalog import (
+    BOOT_HINT_PATTERNS,
+    GRUB_EFI_GRUBENV_PATTERN,
+    KERNEL_DEBUG_PATTERN,
+)
+
 logger = logging.getLogger(__name__)
 
 VALID_SEVERITIES = {'critical', 'error', 'warning'}
@@ -977,7 +983,14 @@ def analyze_serial_output(
                 pattern_def, serial_output, _in_latest_boot, _after_boot):
             logger.info(f"Detected pattern: {pattern_def.name} - {match.group(0)}")
 
-            earlier_boot = not _in_latest_boot(match.start())
+            boot_pos = match.start()
+            if pattern_def.name in BOOT_HINT_PATTERNS:
+                # A boot without firmware lines starts at 'Linux version'.
+                # GRUB's lines and the time stamp before it belong to it.
+                following = _BOOT_BOUNDARY_RE.search(serial_output, boot_pos)
+                if following and following.group(1):  # 'Linux version'
+                    boot_pos = following.start()
+            earlier_boot = not _in_latest_boot(boot_pos)
             # Avoid duplicate errors for the same category
             if any(err.category == pattern_def.category
                    and err.earlier_boot == earlier_boot
@@ -1011,6 +1024,12 @@ def analyze_serial_output(
                 kernel_version = extract_grub_initrd_kernel_version(
                     match.group(0)
                 )
+            elif pattern_def.name == GRUB_EFI_GRUBENV_PATTERN:
+                vendor = match.group(0).split('/grubenv')[0].rsplit('/', 1)[1]
+                fixes = [fix.replace('VENDOR', vendor) for fix in fixes]
+            elif pattern_def.name == KERNEL_DEBUG_PATTERN:
+                version = match.group(0).split()[-1].rsplit('+', 1)[0]
+                fixes = [fix.replace('VERSION', version) for fix in fixes]
 
             detected_errors.append(DetectedError(
                 name=pattern_def.name,
@@ -1025,6 +1044,14 @@ def analyze_serial_output(
                 root_device=root_device,
                 earlier_boot=earlier_boot
             ))
+
+    # A new default kernel is only kept when grubenv exists.
+    for debug in detected_errors:
+        if debug.name == KERNEL_DEBUG_PATTERN:
+            debug.suggested_fixes[:0] = [
+                fix for err in detected_errors for fix in err.suggested_fixes
+                if err.name == GRUB_EFI_GRUBENV_PATTERN
+                and err.earlier_boot == debug.earlier_boot]
 
     # Deduplicate with two tiers:
     # Tier 1 (catch-all): emergency mode - remove if ANY other error exists
@@ -1135,9 +1162,11 @@ def analyze_serial_output(
         # Skip survives-boot-success categories: they are exempt from
         # suppression anyway, so a post-marker ssh/filesystem line must not
         # veto the clearing of stale boot-blocker noise from an older boot.
+        # Hints do not show that the boot failed.
         last_error_pos = -1
         for err in all_detected:
-            if err.category in SURVIVES_BOOT_SUCCESS_CATEGORIES:
+            if (err.category in SURVIVES_BOOT_SUCCESS_CATEGORIES
+                    or err.name in BOOT_HINT_PATTERNS):
                 continue
             for match in re.finditer(
                 re.escape(err.detected_pattern), serial_output, re.IGNORECASE
@@ -1210,6 +1239,13 @@ def analyze_serial_output(
                     e for e in detected_errors if e.category != 'disk_full'
                 ]
 
+    # A missing grubenv alone is no fault: the VM boots without it.
+    detected_errors = [
+        e for e in detected_errors
+        if e.name != GRUB_EFI_GRUBENV_PATTERN
+        or any(other is not e and other.earlier_boot == e.earlier_boot
+               for other in detected_errors)
+    ]
 
     # Only the latest boot can justify a change. What an earlier boot printed
     # stays in the report as history, without fix commands.
