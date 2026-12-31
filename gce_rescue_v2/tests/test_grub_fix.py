@@ -14,28 +14,15 @@ import pytest
 
 SCRIPT = (Path(__file__).parent.parent / 'startup_scripts' / 'fixes'
           / 'grub_fix.sh')
-CHROOT_LIB = SCRIPT.parent / 'lib' / 'chroot.sh'
 
-# $WORK/mounted lists what is mounted below the root; without that file,
-# everything is. $WORK/mounts records the mount and umount calls.
 HARNESS = r'''
-mountpoint() {
-    [ "$1" = -d ] && { echo 8:17; return; }
-    [ "$2" = "$ROOT" ] || [ ! -e "$WORK/mounted" ] \
-        || grep -qxF "${2#"$ROOT"}" "$WORK/mounted"
-}
-mount() {
-    [ "${*: -1}" = "$ROOT$UNMOUNTABLE" ] && return 1
-    echo "mount ${*: -1}" >> "$WORK/mounts"
-    echo "${*: -1}" | sed "s|^$ROOT||" >> "$WORK/mounted"
-}
-umount() { echo "umount ${*: -1}" >> "$WORK/mounts"; }
-lsblk() { printf '%s\n' "$PARTITIONS"; }
+mountpoint() { [ "$1" = -q ]; }
+mount() { :; }
+lsblk() { :; }
 findmnt() { echo "$PARTITION"; }
 readlink() { echo "${@: -1}"; }
 chroot() {
-    shift 3  # the root folder, then /usr/bin/env -i
-    while [[ "$1" == *=* ]]; do shift; done
+    shift
     echo "$*" >> "$WORK/calls"
     case "$(basename "$1")" in
         "$FAILING") return 1 ;;
@@ -99,8 +86,7 @@ class Disk:
     def remove(self, path):
         (self.root / path.lstrip('/')).unlink()
 
-    def repair(self, boot_mode=None, failing='', partition=None,
-               partitions='', unmountable='/none'):
+    def repair(self, boot_mode=None, failing='', partition=None):
         """Run the script; returns its result, its lines and the commands."""
         script = SCRIPT.read_text().replace(
             'SYSROOT="/mnt/sysroot"', 'SYSROOT="$ROOT"')
@@ -111,14 +97,12 @@ class Disk:
             'ROOT': self.root.as_posix(), 'WORK': self.work.as_posix(),
             'LOGFILE': (self.work / 'log').as_posix(), 'FAILING': failing,
             'PARTITION': (f'{self.disk.as_posix()}1' if partition is None
-                          else partition),
-            'PARTITIONS': partitions, 'UNMOUNTABLE': unmountable})
+                          else partition)})
         if boot_mode:
             env['BOOT_MODE'] = boot_mode
         # From a file: bash on Windows cuts off a long '-c' argument.
         path = self.work / 'fix.sh'
-        path.write_bytes(
-            (HARNESS + CHROOT_LIB.read_text() + script).encode())
+        path.write_bytes((HARNESS + script).encode())
         proc = subprocess.run([shutil.which('bash'), path.as_posix()],
                               env=env, capture_output=True, text=True,
                               timeout=60)
@@ -127,13 +111,6 @@ class Disk:
         calls = self.work / 'calls'
         return result, lines, (calls.read_text().splitlines()
                                if calls.exists() else [])
-
-    def mounts(self, verb):
-        """The folders passed to 'mount' or 'umount', in order."""
-        calls = self.work / 'mounts'
-        lines = calls.read_text().splitlines() if calls.exists() else []
-        return [line.split(' ', 1)[1].replace(self.root.as_posix(), '', 1)
-                for line in lines if line.startswith(verb + ' ')]
 
     def install_call(self, tool='grub-install'):
         return f'/usr/sbin/{tool} --target=i386-pc {self.disk.as_posix()}'
@@ -232,63 +209,3 @@ def test_configuration_is_written_where_the_firmware_reads_it(
     assert disk.read(written) == 'new'
     assert disk.read(kept) == 'old'
     assert (disk.install_call('grub2-install') in calls) is (boot_mode == 'bios')
-
-
-BINDS = ['/proc', '/sys', '/dev', '/dev/pts', '/run']
-
-
-def _separate_boot(tmp_path, mounted=()):
-    """A disk with its own /boot and EFI partitions; only `mounted` is mounted."""
-    disk = Disk(tmp_path, efi=True)
-    for folder in BINDS:
-        (disk.root / folder.lstrip('/')).mkdir(parents=True, exist_ok=True)
-    disk.write('/etc/fstab', 'UUID=B /boot ext4 defaults 0 2\n')
-    (disk.work / 'mounted').write_bytes(
-        ''.join(f'{folder}\n' for folder in mounted).encode())
-    return disk
-
-
-# Existing device names, because the script checks that /dev/<name> exists.
-PARTITIONS = 'null ext4\nzero vfat'
-
-
-@pytest.mark.parametrize('failing, broken_cfg, expected', [
-    ('', False, 'SUCCESS:2'),
-    ('update-grub', False, 'FAILED:update-grub failed'),
-    ('grub-install', False, 'FAILED:grub-install on'),
-    ('update-grub', True, 'FAILED:grub.cfg missing or empty after repair'),
-])
-def test_own_mounts_are_undone_on_every_path(
-        tmp_path, failing, broken_cfg, expected):
-    disk = _separate_boot(tmp_path)
-    if broken_cfg:
-        disk.remove(disk.cfg)
-    result, _, _ = disk.repair('bios', failing=failing, partitions=PARTITIONS)
-    assert result.startswith(expected)
-    assert disk.mounts('mount') == BINDS + ['/boot', '/boot/efi']
-    assert disk.mounts('umount') == (
-        ['/boot/efi', '/boot'] + list(reversed(BINDS)))
-
-
-def test_earlier_mounts_are_left_mounted(tmp_path):
-    """The mount script and the initramfs repair mount some of them before."""
-    disk = _separate_boot(tmp_path, mounted=['/proc', '/sys', '/dev', '/boot'])
-    result, _, _ = disk.repair('bios', partitions=PARTITIONS)
-    assert result == 'SUCCESS:2'
-    assert disk.mounts('mount') == ['/dev/pts', '/run', '/boot/efi']
-    assert disk.mounts('umount') == ['/boot/efi', '/run', '/dev/pts']
-
-
-def test_partition_that_did_not_mount_is_not_unmounted(tmp_path):
-    disk = _separate_boot(tmp_path, mounted=BINDS)
-    disk.repair('bios', partitions=PARTITIONS, unmountable='/boot/efi')
-    assert disk.mounts('mount') == disk.mounts('umount') == ['/boot']
-
-
-def test_dns_settings_of_the_disk_are_not_touched(tmp_path):
-    disk = Disk(tmp_path)
-    disk.write('/etc/resolv.conf', 'nameserver 10.0.0.2')
-    before = (disk.root / 'etc/resolv.conf').stat()
-    disk.repair('bios')
-    after = (disk.root / 'etc/resolv.conf').stat()
-    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)

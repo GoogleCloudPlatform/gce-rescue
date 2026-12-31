@@ -149,7 +149,7 @@ class CreateDiskOperation(BaseOperation):
             return f"Failed to create disk: {error_msg}"
         return suggestion.format(
             zone=self.zone, project=self.project, disk_name=disk_name,
-            api_message=error_msg)
+            api_error=error_msg)
 
     def rollback(self, rollback_data: dict,
                  tracking_label: Optional[str] = None) -> bool:

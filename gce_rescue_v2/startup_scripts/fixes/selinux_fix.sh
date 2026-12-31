@@ -51,10 +51,6 @@
 # All logic lives in functions prefixed selinux_ (fix scripts share one
 # shell, so names must not collide). The script never calls 'exit': later
 # fix scripts and the completion signal must still run.
-#
-# Commands inside the target run through the shared chroot helper
-# (fixes/lib/chroot.sh), which the composer inlines because of this line:
-# gce-rescue-requires: chroot
 
 SYSROOT="/mnt/sysroot"
 LOGFILE="${LOGFILE:-/var/log/gce-rescue.log}"
@@ -77,13 +73,15 @@ repair_result() {
 
 SELINUX_CONFIG="/etc/selinux/config"
 SELINUX_AUTORELABEL="/.autorelabel"
+# DNS settings of the rescue VM, lent to the chroot for the package download.
+SELINUX_HOST_RESOLV="${SELINUX_HOST_RESOLV:-/etc/resolv.conf}"
 # Time limit (seconds) for one package manager run inside the chroot.
 SELINUX_PKG_TIMEOUT=300
-# Filesystems of the target mounted by this script (/boot, /boot/efi),
-# relative to $SYSROOT, last one first.
+# Directories mounted by this script, relative to $SYSROOT, in mount order.
 SELINUX_MOUNTS=""
 SELINUX_CHROOT_READY=0
 SELINUX_BOOT_MOUNTED=0
+SELINUX_RESOLV_SAVED=""
 
 # ---------------------------------------------------------------------------
 # Small helpers
@@ -176,10 +174,12 @@ selinux_other_installed_type() {
     return 1
 }
 
-# Runs a command inside the target system (chroot helper: fixed PATH and C
-# locale). Package managers must not ask questions.
+# Runs a command inside the target system. A fixed PATH and C locale make
+# the result independent of the startup-script environment.
 selinux_in_chroot() {
-    chroot_exec DEBIAN_FRONTEND=noninteractive "$@"
+    chroot "$SYSROOT" /usr/bin/env -i \
+        PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+        LC_ALL=C HOME=/root TERM=dumb DEBIAN_FRONTEND=noninteractive "$@"
 }
 
 # Runs a command inside the target with a time limit ($1 seconds); output
@@ -188,7 +188,11 @@ selinux_in_chroot() {
 selinux_chroot_run() {
     local limit="$1"
     shift
-    chroot_run "$limit" DEBIAN_FRONTEND=noninteractive "$@"
+    log "chroot: $*"
+    timeout "$limit" chroot "$SYSROOT" /usr/bin/env -i \
+        PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+        LC_ALL=C HOME=/root TERM=dumb DEBIAN_FRONTEND=noninteractive \
+        "$@" >> "$LOGFILE" 2>&1
 }
 
 # Whether a command is installed in the target. Checked on the filesystem
@@ -425,7 +429,7 @@ EOF
 selinux_edit_cmdline() {
     local mode="$1" arg="$2" f files ok=0
     SELINUX_CMDLINE_CHANGED=""
-    selinux_prepare_chroot --no-dns || return 1
+    selinux_prepare_chroot || return 1
     files=$(selinux_cmdline_files)
     while IFS= read -r f; do
         [ -n "$f" ] || continue
@@ -462,7 +466,7 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# Chroot (the shared helper plus a separate /boot)
+# Chroot (bind mounts, /boot, DNS)
 # ---------------------------------------------------------------------------
 
 # Prints the partition of the AFFECTED disk that an fstab spec names, or
@@ -520,7 +524,7 @@ EOF
         mount "$dev" "$SYSROOT$mp" >> "$LOGFILE" 2>&1
     fi
     if mountpoint -q "$SYSROOT$mp"; then
-        SELINUX_MOUNTS="${mp#/}${SELINUX_MOUNTS:+ $SELINUX_MOUNTS}"
+        SELINUX_MOUNTS="$SELINUX_MOUNTS ${mp#/}"
         log "Mounted $dev ($spec) at $SYSROOT$mp"
         return 0
     fi
@@ -528,14 +532,22 @@ EOF
     return 1
 }
 
-# Enters the chroot and mounts a separate /boot and /boot/efi. The argument
-# goes to chroot_enter: --no-dns when nothing is downloaded. Does nothing
-# when the chroot is already set up. Returns 1 when a separate /boot cannot
-# be mounted: the boot entries would be edited on the empty mount point
-# otherwise.
+# Bind-mounts /dev, /proc, /sys and /run of the rescue system into the
+# target (those not mounted yet) and mounts a separate /boot and /boot/efi.
+# Returns 1 when a separate /boot cannot be mounted: the boot entries would
+# be edited on the empty mount point otherwise.
 selinux_prepare_chroot() {
+    local d
     if [ "$SELINUX_CHROOT_READY" != "1" ]; then
-        chroot_enter "$@" || return 1
+        for d in dev proc sys run; do
+            [ -d "$SYSROOT/$d" ] || continue
+            mountpoint -q "$SYSROOT/$d" && continue
+            if mount -o bind "/$d" "$SYSROOT/$d" 2>/dev/null; then
+                SELINUX_MOUNTS="$SELINUX_MOUNTS $d"
+            else
+                log "Could not bind-mount /$d into $SYSROOT"
+            fi
+        done
         SELINUX_CHROOT_READY=1
         SELINUX_BOOT_MOUNTED=0
         if selinux_mount_target /boot; then
@@ -548,18 +560,60 @@ selinux_prepare_chroot() {
     [ "$SELINUX_BOOT_MOUNTED" = "1" ]
 }
 
-# Undoes selinux_prepare_chroot: unmounts what this script mounted, then
-# leaves the chroot (bind mounts and the target's resolv.conf).
+# Unmounts what selinux_prepare_chroot mounted, in reverse order.
 selinux_release_chroot() {
-    local d
+    local d rev=""
     for d in $SELINUX_MOUNTS; do
+        rev="$d $rev"
+    done
+    for d in $rev; do
         umount "$SYSROOT/$d" 2>/dev/null || umount -l "$SYSROOT/$d" 2>/dev/null \
             || log "Could not unmount $SYSROOT/$d"
     done
     SELINUX_MOUNTS=""
     SELINUX_CHROOT_READY=0
     SELINUX_BOOT_MOUNTED=0
-    chroot_leave
+}
+
+# Lends the rescue system's DNS settings to the chroot. A regular target
+# resolv.conf is backed up and written through; a symlink (often into /run,
+# which now shows the RESCUE system's /run) is moved aside. Sets
+# SELINUX_RESOLV_SAVED to file, link or absent for selinux_restore_resolv.
+selinux_use_host_resolv() {
+    local target="$SYSROOT/etc/resolv.conf"
+    SELINUX_RESOLV_SAVED=""
+    [ -s "$SELINUX_HOST_RESOLV" ] || { log "The rescue system has no $SELINUX_HOST_RESOLV"; return 1; }
+    if [ -L "$target" ]; then
+        mv "$target" "$target.gce-rescue-orig" || return 1
+        SELINUX_RESOLV_SAVED=link
+        cat "$SELINUX_HOST_RESOLV" > "$target"
+    elif [ -e "$target" ]; then
+        selinux_backup_file "$target" || return 1
+        SELINUX_RESOLV_SAVED=file
+        cat "$SELINUX_HOST_RESOLV" > "$target"
+    else
+        SELINUX_RESOLV_SAVED=absent
+        cat "$SELINUX_HOST_RESOLV" > "$target"
+    fi
+    log "Using the rescue system's DNS settings inside the chroot"
+}
+
+# Puts the target's resolv.conf back (no-op when it was not replaced).
+selinux_restore_resolv() {
+    local target="$SYSROOT/etc/resolv.conf"
+    case "$SELINUX_RESOLV_SAVED" in
+        link)
+            rm -f "$target"
+            mv "$target.gce-rescue-orig" "$target" ;;
+        file)
+            selinux_restore_file "$target" \
+                && rm -f "$SYSROOT$SELINUX_BACKUP_DIR/$(selinux_backup_name "$target")" ;;
+        absent)
+            rm -f "$target" ;;
+        *) return 0 ;;
+    esac
+    SELINUX_RESOLV_SAVED=""
+    log "Restored the target's /etc/resolv.conf"
 }
 
 # Reinstalls the binary policy of type $1 with the target's package
@@ -576,6 +630,7 @@ selinux_reinstall_policy() {
     }
     # The package manager does not need /boot; only the bind mounts matter.
     selinux_prepare_chroot || log "Continuing without the separate /boot"
+    selinux_use_host_resolv || log "Continuing without DNS settings for the chroot"
     log "Reinstalling $pkg with $SELINUX_PM inside the target (up to $SELINUX_PKG_TIMEOUT s per attempt)"
     if [ "$SELINUX_PM" = "apt-get" ]; then
         selinux_chroot_run "$SELINUX_PKG_TIMEOUT" apt-get update
@@ -601,6 +656,7 @@ selinux_reinstall_policy() {
         log "'$cmd' did not restore the $ptype policy (exit status $rc)"
         [ "$rc" = "124" ] && break
     done
+    selinux_restore_resolv
     return "$ok"
 }
 
@@ -697,6 +753,7 @@ selinux_schedule_relabel() {
 # chroot mounts and DNS settings, then drop the backup directories when
 # nothing was backed up (/var/backups itself only when this run created it).
 selinux_finish() {
+    selinux_restore_resolv
     selinux_release_chroot
     rm -f "$SYSROOT$SELINUX_BACKUP_DIR"/config.tmp \
         "$SYSROOT$SELINUX_BACKUP_DIR"/cmdline.tmp 2>/dev/null

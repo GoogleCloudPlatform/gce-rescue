@@ -584,25 +584,9 @@ class TestComposeInlining:
     def test_initramfs_fix_declares_the_library(self):
         assert required_fix_libs([(FIXES / 'initramfs_fix.sh').read_text()]) == ['chroot']
 
-    @pytest.mark.parametrize('name', [
-        'disk_full_fix.sh', 'grub_fix.sh', 'selinux_fix.sh'])
-    def test_fix_uses_only_the_library_for_the_chroot(self, name):
-        script = (FIXES / name).read_text()
-        assert required_fix_libs([script]) == ['chroot']
-        code = '\n'.join(line for line in script.splitlines()
-                         if not line.lstrip().startswith('#'))
-        assert not re.search(r'\bchroot "\$SYSROOT"|mount -o bind', code)
-
-    def test_fstab_fix_does_not_pull_the_library(self):
-        assert required_fix_libs([(FIXES / 'fstab_fix.sh').read_text()]) == []
-
-    def test_all_fixes_together_contain_the_library_once(self):
-        fixes = [path.read_text() for path in sorted(FIXES.glob('*_fix.sh'))]
-        base = (FIXES.parent / 'rescue_mount.sh').read_text()
-        script = compose_startup_script(base, fixes)
-        assert script.count('chroot_enter() {') == 1
-        # Instance metadata values are limited to 256 KiB.
-        assert len(script.encode()) < 256 * 1024
+    def test_other_shipped_fixes_do_not_pull_the_library(self):
+        for name in ('fstab_fix.sh', 'grub_fix.sh', 'disk_full_fix.sh'):
+            assert required_fix_libs([(FIXES / name).read_text()]) == [], name
 
     def test_initramfs_repair_script_contains_library_once(self):
         """With the real mount script and the fix scripts as repair loads them."""

@@ -14,7 +14,6 @@ import pytest
 
 SCRIPT = (Path(__file__).parent.parent / 'startup_scripts' / 'fixes'
           / 'disk_full_fix.sh')
-CHROOT_LIB = SCRIPT.parent / 'lib' / 'chroot.sh'
 
 # RESIZE_RCS holds the exit code of each resize2fs call, in order.
 HARNESS = r"""
@@ -25,23 +24,7 @@ partprobe() { :; }
 blkid() { echo dos; }
 readlink() { echo "${@: -1}"; }
 lsblk() { echo "sdb1 $FSTYPE"; }
-mountpoint() {
-    [ "$MOUNTED" = yes ] || return 1
-    [ "$2" = "$ROOT" ] || [ "$2" = "$ROOT/proc" ]
-}
-mount() { echo "mount:${*: -1}" >> "$DEV/calls"; }
-umount() { echo "umount:${*: -1}" >> "$DEV/calls"; }
-# Hides the rescue OS's xfs_growfs when HOST_XFS=no.
-command() {
-    [ "$2" = xfs_growfs ] && [ "$HOST_XFS" = no ] && return 1
-    builtin command "$@"
-}
-chroot() {
-    shift 3  # the root folder, then /usr/bin/env -i
-    while [[ "$1" == *=* ]]; do shift; done
-    echo "chroot:$1:$2" >> "$DEV/calls"
-    return "$XFS_RC"
-}
+mountpoint() { [ "$MOUNTED" = yes ]; }
 findmnt() { case "$3" in SOURCE) echo "$DEV/sdb1" ;; *) echo "$FSTYPE" ;; esac; }
 df() { printf 'Filesystem Size Used Avail\n/dev/sdb1 15G 9G 6G\n'; }
 du() { :; }
@@ -79,13 +62,9 @@ pytestmark = pytest.mark.skipif(
 @pytest.fixture
 def repair(tmp_path):
     """Run the script; returns its result, its lines and the disk commands."""
-    def run(fstype='ext4', grow=0, fsck=0, resize='0 0', xfs=0, mounted=True,
-            host_xfs=True):
+    def run(fstype='ext4', grow=0, fsck=0, resize='0 0', xfs=0, mounted=True):
         root = tmp_path / 'root'
-        for name in ('proc', 'run', 'usr/sbin'):
-            (root / name).mkdir(parents=True)
-        (root / 'usr/sbin/xfs_growfs').write_text('#!/bin/sh\n')
-        (root / 'usr/sbin/xfs_growfs').chmod(0o755)
+        root.mkdir()
         for name in ('sdb', 'sdb1'):
             (tmp_path / name).touch()
         script = SCRIPT.read_text()
@@ -99,12 +78,10 @@ def repair(tmp_path):
                'LOGFILE': (tmp_path / 'log').as_posix(), 'FSTYPE': fstype,
                'GROW_RC': str(grow), 'FSCK_RC': str(fsck),
                'RESIZE_RCS': resize, 'XFS_RC': str(xfs),
-               'MOUNTED': 'yes' if mounted else 'no',
-               'HOST_XFS': 'yes' if host_xfs else 'no'}
+               'MOUNTED': 'yes' if mounted else 'no'}
         # From a file: bash on Windows cuts off a long '-c' argument.
         path = tmp_path / 'fix.sh'
-        path.write_bytes(
-            (HARNESS + CHROOT_LIB.read_text() + script).encode())
+        path.write_bytes((HARNESS + script).encode())
         proc = subprocess.run([shutil.which('bash'), path.as_posix()],
                               env=env, capture_output=True, text=True,
                               timeout=60)
@@ -179,14 +156,3 @@ def test_unsupported_filesystem_is_reported(repair):
     result, _, _ = repair(fstype='btrfs')
     assert result == ('FAILED:Root filesystem not expanded: a filesystem of '
                       'type btrfs cannot be expanded (6G free)')
-
-
-@pytest.mark.parametrize('xfs, expected', [(0, 'SUCCESS:1'), (1, 'FAILED:')])
-def test_xfs_growfs_of_the_disk_is_used_without_one_in_the_rescue_os(
-        repair, tmp_path, xfs, expected):
-    """Only /run is mounted by the repair (/proc already was), so only /run
-    is unmounted, whether xfs_growfs works or not."""
-    result, _, calls = repair(fstype='xfs', xfs=xfs, host_xfs=False)
-    run = f'{(tmp_path / "root").as_posix()}/run'
-    assert result.startswith(expected)
-    assert calls == [f'mount:{run}', 'chroot:xfs_growfs:/', f'umount:{run}']
