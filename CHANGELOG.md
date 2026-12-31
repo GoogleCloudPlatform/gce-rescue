@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `repair`: a missing, empty or invalid `/etc/machine-id` is regenerated with `systemd-machine-id-setup`, and `/var/lib/dbus/machine-id`, if present, is linked to it. A valid machine ID is never changed; replaced files are kept in `/var/backups/gce-rescue/`. `diagnose` also recognizes the messages of systemd for a missing file (#175)
 - `diagnose`: report that a debug kernel booted, with the `grubby` command that sets the normal kernel as default, and that `grubenv` is missing on the EFI partition, which makes GRUB ignore the saved default kernel. Both are warnings; the missing `grubenv` is only shown next to another finding, and `repair` does not reinstall GRUB for it. The initramfs guidance now says to check which kernel booted before rebuilding anything (#235)
 
+### Changed
+- `repair`: the SELinux, GRUB and disk-full repairs use the shared chroot helper, as the initramfs repair does. The commands inside the affected system are the same. The GRUB repair now unmounts the bind mounts, `/boot` and EFI partitions it mounted when it finishes; before, they stayed mounted. Its commands, and an `xfs_growfs` taken from the affected disk, now run with the fixed `PATH` and C locale of the helper (#273)
+
 ### Fixed
 - `rescue`: the Linux mount script mounts the partition that has `/etc` and `/usr`, not the first ext or XFS one, and fails when none does, for example with root on LVM. Before, a disk with `/boot` first had `/boot` mounted and reported success (#314)
 - `repair`: wait for a boot completion marker before reporting a normal boot. If the latest boot has not completed within the wait budget, report it as unconfirmed (#318).
