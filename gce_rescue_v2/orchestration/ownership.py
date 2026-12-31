@@ -33,7 +33,8 @@ from typing import Any, Callable, Dict, List, Optional, Set
 
 from ..utils.snapshots import find_safety_snapshots
 
-# Rescue disks are named rescue-disk-<unix time> (see RescueOrchestrator).
+# Rescue disks are named rescue-disk-<unix time><6 random digits>, without the
+# random digits up to version 2.8.0 (see RescueOrchestrator).
 # \Z, not $: $ would also accept a trailing newline.
 RESCUE_DISK_NAME = re.compile(r'^rescue-disk-[0-9]+\Z')
 

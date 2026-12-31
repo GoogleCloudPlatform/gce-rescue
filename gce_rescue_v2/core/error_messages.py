@@ -21,6 +21,7 @@ Provides user-friendly error messages with:
 - Actionable steps to resolve
 """
 
+import re
 from typing import Optional
 
 from ..utils.colors import error_prefix
@@ -233,6 +234,19 @@ DISK_CREATE_FAILED = ErrorSuggestion(
         "gcloud compute disks list --project={project} --filter='name~rescue'",
         "gcloud compute project-info describe --project={project} --format='value(quotas)'",
         "gcloud compute images list --project={project} --filter='family=debian-12'",
+    ]
+)
+
+DISK_NAME_EXISTS = ErrorSuggestion(
+    message="Failed to create disk: a disk with this name already exists",
+    causes=[
+        "Something else created a disk with this name in the zone",
+    ],
+    suggestions=[
+        "Run the command again: every new rescue uses another disk name",
+    ],
+    commands=[
+        "gcloud compute disks describe {disk_name} --zone={zone} --project={project}",
     ]
 )
 
@@ -477,6 +491,10 @@ def get_error_suggestion(error_msg: str, operation: str = None) -> Optional[Erro
     """
     error_lower = error_msg.lower()
 
+    # Disk name taken
+    if operation == 'create_disk' and 'already exists' in error_lower:
+        return DISK_NAME_EXISTS
+
     # Org-policy image restriction (check before generic permission/403 errors,
     # which a trustedImageProjects violation can otherwise be mistaken for).
     if 'trustedimageprojects' in error_lower or 'trusted image' in error_lower:
@@ -491,7 +509,7 @@ def get_error_suggestion(error_msg: str, operation: str = None) -> Optional[Erro
         return INSUFFICIENT_SCOPES
 
     # Permission errors
-    if 'permission' in error_lower or 'forbidden' in error_lower or '403' in error_lower:
+    if 'permission' in error_lower or 'forbidden' in error_lower or re.search(r'\b403\b', error_lower):
         return PERMISSION_DENIED
 
     # Authentication errors
@@ -514,7 +532,7 @@ def get_error_suggestion(error_msg: str, operation: str = None) -> Optional[Erro
         return DISK_RESIZE_RATE_LIMITED
 
     # Not found errors
-    if 'not found' in error_lower or '404' in error_lower:
+    if 'not found' in error_lower or re.search(r'\b404\b', error_lower):
         if operation and 'disk' in operation:
             return DISK_CREATE_FAILED
         return VM_NOT_FOUND

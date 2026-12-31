@@ -689,12 +689,10 @@ class RescueOrchestrator:
             # Generate rescue disk name if not resuming
             new_rescue_disk = not self._resume_from_step or not self.rescue_disk_name
             if new_rescue_disk:
-                rescue_disk_name = f"rescue-disk-{int(time.time())}"
-                if self._disk_exists(rescue_disk_name):
-                    # Another rescue in this zone started in the same second,
-                    # or someone created a disk with this name. Never reuse it.
-                    rescue_disk_name = (f"rescue-disk-{int(time.time())}"
-                                        f"{secrets.randbelow(10**6):06d}")
+                # The random digits keep rescues that start in the same second
+                # apart. Only digits: see RESCUE_DISK_NAME in ownership.
+                rescue_disk_name = (f"rescue-disk-{int(time.time())}"
+                                    f"{secrets.randbelow(10**6):06d}")
                 self.rescue_disk_name = rescue_disk_name
             else:
                 rescue_disk_name = self.rescue_disk_name
