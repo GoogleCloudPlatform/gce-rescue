@@ -1014,20 +1014,17 @@ class TestMetadataRecords:
 
 
 class TestFreshRescueDisk:
-    def test_new_rescue_never_reuses_an_existing_disk(self, stub_rescue, monkeypatch):
-        # A disk with the generated name was not made by this run (another
-        # rescue in the same second, or a disk someone created in advance).
+    def test_name_is_unique_and_recognized(self, stub_rescue, monkeypatch):
         attached = _record_attach(monkeypatch)
-        taken = []
-        monkeypatch.setattr(
-            RescueOrchestrator, '_disk_exists',
-            lambda self, n: n.count('-') == 2 and len(n) == len('rescue-disk-') + 10
-            and not taken.append(n))
-        orch = test_rescue._make_orch()
+        monkeypatch.setattr('time.time', lambda: 1763370950.0)
+        for digits in (7, 123456):
+            monkeypatch.setattr('secrets.randbelow', lambda n, d=digits: d)
+            assert test_rescue._make_orch().execute() is True
 
-        assert orch.execute() is True
-        assert taken and attached[0] != taken[0]
-        assert RESCUE_DISK_NAME.match(attached[0])
+        names = [n for n in attached if n.startswith('rescue-disk-')]
+        assert names == ['rescue-disk-1763370950000007',
+                         'rescue-disk-1763370950123456']
+        assert all(RESCUE_DISK_NAME.match(n) for n in names)
 
 
 class TestRollbackReportsFailedOperations:

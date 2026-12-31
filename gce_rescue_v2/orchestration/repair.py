@@ -57,6 +57,7 @@ from ..operations import (
     StopVMOperation,
 )
 from ..utils.colors import green, red
+from ..utils.command_result import PREFLIGHT, current_result
 from ..utils.snapshots import find_safety_snapshots
 from ..utils.os_detection import detect_boot_mode, detect_os_flavor
 # Composition helpers shared with the rescue orchestrator (re-exported here
@@ -353,6 +354,11 @@ class RepairOrchestrator:
         if self.logger:
             self.logger.error(message)
 
+    def _log_failure(self, message: str, step: Optional[str] = None):
+        """Log the reason why the command fails, and keep it for the result."""
+        self._log_error(message)
+        current_result().record_error(message, step)
+
     def _ua(self, step: str) -> str:
         """Build User-Agent string for the given step."""
         return build_user_agent(
@@ -437,7 +443,7 @@ class RepairOrchestrator:
             try:
                 extract_premount_blocks(strip_shebang(self.config.fix_script))
             except ValueError as e:
-                self._log_error(f"Invalid --fix-script: {e}")
+                self._log_failure(f"Invalid --fix-script: {e}", PREFLIGHT)
                 return False
 
         # Verify fix scripts exist for all supported categories
@@ -445,10 +451,11 @@ class RepairOrchestrator:
         for cat in SUPPORTED_FIX_CATEGORIES:
             script_path = fixes_dir / CATEGORY_FIX_SCRIPTS.get(cat, f'{cat}_fix.sh')
             if not script_path.exists():
-                self._log_error(
+                self._log_failure(
                     f"Fix script missing for category '{cat}': {script_path}\n"
                     f"The repair tool may not be installed correctly. "
-                    f"Try reinstalling: pip install --force-reinstall ."
+                    f"Try reinstalling: pip install --force-reinstall .",
+                    PREFLIGHT
                 )
                 return False
 
@@ -481,7 +488,7 @@ class RepairOrchestrator:
         )
 
         if not result.success:
-            self._log_error(f"Diagnosis failed: {result.message}")
+            self._log_failure(f"Diagnosis failed: {result.message}", result.operation_name)
             return None
 
         diagnosis = result.rollback_data
@@ -1138,6 +1145,7 @@ class RepairOrchestrator:
             )
             # Skip validation (already done)
             if not rescue.execute():
+                current_result().record_step_failure(rescue)
                 self._finish_progress(False)
                 self._log_error("Rescue phase failed. Check logs for details.")
                 return {
@@ -1200,18 +1208,20 @@ class RepairOrchestrator:
                 details = (vr.details if vr else None) or {}
                 mount_error = details.get('console_error')
                 if mount_error:
-                    self._log_error(
-                        f"The affected disk was not mounted: {mount_error}"
+                    self._log_failure(
+                        f"The affected disk was not mounted: {mount_error}",
+                        "Verify Startup"
                     )
                 elif details.get('timed_out'):
                     secs = details.get('timeout_seconds')
-                    self._log_error(
+                    self._log_failure(
                         f"Startup verification timed out after {secs}s. "
-                        "The disk may not have mounted."
+                        "The disk may not have mounted.", "Verify Startup"
                     )
                 else:
-                    self._log_error(
-                        "Startup script did not complete. The disk may not have mounted."
+                    self._log_failure(
+                        "Startup script did not complete. The disk may not have mounted.",
+                        "Verify Startup"
                     )
                 # Fix scripts emit LINE/RESULT markers before the completion
                 # marker, so anything already parsed explains WHY the mount
@@ -1268,6 +1278,7 @@ class RepairOrchestrator:
                 interrupt_hint=self._restore_interrupt_hint()
             )
             if not restore.execute():
+                current_result().record_step_failure(restore)
                 self._finish_progress(False)
                 self._log_error("Restore phase failed.")
                 self._log_error(
@@ -1538,6 +1549,7 @@ class RepairOrchestrator:
                 interrupt_hint=self._restore_interrupt_hint()
             )
             if not restore.execute():
+                current_result().record_step_failure(restore)
                 self._finish_progress(False)
                 self._log_error("Restore phase failed.")
                 self._log_error(
@@ -2259,6 +2271,8 @@ class RepairOrchestrator:
         When phase completes:
           Rescue:  Stopping VM -> Creating snapshot -> Creating rescue disk  done.
         """
+        # The stream of the command: it can outlive the redirect in main().
+        stdout = sys.stdout
         dots = ['.  ', '.. ', '...']
         idx = 0
 
@@ -2287,8 +2301,8 @@ class RepairOrchestrator:
             else:
                 line = f"\r{prefix} {dots[idx]}"
 
-            sys.stdout.write(f"{line:<120}")
-            sys.stdout.flush()
+            stdout.write(f"{line:<120}")
+            stdout.flush()
             idx = (idx + 1) % len(dots)
             time.sleep(0.4)
 

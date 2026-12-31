@@ -21,10 +21,11 @@ from ..core.fix_catalog import (
 )
 from ..core.machine_types import in_place_change_blocker
 from ..utils.colors import error_prefix, warning_prefix, clear_lines, green, bold
+from ..utils.command_result import PREFLIGHT, current_result
 from ..utils.logger import setup_logging
 from ..utils.safe_text import safe_text
 from ..orchestration.checkpoint import CheckpointManager
-from .output import _Spinner, _format_duration
+from .output import _Spinner, _format_duration, print_error
 from .preflight import (
     get_gcloud_config, _create_tracked_client, _parse_api_error,
     check_local_ssd_quiet_gate,
@@ -46,6 +47,10 @@ FIX_LABELS = {
     'grub': 'Fix GRUB',
     'windows_boot_manager': 'Repair Windows BCD',
 }
+
+
+# Reason in the result document when a full disk was found but not resized.
+DISK_FULL_SKIPPED = "The boot disk is full and was not resized."
 
 
 def _get_boot_disk_size_gb(
@@ -101,6 +106,7 @@ def _prompt_disk_resize_gb(
             lines_printed += 1
         except (KeyboardInterrupt, EOFError):
             print("\nAborted.")
+            current_result().record_aborted()
             return None, lines_printed
 
         if raw in ('', 'y', 'yes'):
@@ -198,6 +204,36 @@ def _show_backup_snapshot(result: Dict[str, Any], indent: str = '',
         print(f"{indent}Backup snapshot: {result['snapshot_name']}", file=file)
 
 
+def _record_repair(result: Dict[str, Any], fix_lines: List[str],
+                   error: Optional[str]) -> None:
+    """Keep the outcome of a repair for the result document.
+
+    A run can do two repairs (boot files, then the machine type): the second
+    one adds to the first.
+    """
+    current = current_result()
+    current.status = 'RUNNING'
+    fields = current.fields
+    boot_errors = [safe_text(e) for e in result.get('boot_errors_after', [])]
+    fields.update({
+        'repairStatus': result.get('status', 'unknown'),
+        'fixes': fields.get('fixes', []) + fix_lines,
+        'fixedCount': fields.get('fixedCount', 0) + result.get('fixed_count', 0),
+        'bootVerified': result.get('boot_verified'),
+        'bootErrors': boot_errors,
+        'snapshotName': (result.get('snapshot_name')
+                         or fields.get('snapshotName')),
+    })
+    if result.get('snapshot_warning'):
+        fields['snapshotWarning'] = result['snapshot_warning']
+    # Only used when the command fails; the failed step was recorded first.
+    if error:
+        current.record_error(error, 'Repair')
+    elif result.get('boot_verified') is False:
+        current.record_error("VM may still have boot issues: "
+                             + '; '.join(boot_errors), 'Boot Verification')
+
+
 def _show_repair_results(result: Dict[str, Any], vm_name: str,
                          zone: str = '', project: str = '') -> int:
     """Display repair results and return exit code."""
@@ -212,6 +248,7 @@ def _show_repair_results(result: Dict[str, Any], vm_name: str,
                                        project)
     if error is not None:
         error = safe_text(error)
+    _record_repair(result, fix_lines, error)
     snapshot_name = result.get('snapshot_name')
     duration = result.get('duration_seconds', 0)
 
@@ -283,7 +320,7 @@ def _show_repair_results(result: Dict[str, Any], vm_name: str,
 
     elif status == 'mount_failed':
         print("", file=sys.stderr)
-        print(f"{error_prefix()} {error}", file=sys.stderr)
+        print_error(error)
         print("", file=sys.stderr)
         _show_backup_snapshot(result, file=sys.stderr)
         print("VM is in rescue mode for manual investigation.", file=sys.stderr)
@@ -305,7 +342,7 @@ def _show_repair_results(result: Dict[str, Any], vm_name: str,
         # could not be confirmed complete, and restoring stops the VM -
         # which would interrupt a still-running fsck/rebuild mid-write.
         print("", file=sys.stderr)
-        print(f"{error_prefix()} {error}", file=sys.stderr)
+        print_error(error)
         print("", file=sys.stderr)
         print("The VM was left in rescue mode; nothing was restored.",
               file=sys.stderr)
@@ -335,13 +372,13 @@ def _show_repair_results(result: Dict[str, Any], vm_name: str,
 
     elif status == 'rescue_failed':
         print("", file=sys.stderr)
-        print(f"{error_prefix()} {error}", file=sys.stderr)
+        print_error(error)
         _show_backup_snapshot(result, file=sys.stderr)
         return 1
 
     elif status == 'restore_failed':
         print("", file=sys.stderr)
-        print(f"{error_prefix()} Restore failed after repair.", file=sys.stderr)
+        print_error("Restore failed after repair.")
         if fix_lines:
             print("Repair did complete:", file=sys.stderr)
             for line in fix_lines:
@@ -444,9 +481,11 @@ def _run_custom_fix_script(args: argparse.Namespace, orchestrator,
             response = input("  Proceed? [y/N]: ").strip().lower()
         except (KeyboardInterrupt, EOFError):
             print("\nAborted.")
+            current_result().record_aborted()
             return 1
         if response not in ('y', 'yes'):
             print("\nAborted by user.")
+            current_result().record_aborted()
             return 0
 
         # Clear the confirmation block (+1 for the prompt line); the concise
@@ -530,8 +569,8 @@ def _prepare_oom_repair(args: argparse.Namespace, orchestrator,
         (oom, exit_code). oom is None when the repair does not apply;
         otherwise a dict with 'current', 'proposed', 'machine_types',
         'target' (None until the interactive prompt) and 'skipped'
-        (--quiet without --machine-type). exit_code is set when the
-        command must stop here.
+        (--quiet without --machine-type, or a failed lookup; 'skip_reason'
+        says which). exit_code is set when the command must stop here.
     """
     has_oom = any(err.get('category') == 'oom'
                   for err in diagnosis.get('boot_errors', []))
@@ -548,6 +587,9 @@ def _prepare_oom_repair(args: argparse.Namespace, orchestrator,
         if blocker:
             print(f"  {warning_prefix()} [OOM] machine type not changed: "
                   f"{blocker}.")
+            if not has_other_fixes:
+                current_result().record_error(
+                    f"Machine type not changed: {blocker}.", 'Repair')
             return None, None
         missing = orchestrator.missing_machine_type_permission()
         if missing:
@@ -567,10 +609,10 @@ def _prepare_oom_repair(args: argparse.Namespace, orchestrator,
 
     if oom is None:
         if not has_other_fixes:
-            print(f"{error_prefix()} {message}", file=sys.stderr)
+            print_error(message)
             return None, 1
         print(f"  {warning_prefix()} {message}")
-        return {'target': None, 'skipped': True}, None
+        return {'target': None, 'skipped': True, 'skip_reason': message}, None
 
     oom.update(target=None, skipped=False)
 
@@ -578,7 +620,7 @@ def _prepare_oom_repair(args: argparse.Namespace, orchestrator,
         error, warning = _check_machine_type(oom, config.machine_type,
                                              args.zone, project)
         if error:
-            print(f"{error_prefix()} {error}", file=sys.stderr)
+            print_error(error)
             return None, 1
         if warning:
             print(f"  {warning_prefix()} {warning}")
@@ -596,7 +638,10 @@ def _prepare_oom_repair(args: argparse.Namespace, orchestrator,
         print(f"    $ gce-rescue repair {args.instance_name} "
               f"--zone={args.zone} --project={project} "
               f"--quiet --machine-type={proposed}")
+        oom['skip_reason'] = ("Skipped the out-of-memory repair: with --quiet "
+                              "it needs --machine-type.")
         if not has_other_fixes:
+            current_result().record_error(oom['skip_reason'], 'Repair')
             return oom, 1
     return oom, None
 
@@ -645,6 +690,7 @@ def _prompt_machine_type(oom: Dict[str, Any], orchestrator, zone: str,
             lines_printed += 1
         except (KeyboardInterrupt, EOFError):
             print("\nAborted.")
+            current_result().record_aborted()
             return None, lines_printed
 
         if raw in ('n', 'no'):
@@ -674,6 +720,11 @@ def _show_machine_type_results(result: Dict[str, Any], vm_name: str,
                                zone: str = '', project: str = '') -> int:
     """Display the oom machine type repair result and return exit code."""
     new_type = result.get('new_machine_type')
+    _record_repair(result, result.get('fix_lines', []), result.get('error'))
+    current_result().fields.update({
+        'previousMachineType': result.get('previous_machine_type'),
+        'newMachineType': new_type,
+    })
     if result.get('status') == 'success':
         print("")
         print("Repair results:")
@@ -777,6 +828,7 @@ def _run_oom_only_repair(args: argparse.Namespace, orchestrator,
             if not target:
                 print("")
                 print("  Skipped machine type change.")
+                current_result().record_aborted()
                 return 0
             oom['target'] = target
 
@@ -806,9 +858,11 @@ def _run_oom_only_repair(args: argparse.Namespace, orchestrator,
             response = input("  Proceed? [y/N]: ").strip().lower()
         except (KeyboardInterrupt, EOFError):
             print("\nAborted.")
+            current_result().record_aborted()
             return 1
         if response not in ('y', 'yes'):
             print("\nAborted by user.")
+            current_result().record_aborted()
             return 0
         clear_lines(total_printed_lines + 1)
     else:
@@ -854,6 +908,10 @@ def _finish_machine_type_change(args: argparse.Namespace, vm_status: str,
         print("Or start it as it is:", file=sys.stderr)
         print(f"  $ gcloud compute instances start {args.instance_name} "
               f"--zone={args.zone} --project={project}", file=sys.stderr)
+        current_result().record_error(
+            f"An earlier run was interrupted while it changed the machine "
+            f"type from {previous} to {new}. The instance is stopped.",
+            PREFLIGHT)
         return 1
     if not args.quiet:
         try:
@@ -861,11 +919,13 @@ def _finish_machine_type_change(args: argparse.Namespace, vm_status: str,
                              "[y/N]: ").strip().lower()
         except (KeyboardInterrupt, EOFError):
             print("\nAborted.")
+            current_result().record_aborted()
             return 1
         if response not in ('y', 'yes'):
             print("Nothing was changed. Start the instance as it is:")
             print(f"  $ gcloud compute instances start {args.instance_name} "
                   f"--zone={args.zone} --project={project}")
+            current_result().record_aborted()
             return 1
         print("")
     result = orchestrator.execute_machine_type_change(
@@ -884,6 +944,9 @@ def _run_oom_after_repair(result: Dict[str, Any], args: argparse.Namespace,
     """
     if result.get('status') not in ('success', 'no_issues'):
         print("", file=sys.stderr)
+        current_result().record_error(
+            "Machine type not changed because the repair before it did not "
+            "complete.", 'Repair')
         print(f"{warning_prefix()} [OOM] machine type change not attempted "
               f"because the repair above did not complete. Once the VM "
               f"boots, change it with:", file=sys.stderr)
@@ -925,7 +988,7 @@ def _rescue_image_unusable(args: argparse.Namespace, compute, vm,
         instance_name=args.instance_name, zone=args.zone,
     )
     if policy_err:
-        print(f"{error_prefix()} {policy_err}", file=sys.stderr)
+        print_error(policy_err)
         return True
     firmware_err = _preflight.check_rescue_image_firmware(
         compute, vm, project, args.zone, args.instance_name,
@@ -933,7 +996,7 @@ def _rescue_image_unusable(args: argparse.Namespace, compute, vm,
         rescue_image_url=getattr(args, 'rescue_image', None),
     )
     if firmware_err:
-        print(f"{error_prefix()} {firmware_err}", file=sys.stderr)
+        print_error(firmware_err)
         return True
     return False
 
@@ -961,9 +1024,9 @@ def _show_unknown_boot(diagnosis: Dict[str, Any], args: argparse.Namespace,
                        project: str) -> None:
     """Say that the latest boot neither finished nor failed in time."""
     location = f"{args.instance_name} --zone={args.zone} --project={project}"
-    print(f"{error_prefix()} The latest boot of instance "
-          f"[{args.instance_name}] neither finished nor showed an error. "
-          "Nothing was changed.", file=sys.stderr)
+    print_error(f"The latest boot of instance [{args.instance_name}] neither"
+                " finished nor showed an error. Nothing was changed.",
+                'Diagnose VM')
     _show_earlier_errors(diagnosis, sys.stderr)
     print("", file=sys.stderr)
     print("Run repair again in a few minutes:", file=sys.stderr)
@@ -989,7 +1052,7 @@ def handle_repair(args: argparse.Namespace) -> int:
     project = args.project or get_gcloud_config('core/project')
 
     if not project:
-        print(f"{error_prefix()} No project specified.", file=sys.stderr)
+        print_error("No project specified.")
         print("", file=sys.stderr)
         print("Please specify a project using one of these methods:", file=sys.stderr)
         print("  1. --project=PROJECT_ID flag", file=sys.stderr)
@@ -1002,8 +1065,9 @@ def handle_repair(args: argparse.Namespace) -> int:
         auth = AuthManager()
         compute, project = auth.get_client(project)
     except Exception as e:
-        print(f"{error_prefix()} Authentication failed: {e}", file=sys.stderr)
+        print_error(f"Authentication failed: {e}", 'Authentication')
         return 1
+    current_result().fields['project'] = project
 
     # Setup logging
     debug = args.verbosity == 'debug'
@@ -1053,8 +1117,8 @@ def handle_repair(args: argparse.Namespace) -> int:
         logger.debug(f"Could not fetch VM info: {e}")
         # Nothing below can be decided without the VM: not its saved
         # progress, its Local SSDs or whether it is in rescue mode.
-        print(f"{error_prefix()} " + _parse_api_error(
-            e, args.instance_name, args.zone, project), file=sys.stderr)
+        print_error(_parse_api_error(
+            e, args.instance_name, args.zone, project))
         return 1
 
     if not debug:
@@ -1084,7 +1148,7 @@ def handle_repair(args: argparse.Namespace) -> int:
                 session_id=session_id, command='repair', mode=mode,
             )
             if err:
-                print(f"{error_prefix()} {err}", file=sys.stderr)
+                print_error(err)
                 return 1
             orchestrator.config.custom_rescue_image_size_gb = size_gb
 
@@ -1096,7 +1160,7 @@ def handle_repair(args: argparse.Namespace) -> int:
             args.quiet, getattr(args, 'force', False), project,
         )
         if ssd_err:
-            print(f"{error_prefix()} {ssd_err}", file=sys.stderr)
+            print_error(ssd_err)
             return 1
         if local_ssds:
             # Stopping the VM destroys Local SSD data; force the discard so the
@@ -1161,11 +1225,13 @@ def handle_repair(args: argparse.Namespace) -> int:
                                 )
                             return 0 if success else 1
                         elif response == '2':
+                            current_result().record_aborted()
                             return 0
                         else:
                             print("Please enter 1 or 2.")
                     except (KeyboardInterrupt, EOFError):
                         print("\nAborted.")
+                        current_result().record_aborted()
                         return 1
 
         change = interrupted_machine_type_change(vm)
@@ -1183,8 +1249,7 @@ def handle_repair(args: argparse.Namespace) -> int:
 
         # If not in rescue mode, must be RUNNING
         if not in_rescue and vm_status != 'RUNNING':
-            print(f"{error_prefix()} Instance [{args.instance_name}] is {vm_status}.",
-                  file=sys.stderr)
+            print_error(f"Instance [{args.instance_name}] is {vm_status}.")
             print("", file=sys.stderr)
             print("Repair requires the VM to be running for serial console diagnosis.",
                   file=sys.stderr)
@@ -1203,6 +1268,9 @@ def handle_repair(args: argparse.Namespace) -> int:
                 print(f"  $ gce-rescue repair {args.instance_name} {flags}")
                 print("Or restore the original boot disk directly:")
                 print(f"  $ gce-rescue restore {args.instance_name} {flags}")
+                current_result().record_error(
+                    f"Instance [{args.instance_name}] is in rescue mode from "
+                    f"a previous operation.", PREFLIGHT)
                 return 1
             print("")
             print("  [1] Continue  Check repair results and restore the VM")
@@ -1215,11 +1283,13 @@ def handle_repair(args: argparse.Namespace) -> int:
                     if response == '1':
                         break
                     elif response == '2':
+                        current_result().record_aborted()
                         return 0
                     else:
                         print("Please enter 1 or 2.")
                 except (KeyboardInterrupt, EOFError):
                     print("\nAborted.")
+                    current_result().record_aborted()
                     return 1
 
             print("")
@@ -1229,7 +1299,7 @@ def handle_repair(args: argparse.Namespace) -> int:
 
         os_err = _preflight.check_fix_script_os(vm, args.fix_script)
         if os_err:
-            print(f"{error_prefix()} {os_err}", file=sys.stderr)
+            print_error(os_err)
             return 1
 
     # Validate (credentials, IAM, Shielded/Confidential, OS detection)
@@ -1277,6 +1347,10 @@ def handle_repair(args: argparse.Namespace) -> int:
             _show_unknown_boot(diagnosis, args, project)
             return 1
 
+    # Replaced once a repair ran
+    current_result().status = 'RUNNING'
+    current_result().fields['repairStatus'] = 'no_fix'
+
     # Analyze diagnosis results
     diagnosis['project'] = project
     boot_errors = diagnosis.get('boot_errors', [])
@@ -1291,6 +1365,7 @@ def handle_repair(args: argparse.Namespace) -> int:
         print("  No boot issues found. Nothing to repair.")
         _show_earlier_errors(diagnosis)
         print("  Run 'diagnose' for details.")
+        current_result().fields['repairStatus'] = 'no_issues'
         return 0
 
     if fixable and not orchestrator.validate_rescue_permissions():
@@ -1315,6 +1390,8 @@ def handle_repair(args: argparse.Namespace) -> int:
                             if e['category'] in unfixable]
             code = _run_oom_only_repair(args, orchestrator, oom, project,
                                         local_ssds, other_errors, _external_ips(vm))
+            if disk_full and config.resize_disk_gb == 0:
+                current_result().record_error(DISK_FULL_SKIPPED, 'Repair')
             return 1 if disk_full and config.resize_disk_gb == 0 else code
     if oom_blocked and not fixable and not unfixable:
         return 0 if all(e.get('earlier_boot') for e in boot_errors) else 1
@@ -1332,9 +1409,14 @@ def handle_repair(args: argparse.Namespace) -> int:
         if relabel_in_progress:
             print(f"  [SELINUX] {SELINUX_RELABEL_IN_PROGRESS_MESSAGE}")
             if not manual:
+                current_result().record_error(
+                    SELINUX_RELABEL_IN_PROGRESS_MESSAGE, 'Repair')
                 return 0 if all(e['category'] == 'selinux' or e.get('earlier_boot')
                                 or e.get('name') in BOOT_HINT_PATTERNS
                                 for e in boot_errors) else 1
+        current_result().record_error(
+            f"No automated fix is available for: {', '.join(manual)}.",
+            'Repair')
         for cat in manual:
             print(
                 f"  Detected [{cat.upper()}] issue but automated fix is not yet available."
@@ -1355,6 +1437,9 @@ def handle_repair(args: argparse.Namespace) -> int:
         print(f"Repair: {args.instance_name} ({args.zone})")
         print("")
         print("  Auto-repair could not identify specific fstab entries to fix.")
+        current_result().record_error(
+            "Auto-repair could not identify specific fstab entries to fix.",
+            'Repair')
         print("  Run 'diagnose' for details.")
         print("")
         print("  Use rescue mode for manual repair:")
@@ -1374,6 +1459,7 @@ def handle_repair(args: argparse.Namespace) -> int:
                 orchestrator.config.resize_disk_gb = 0
             fixable = [c for c in fixable if c != 'disk_full']
             if not fixable:
+                current_result().record_error(DISK_FULL_SKIPPED, 'Repair')
                 print(f"Repair: {args.instance_name} ({args.zone})")
                 print("")
                 print("  Skipped boot disk resize (--resize-disk-gb=0).")
@@ -1396,6 +1482,7 @@ def handle_repair(args: argparse.Namespace) -> int:
                 "when using --quiet."
             )
             if not fixable:
+                current_result().record_error(skip_msg, 'Repair')
                 print(f"Repair: {args.instance_name} ({args.zone})")
                 print("")
                 print(f"  {skip_msg}")
@@ -1472,6 +1559,7 @@ def handle_repair(args: argparse.Namespace) -> int:
             if chosen_gb == 0:
                 fixable = [c for c in fixable if c != 'disk_full']
                 if not fixable:
+                    current_result().record_error(DISK_FULL_SKIPPED, 'Repair')
                     print("")
                     print("  Skipped boot disk resize.")
                     print(
@@ -1596,10 +1684,12 @@ def handle_repair(args: argparse.Namespace) -> int:
             response = input("  Proceed? [y/N]: ").strip().lower()
         except (KeyboardInterrupt, EOFError):
             print("\nAborted.")
+            current_result().record_aborted()
             return 1
 
         if response not in ('y', 'yes'):
             print("\nAborted by user.")
+            current_result().record_aborted()
             return 0
 
         # Clear diagnosis + plan + confirmation (+1 for the prompt line)
@@ -1636,8 +1726,10 @@ def handle_repair(args: argparse.Namespace) -> int:
                                      zone=args.zone, project=project)
     if oom is not None:
         if oom['skipped']:
+            current_result().record_error(oom['skip_reason'], 'Repair')
             return 1
         exit_code = _run_oom_after_repair(result, args, orchestrator, oom, project)
     if disk_full and config.resize_disk_gb == 0:
+        current_result().record_error(DISK_FULL_SKIPPED, 'Repair')
         return 1
     return exit_code

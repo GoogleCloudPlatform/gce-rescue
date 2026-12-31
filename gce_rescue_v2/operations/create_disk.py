@@ -99,14 +99,7 @@ class CreateDiskOperation(BaseOperation):
             if not self._wait_for_operation(operation, timeout):
                 op_error = self._last_operation_error
                 if op_error:
-                    suggestion = get_error_suggestion(op_error, operation='create_disk')
-                    if suggestion:
-                        error_detail = suggestion.format(
-                            vm_name=None, zone=self.zone,
-                            project=self.project, disk_name=disk_name
-                        )
-                    else:
-                        error_detail = f"Failed to create disk: {op_error}"
+                    error_detail = self._error_detail(op_error, disk_name)
                     self._log_debug(error_detail)
                     return OperationResult(
                         operation_name=self.name,
@@ -140,16 +133,7 @@ class CreateDiskOperation(BaseOperation):
 
         except Exception as e:
             error_msg = extract_error_message(e)
-            suggestion = get_error_suggestion(error_msg, operation='create_disk')
-            if suggestion:
-                error_detail = suggestion.format(
-                    vm_name=None,
-                    zone=self.zone,
-                    project=self.project,
-                    disk_name=disk_name
-                )
-            else:
-                error_detail = f"Failed to create disk: {error_msg}"
+            error_detail = self._error_detail(error_msg, disk_name)
             self._log_debug(error_detail)
             return OperationResult(
                 operation_name=self.name,
@@ -157,6 +141,15 @@ class CreateDiskOperation(BaseOperation):
                 message=f"Failed to create disk: {error_msg}",
                 error=error_detail
             )
+
+    def _error_detail(self, error_msg: str, disk_name: str) -> str:
+        """What the user sees: the message of the API, with advice if any."""
+        suggestion = get_error_suggestion(error_msg, operation='create_disk')
+        if not suggestion:
+            return f"Failed to create disk: {error_msg}"
+        return suggestion.format(
+            zone=self.zone, project=self.project, disk_name=disk_name,
+            api_error=error_msg)
 
     def rollback(self, rollback_data: dict,
                  tracking_label: Optional[str] = None) -> bool:

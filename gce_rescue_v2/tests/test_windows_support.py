@@ -23,6 +23,16 @@ _BCD_FIX_SCRIPT = (
     Path(__file__).parent.parent / 'startup_scripts' / 'fixes' / 'windows_bcd_fix.ps1'
 )
 
+LINUX_BOOT_DISK = {
+    'boot': True,
+    'source': '/projects/p/zones/z/disks/linux-disk',
+    'deviceName': 'linux-disk',
+    'licenses': ['projects/debian-cloud/global/licenses/debian-12'],
+}
+WINDOWS_FEATURE = {'guestOsFeatures': [{'type': 'WINDOWS'}]}
+WINDOWS_LICENSE = {'licenses': [
+    'projects/windows-cloud/global/licenses/windows-server-2022-dc']}
+
 
 class TestOSDetection:
     """Tests for OS detection functionality."""
@@ -78,6 +88,31 @@ class TestOSDetection:
             ]
         }
         assert detect_os_type(vm) == OS_TYPE_WINDOWS
+
+    @pytest.mark.parametrize('data_first', [False, True])
+    @pytest.mark.parametrize('data_disk', [WINDOWS_FEATURE, WINDOWS_LICENSE])
+    def test_windows_data_disk_on_linux_vm(self, data_disk, data_first):
+        """The boot disk decides, whatever else is attached (#381)."""
+        disks = [LINUX_BOOT_DISK, {'boot': False, **data_disk}]
+        if data_first:
+            disks.reverse()
+        assert detect_os_type({'disks': disks}) == OS_TYPE_LINUX
+
+    @pytest.mark.parametrize('data_first', [False, True])
+    @pytest.mark.parametrize('boot_disk', [WINDOWS_FEATURE, WINDOWS_LICENSE])
+    def test_linux_data_disk_on_windows_vm(self, boot_disk, data_first):
+        disks = [{'boot': True, **boot_disk},
+                 {**LINUX_BOOT_DISK, 'boot': False}]
+        if data_first:
+            disks.reverse()
+        assert detect_os_type({'disks': disks}) == OS_TYPE_WINDOWS
+
+    @pytest.mark.parametrize('win_disk', [WINDOWS_FEATURE, WINDOWS_LICENSE])
+    def test_all_disks_are_checked_without_a_boot_flag(self, win_disk):
+        linux_disk = {'licenses': LINUX_BOOT_DISK['licenses']}
+        assert detect_os_type(
+            {'disks': [linux_disk, win_disk]}) == OS_TYPE_WINDOWS
+        assert detect_os_type({'disks': [linux_disk]}) == OS_TYPE_LINUX
 
     def test_get_os_display_name(self):
         """Display names should be human-readable."""
@@ -142,6 +177,30 @@ class TestRescueOrchestratorWindows:
 
         orchestrator._get_original_disk_info()
         assert orchestrator.os_type == OS_TYPE_LINUX
+
+    @pytest.mark.parametrize('data_first', [False, True])
+    def test_windows_data_disk_keeps_the_linux_rescue(self, data_first):
+        """A Linux VM is rescued as Linux with a Windows data disk (#381)."""
+        from gce_rescue_v2.orchestration.rescue import RescueOrchestrator
+
+        disks = [LINUX_BOOT_DISK, {
+            'boot': False,
+            'source': '/projects/p/zones/z/disks/win-data',
+            'deviceName': 'win-data',
+            **WINDOWS_FEATURE, **WINDOWS_LICENSE}]
+        if data_first:
+            disks.reverse()
+        mock_compute = Mock()
+        mock_compute.instances().get().execute.return_value = {'disks': disks}
+        orchestrator = RescueOrchestrator(
+            compute=mock_compute, project='test-project', zone='us-central1-a',
+            vm_name='linux-vm', config=RescueConfig(), logger=None)
+
+        orchestrator._get_original_disk_info()
+        assert orchestrator.os_type == OS_TYPE_LINUX
+        assert orchestrator.original_disk_name == 'linux-disk'
+        script = orchestrator._generate_startup_script()
+        assert script.startswith('#!/bin/bash')
 
 
 class TestRestoreOrchestratorWindows:

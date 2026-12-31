@@ -1487,7 +1487,12 @@ RESTORE_PERMISSIONS = [
 
 
 def test_permission_lists_are_complete(gce):
+    # Continuing an interrupted rescue looks up its rescue disk; without the
+    # permission, the disk would look as if it did not exist.
+    gce.interrupt('insert rescue-disk')
     gce.run('rescue', '--quiet')
+    gce.run('rescue', choice='1')
+    assert gce.in_rescue_mode()
     assert gce.needed - OPTIONAL_PERMISSIONS == set(RESCUE_PERMISSIONS)
     gce.needed.clear()
     gce.run('restore', '--quiet')
@@ -1513,6 +1518,47 @@ def test_restore_without_permission_changes_nothing(rescued, permission):
 
 
 # --- the model itself -------------------------------------------------------
+
+def test_two_rescues_in_the_same_second(gce):
+    """Another VM in the zone is rescued while this rescue runs (#378)."""
+    other = SimulatedGCE(metadata=METADATA, boot_disk='other-boot-disk')
+    other.vm['id'] = '7002'
+    other.now = gce.now
+    gce.disks.update(other.disks)
+    other.disks = gce.disks  # both VMs are in one zone
+    codes = []
+    operation = gce._operation
+
+    def rescue_the_other(call, *args, **kwargs):
+        # This rescue has chosen its name, but not created the disk yet.
+        if call == 'stop' and not codes:
+            with other.active():
+                codes.append(other.run('rescue', '--quiet'))
+        return operation(call, *args, **kwargs)
+
+    with mock.patch.object(gce, '_operation', rescue_the_other):
+        codes.append(gce.run('rescue', '--quiet'))
+
+    assert codes == [0, 0]
+    assert len(gce.rescue_disks()) == 2
+    assert gce.in_rescue_mode() and other.in_rescue_mode()
+
+
+def test_rescue_disk_name_is_taken(gce):
+    """The disk is left alone, and the reason is shown (#378)."""
+    with mock.patch('secrets.randbelow', return_value=403403):
+        name = f'rescue-disk-{int(gce.now)}403403'
+        gce.disks[name] = {'name': name, 'id': '9', 'status': 'READY',
+                           'selfLink': f'https://x/disks/{name}'}
+        before = gce.vm_state()
+        assert gce.run('rescue', '--quiet') == 1
+
+    assert f'insert {name}' not in gce.calls  # refused
+    assert gce.vm_state() == before
+    assert 'a disk with this name already exists' in gce.output
+    assert f"The resource 'disks/{name}' already exists" in gce.output
+    assert 'Failed to attach disk' not in gce.output
+
 
 class TestModelRefuses:
     """What Compute Engine refuses, the model refuses too."""

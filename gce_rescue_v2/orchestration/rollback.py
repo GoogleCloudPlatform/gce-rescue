@@ -8,6 +8,7 @@ Undoes operations in reverse order with dependency checking.
 from typing import Callable, List, Optional, Set
 from .state import StateTracker, OperationState
 from ..operations.base import BaseOperation
+from ..utils.command_result import current_result
 
 
 # Define operation dependencies for safe rollback
@@ -143,6 +144,8 @@ class RollbackHandler:
                 self._log_error("Once it is DONE, run the same command again to"
                                 " continue or roll back.")
                 return False
+            # The command failed because of this step, also if it is done now.
+            current_result().record_error(step.message, step.operation_name)
             step.success = done
         return True
 

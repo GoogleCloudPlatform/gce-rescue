@@ -811,6 +811,30 @@ class TestWave2CategoryLabels:
         assert 'connect-to-serial-port luks-vm --zone=us-central1-a' in report
 
 
+@pytest.mark.parametrize('spec', [
+    'UUID=6c78e5d3-3672-4c05-8f65-fe4b9c1233a7',
+    'LABEL=data',
+    'PARTUUID=abcd1234-01',
+    'PARTLABEL=data',
+])
+@pytest.mark.parametrize('line', [
+    'mount: /data: special device {} does not exist',
+    "mount: /data: can't find {}.",
+])
+def test_identifier_keeps_the_fstab_prefix(formatter, line, spec):
+    """PARTUUID and PARTLABEL are not UUID and LABEL (#380)."""
+    report = formatter.format_report({
+        'vm_name': 'test-vm', 'zone': 'us-central1-a', 'status': 'RUNNING',
+        'diagnosis_status': 'boot_errors_detected',
+        'boot_errors': [{
+            'name': 'fstab_device_not_exist', 'category': 'fstab',
+            'severity': 'critical', 'description': 'Device does not exist',
+            'detected_pattern': line.format(spec),
+        }],
+    })
+    assert f'Identifier: {spec}\n' in report
+
+
 @pytest.mark.parametrize(
     'pattern', BOOT_ERROR_PATTERNS, ids=lambda pattern: pattern.name)
 def test_commands_of_every_rule_are_complete(formatter, pattern):

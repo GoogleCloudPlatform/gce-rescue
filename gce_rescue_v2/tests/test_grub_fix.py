@@ -17,20 +17,28 @@ SCRIPT = (Path(__file__).parent.parent / 'startup_scripts' / 'fixes'
 CHROOT_LIB = SCRIPT.parent / 'lib' / 'chroot.sh'
 
 # $WORK/mounted lists what is mounted below the root; without that file,
-# everything is. $WORK/mounts records the mount and umount calls.
+# everything is. $WORK/mounts records the mount and umount calls, $WORK/devices
+# what was mounted. The disk has the root partition (sdb1) before /boot (sdb13).
 HARNESS = r'''
 mountpoint() {
-    [ "$1" = -d ] && { echo 8:17; return; }
     [ "$2" = "$ROOT" ] || [ ! -e "$WORK/mounted" ] \
         || grep -qxF "${2#"$ROOT"}" "$WORK/mounted"
 }
 mount() {
     [ "${*: -1}" = "$ROOT$UNMOUNTABLE" ] && return 1
     echo "mount ${*: -1}" >> "$WORK/mounts"
+    echo "${*: -2:1}" >> "$WORK/devices"
     echo "${*: -1}" | sed "s|^$ROOT||" >> "$WORK/mounted"
 }
 umount() { echo "umount ${*: -1}" >> "$WORK/mounts"; }
-lsblk() { printf '%s\n' "$PARTITIONS"; }
+lsblk() {
+    case "$1" in
+        -lnpo) printf '%s\n' "$WORK/sdb disk" "$WORK/sdb1 part" \
+                              "$WORK/sdb13 part" "$WORK/sdb15 part" ;;
+        *) printf '%s\n' "$PARTITIONS" ;;
+    esac
+}
+blkid() { echo "$4-${5##*/sdb}"; }  # for example UUID-13
 findmnt() { echo "$PARTITION"; }
 readlink() { echo "${@: -1}"; }
 chroot() {
@@ -73,6 +81,7 @@ class Disk:
         self.disk = tmp_path / 'sdb'  # stands for the block device
         self.work.mkdir()
         self.disk.touch()
+        (self.work / 'google-disk').touch()
         self.cfg = '/boot/grub/grub.cfg'
         tools = ['update-grub', 'grub-install']
         release = 'debian_version'
@@ -106,9 +115,11 @@ class Disk:
             'SYSROOT="/mnt/sysroot"', 'SYSROOT="$ROOT"')
         assert 'SYSROOT="$ROOT"' in script
         script = script.replace('[ -b ', '[ -e ')  # no block device here
+        lib = CHROOT_LIB.read_text().replace(
+            '/dev/disk/by-id/google-', '$WORK/google-')
         env = {k: v for k, v in os.environ.items() if k != 'BOOT_MODE'}
         env.update({
-            'ROOT': self.root.as_posix(), 'WORK': self.work.as_posix(),
+            'disk': 'disk', 'ROOT': self.root.as_posix(), 'WORK': self.work.as_posix(),
             'LOGFILE': (self.work / 'log').as_posix(), 'FAILING': failing,
             'PARTITION': (f'{self.disk.as_posix()}1' if partition is None
                           else partition),
@@ -118,7 +129,7 @@ class Disk:
         # From a file: bash on Windows cuts off a long '-c' argument.
         path = self.work / 'fix.sh'
         path.write_bytes(
-            (HARNESS + CHROOT_LIB.read_text() + script).encode())
+            (HARNESS + lib + script).encode())
         proc = subprocess.run([shutil.which('bash'), path.as_posix()],
                               env=env, capture_output=True, text=True,
                               timeout=60)
@@ -134,6 +145,12 @@ class Disk:
         lines = calls.read_text().splitlines() if calls.exists() else []
         return [line.split(' ', 1)[1].replace(self.root.as_posix(), '', 1)
                 for line in lines if line.startswith(verb + ' ')]
+
+    def devices(self):
+        """The names of the partitions passed to 'mount', in order."""
+        calls = self.work / 'devices'
+        lines = calls.read_text().splitlines() if calls.exists() else []
+        return [line.rsplit('/', 1)[1] for line in lines]
 
     def install_call(self, tool='grub-install'):
         return f'/usr/sbin/{tool} --target=i386-pc {self.disk.as_posix()}'
@@ -234,6 +251,37 @@ def test_configuration_is_written_where_the_firmware_reads_it(
     assert (disk.install_call('grub2-install') in calls) is (boot_mode == 'bios')
 
 
+WRAPPER = '''search --no-floppy --fs-uuid --set=dev c9cd8362
+set prefix=($dev)/grub2
+export $prefix
+configfile $prefix/grub.cfg
+'''
+
+
+@pytest.mark.parametrize('missing', [False, True], ids=['broken', 'missing'])
+def test_efi_wrapper_is_kept(tmp_path, missing):
+    """RHEL 9: the file on the EFI partition only loads /boot/grub2/grub.cfg."""
+    disk = Disk(tmp_path, family='rhel', efi=True)
+    disk.write('/boot/efi/EFI/redhat/grub.cfg', WRAPPER)
+    if missing:
+        disk.remove(disk.cfg)
+    result, lines, _ = disk.repair('uefi')
+    assert result == 'SUCCESS:1'
+    assert any('regenerated /boot/grub2/grub.cfg' in x for x in lines)
+    assert disk.read('/boot/grub2/grub.cfg') == 'new'
+    assert disk.read('/boot/efi/EFI/redhat/grub.cfg') == WRAPPER.strip()
+
+
+@pytest.mark.parametrize('entries', ['blscfg', "menuentry 'Linux' {\n}"])
+def test_full_efi_configuration_is_not_a_wrapper(tmp_path, entries):
+    disk = Disk(tmp_path, family='rhel', efi=True)
+    disk.write('/boot/efi/EFI/redhat/grub.cfg',
+               f'{entries}\n  configfile $prefix/custom.cfg\n')
+    disk.repair('uefi')
+    assert disk.read('/boot/efi/EFI/redhat/grub.cfg') == 'new'
+    assert disk.read('/boot/grub2/grub.cfg') == 'old'
+
+
 BINDS = ['/proc', '/sys', '/dev', '/dev/pts', '/run']
 
 
@@ -242,14 +290,51 @@ def _separate_boot(tmp_path, mounted=()):
     disk = Disk(tmp_path, efi=True)
     for folder in BINDS:
         (disk.root / folder.lstrip('/')).mkdir(parents=True, exist_ok=True)
-    disk.write('/etc/fstab', 'UUID=B /boot ext4 defaults 0 2\n')
+    disk.write('/etc/fstab', 'UUID=UUID-13 /boot ext4 defaults 0 2\n')
     (disk.work / 'mounted').write_bytes(
         ''.join(f'{folder}\n' for folder in mounted).encode())
     return disk
 
 
-# Existing device names, because the script checks that /dev/<name> exists.
-PARTITIONS = 'null ext4\nzero vfat'
+# An existing device name, because the script checks that /dev/<name> exists.
+PARTITIONS = 'sdb1 ext4\nsdb13 ext4\nzero vfat'
+
+
+@pytest.mark.parametrize('spec', [
+    'UUID=UUID-13', 'UUID="uuid-13"', 'LABEL=LABEL-13',
+    'PARTUUID=PARTUUID-13', 'PARTLABEL=PARTLABEL-13',
+    '/dev/disk/by-uuid/UUID-13', '/dev/sda13'])
+def test_boot_partition_is_the_one_in_fstab(tmp_path, spec):
+    """Not the first one on the disk, which is the root on Ubuntu 24.04."""
+    disk = _separate_boot(tmp_path, mounted=BINDS)
+    disk.write('/etc/fstab', f'#UUID=UUID-15 /boot ext4\nUUID=UUID-1 / ext4\n'
+                             f'{spec} /boot ext4 defaults 0 2\n')
+    result, _, _ = disk.repair('bios', partitions=PARTITIONS)
+    assert result == 'SUCCESS:2'
+    assert disk.mounts('mount') == ['/boot', '/boot/efi']
+    assert disk.devices() == ['sdb13', 'zero']
+
+
+def test_no_boot_partition_in_fstab(tmp_path):
+    disk = _separate_boot(tmp_path, mounted=BINDS)
+    disk.write('/etc/fstab', 'UUID=UUID-1 / ext4 defaults 0 1\n')
+    result, _, _ = disk.repair('bios', partitions=PARTITIONS)
+    assert result == 'SUCCESS:2'
+    assert disk.mounts('mount') == ['/boot/efi']
+
+
+@pytest.mark.parametrize('spec, unmountable', [
+    ('UUID=other', '/none'), ('UUID=UUID-13', '/boot')])
+def test_boot_that_cannot_be_mounted_is_a_failure(tmp_path, spec, unmountable):
+    """Nothing is written to the empty folder, which GRUB never reads."""
+    disk = _separate_boot(tmp_path)
+    disk.write('/etc/fstab', f'{spec} /boot ext4 defaults 0 2\n')
+    result, _, calls = disk.repair('bios', partitions=PARTITIONS,
+                                   unmountable=unmountable)
+    assert result == 'FAILED:could not mount the separate /boot partition'
+    assert calls == []
+    assert disk.read(disk.cfg) == 'old'
+    assert disk.mounts('umount') == list(reversed(BINDS))
 
 
 @pytest.mark.parametrize('failing, broken_cfg, expected', [

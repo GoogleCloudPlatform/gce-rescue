@@ -372,74 +372,6 @@ initramfs_touched() {
 }
 
 # ---------------------------------------------------------------------------
-# Mounting /boot and /boot/efi of the target
-# ---------------------------------------------------------------------------
-
-# Prints the partition of the AFFECTED disk that an fstab spec names, or
-# nothing. Only partitions of /dev/disk/by-id/google-$disk are considered:
-# the rescue disk can carry the same UUIDs/labels when both come from the
-# same image.
-initramfs_resolve_spec() {
-    local spec="$1" key="" val="" part num got
-    case "$spec" in
-        UUID=*) key=UUID; val="${spec#UUID=}" ;;
-        LABEL=*) key=LABEL; val="${spec#LABEL=}" ;;
-        PARTUUID=*) key=PARTUUID; val="${spec#PARTUUID=}" ;;
-        PARTLABEL=*) key=PARTLABEL; val="${spec#PARTLABEL=}" ;;
-        /dev/disk/by-uuid/*) key=UUID; val="${spec##*/}" ;;
-        /dev/disk/by-label/*) key=LABEL; val="${spec##*/}" ;;
-        /dev/disk/by-partuuid/*) key=PARTUUID; val="${spec##*/}" ;;
-        /dev/disk/by-partlabel/*) key=PARTLABEL; val="${spec##*/}" ;;
-        /dev/*) key=NUM; num=$(echo "$spec" | grep -oE '[0-9]+$') ;;
-        *) return 1 ;;
-    esac
-    val=$(echo "$val" | tr -d '"' | tr 'A-Z' 'a-z')
-    [ -n "${disk:-}" ] && [ -e "/dev/disk/by-id/google-$disk" ] || return 1
-    for part in $(lsblk -lnpo NAME,TYPE "/dev/disk/by-id/google-$disk" 2>/dev/null \
-            | awk '$2 == "part" {print $1}'); do
-        if [ "$key" = "NUM" ]; then
-            [ -n "$num" ] && echo "$part" | grep -qE "[^0-9]${num}\$" && { echo "$part"; return 0; }
-            continue
-        fi
-        got=$(blkid -o value -s "$key" "$part" 2>/dev/null | tr 'A-Z' 'a-z')
-        if [ -n "$got" ] && [ "$got" = "$val" ]; then
-            echo "$part"
-            return 0
-        fi
-    done
-    return 1
-}
-
-# Mounts a target mount point (/boot or /boot/efi) listed in the target's
-# fstab. Returns 0 when it is mounted or not listed, 1 when it is listed
-# but could not be mounted.
-initramfs_mount_target() {
-    local mp="$1" spec fstype dev
-    mountpoint -q "$SYSROOT$mp" && return 0
-    read -r spec fstype <<EOF
-$(awk -v mp="$mp" '$1 !~ /^#/ && $2 == mp {print $1, $3; exit}' "$SYSROOT/etc/fstab" 2>/dev/null)
-EOF
-    [ -z "$spec" ] && return 0
-    dev=$(initramfs_resolve_spec "$spec")
-    if [ -z "$dev" ]; then
-        log "Could not find the partition for $mp ($spec) on the affected disk"
-        return 1
-    fi
-    mkdir -p "$SYSROOT$mp" 2>/dev/null
-    if [ "$fstype" = "xfs" ]; then
-        mount -o nouuid "$dev" "$SYSROOT$mp" >> "$LOGFILE" 2>&1
-    else
-        mount "$dev" "$SYSROOT$mp" >> "$LOGFILE" 2>&1
-    fi
-    if mountpoint -q "$SYSROOT$mp"; then
-        log "Mounted $dev ($spec) at $SYSROOT$mp"
-        return 0
-    fi
-    log "Failed to mount $dev ($spec) at $SYSROOT$mp"
-    return 1
-}
-
-# ---------------------------------------------------------------------------
 # Boot entries and GRUB configuration
 # ---------------------------------------------------------------------------
 
@@ -956,11 +888,11 @@ initramfs_repair_main() {
 
     # A separate /boot MUST be mounted: writing into the empty mount point
     # on the root filesystem would "repair" files GRUB never reads.
-    if ! initramfs_mount_target /boot; then
+    if ! chroot_mount_target /boot; then
         repair_result "FAILED:could not mount the separate /boot partition"
         return
     fi
-    initramfs_mount_target /boot/efi || log "WARNING: /boot/efi is not mounted"
+    chroot_mount_target /boot/efi || log "WARNING: /boot/efi is not mounted"
 
     family=$(initramfs_os_family)
     log "OS family: $family"
