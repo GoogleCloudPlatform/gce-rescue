@@ -72,6 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `diagnose`: a console full of `A start job is running for ...` lines of a VM that waits for a LUKS passphrase is analysed in seconds instead of minutes (#330)
 - `repair`: `Failed to mount /mnt/data` now names the fstab entry to repair, and `mnt-my\x2ddata.mount` is read as `/mnt/my-data` instead of `/mnt/my/data`; before, the failed entry stayed in fstab (#311)
 - `diagnose` / `repair`: mount errors from startup scripts and kubelet are no longer read as fstab errors, and an fstab finding without a target no longer blocks another repair (#304)
+- `diagnose` / `repair`: `PARTUUID=` and `PARTLABEL=` entries are no longer shown as `UUID=` and `LABEL=` (#380)
 
 ## [2.7.1] - 2026-11-23
 
