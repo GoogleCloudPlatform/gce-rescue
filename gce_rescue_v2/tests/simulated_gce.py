@@ -80,7 +80,7 @@ _METHODS = {
     'snapshots': ('get', 'list', 'delete'),
     'images': ('get', 'getFromFamily'),
     'projects': ('get', 'getEffectiveOrgPolicy'),
-    'machineTypes': ('list',),
+    'machineTypes': ('get', 'list'),
     'zoneOperations': ('get',),
 }
 
@@ -132,6 +132,18 @@ class ApiError(Exception):
         self.status = status
 
 
+class _Tee(io.StringIO):
+    """Keeps what is written to it, and copies it to another stream."""
+
+    def __init__(self, copy_to: io.StringIO):
+        super().__init__()
+        self._copy_to = copy_to
+
+    def write(self, text: str) -> int:
+        self._copy_to.write(text)
+        return super().write(text)
+
+
 class _Fault:
     def __init__(self, kind: str, call: Union[str, int], times: Optional[int],
                  message: str = '', seconds: float = 0):
@@ -174,6 +186,8 @@ class SimulatedGCE:
         self.uefi: Optional[bool] = None
         self.snapshots: Dict[str, Dict[str, Any]] = {}
         self.snapshot_status = 'READY'
+        # Seconds the VM keeps stopping after a start that failed.
+        self.stopping_after_failed_start = 0
         # Instance groups the VM is in, e.g. 'zones/us-central1-a/web'.
         self.groups: List[str] = []
         self._faults: List[_Fault] = []
@@ -241,8 +255,9 @@ class SimulatedGCE:
             finish: str = 'y') -> int:
         """Run a gce-rescue command and return its exit code.
 
-        What it printed is in `output`, the requests it made in `calls` and
-        the questions it asked in `questions`.
+        What it printed is in `output` (`stdout` has the standard output
+        alone), the requests it made in `calls` and the questions it asked in
+        `questions`.
 
         Args:
             command: 'rescue', 'restore', 'repair' or 'diagnose'.
@@ -263,14 +278,16 @@ class SimulatedGCE:
                 f'--project={PROJECT}', *flags]
         output = (io.TextIOWrapper(io.BytesIO(), encoding=self.encoding)
                   if self.encoding else io.StringIO())
+        stdout = _Tee(output)
         try:
             with mock.patch.object(sys, 'argv', argv), \
-                    contextlib.redirect_stdout(output), \
+                    contextlib.redirect_stdout(stdout), \
                     contextlib.redirect_stderr(output):
                 code = main()
         finally:
             output.seek(0)
             self.output = output.read()
+            self.stdout = stdout.getvalue()
             print(self.output)  # shown by pytest when the test fails
             if self._unsupported:
                 # Raised here because the commands handle most exceptions.
@@ -453,6 +470,7 @@ class SimulatedGCE:
         name = f'operation-{len(self._operations) + 1}'
         error = fault.message if kind in ('fail', 'late') else None
         self._operations[name] = {
+            'call': call,
             'done_at': self.now + (
                 fault.seconds if kind == 'late'
                 else _DURATION.get(call, _DEFAULT_DURATION)),
@@ -472,7 +490,7 @@ class SimulatedGCE:
 
     def _settle(self):
         """Finish the operations whose time has come."""
-        for operation in self._operations.values():
+        for operation in list(self._operations.values()):
             if operation['status'] == 'RUNNING' and self.now >= operation['done_at']:
                 operation['status'] = 'DONE'
                 try:
@@ -482,6 +500,13 @@ class SimulatedGCE:
                     operation['error'] = str(exc)
                 if operation['error'] and self.vm['status'] == 'STOPPING':
                     self.vm['status'] = 'RUNNING'
+                if (operation['error'] and operation.get('call') == 'start'
+                        and self.stopping_after_failed_start):
+                    self.vm['status'] = 'STOPPING'
+                    self._operations[f'{operation["call"]}-{self.now}'] = {
+                        'done_at': self.now + self.stopping_after_failed_start,
+                        'effect': lambda: self.vm.update(status='TERMINATED'),
+                        'error': None, 'status': 'RUNNING'}
         self._run_startup_script()
 
     def _operations_get(self, name, query, payload):
@@ -537,6 +562,17 @@ class SimulatedGCE:
     def _machineTypes_list(self, name, query, payload):
         self._need('compute.machineTypes.list')
         return {'items': _MACHINE_TYPES}
+
+    def _machineTypes_get(self, name, query, payload):
+        self._need('compute.machineTypes.get')
+        custom = re.fullmatch(r'(?:[a-z0-9]+-)?custom-(\d+)-(\d+)', name)
+        if custom:  # not in the list
+            return {'name': name, 'guestCpus': int(custom.group(1)),
+                    'memoryMb': int(custom.group(2))}
+        for machine_type in _MACHINE_TYPES:
+            if machine_type['name'] == name:
+                return machine_type
+        raise ApiError(404, f"The resource 'machineTypes/{name}' was not found")
 
     # --- snapshots ---------------------------------------------------------
 

@@ -5,9 +5,9 @@ import logging
 import sys
 import uuid
 from ..core.config import build_user_agent
-from ..utils.colors import error_prefix
+from ..utils.command_result import current_result
 from ..utils.report_formatter import DiagnosisReportFormatter
-from .output import OutputFormatter, _Spinner
+from .output import OutputFormatter, _Spinner, print_error
 from .preflight import get_gcloud_config, _create_tracked_client
 
 
@@ -35,7 +35,7 @@ def handle_diagnose(args: argparse.Namespace) -> int:
 
     # Validate project is set
     if not project:
-        print(f"{error_prefix()} No project specified.", file=sys.stderr)
+        print_error("No project specified.")
         print("", file=sys.stderr)
         print("Please specify a project using one of these methods:", file=sys.stderr)
         print("  1. --project=PROJECT_ID flag", file=sys.stderr)
@@ -48,8 +48,9 @@ def handle_diagnose(args: argparse.Namespace) -> int:
         auth = AuthManager()
         compute, project = auth.get_client(project)
     except Exception as e:
-        print(f"{error_prefix()} Authentication failed: {e}", file=sys.stderr)
+        print_error(f"Authentication failed: {e}", 'Authentication')
         return 1
+    current_result().fields['project'] = project
 
     # Setup logging
     debug = args.verbosity == 'debug'
@@ -109,8 +110,7 @@ def handle_diagnose(args: argparse.Namespace) -> int:
         # Rescue mode check first -- always suggest restoring
         metadata_items = vm.get('metadata', {}).get('items', [])
         if any(item.get('key') == 'rescue-mode' for item in metadata_items):
-            print(f"{error_prefix()} Instance [{args.instance_name}] is in rescue mode.",
-                  file=sys.stderr)
+            print_error(f"Instance [{args.instance_name}] is in rescue mode.")
             print("", file=sys.stderr)
             print("Serial console shows the rescue environment, not original boot errors.",
                   file=sys.stderr)
@@ -122,8 +122,7 @@ def handle_diagnose(args: argparse.Namespace) -> int:
         # Must be RUNNING (serial console has no logs when terminated)
         vm_status = vm.get('status', 'UNKNOWN')
         if vm_status != 'RUNNING':
-            print(f"{error_prefix()} Instance [{args.instance_name}] is {vm_status}.",
-                  file=sys.stderr)
+            print_error(f"Instance [{args.instance_name}] is {vm_status}.")
             print("", file=sys.stderr)
             print("Diagnose requires serial console output from a running VM.",
                   file=sys.stderr)
@@ -165,7 +164,7 @@ def handle_diagnose(args: argparse.Namespace) -> int:
 
         if not result.success:
             # Operation failed (e.g., serial console disabled)
-            print(f"{error_prefix()} {result.message}", file=sys.stderr)
+            print_error(result.message, result.operation_name)
 
             # Print recommendations if available
             if result.rollback_data and result.rollback_data.get('recommendations'):
@@ -178,8 +177,11 @@ def handle_diagnose(args: argparse.Namespace) -> int:
         # Operation succeeded - format and print results
         diagnosis = result.rollback_data
 
-        # If format is json/yaml, use structured output
-        if args.format in ('json', 'yaml', 'table'):
+        # json and yaml are printed by main(), also when the command fails
+        if args.format in ('json', 'yaml'):
+            current_result().fields = diagnosis
+            return 0
+        if args.format == 'table':
             print(OutputFormatter.format_output(diagnosis, args.format))
             return 0
 
@@ -192,5 +194,5 @@ def handle_diagnose(args: argparse.Namespace) -> int:
 
     except Exception as e:
         logger.error(f"Unexpected error during diagnosis: {e}", exc_info=debug)
-        print(f"{error_prefix()} Unexpected error: {e}", file=sys.stderr)
+        print_error(f"Unexpected error: {e}", 'Diagnose VM')
         return 1

@@ -13,17 +13,21 @@ Current standalone usage:
 """
 
 import argparse
+import contextlib
 import sys
 from pathlib import Path
-from typing import List
+from typing import List, Optional, TextIO
 from ..core.config import RescueConfig, RestoreConfig, VERSION
 from ..orchestration.compose import load_fix_lib, required_fix_libs
 from ..utils.colors import error_prefix
+from ..utils.command_result import current_result, start_result
 from ..utils.version_check import VersionChecker
 
 # Re-export submodule symbols for backward compatibility.
 # Tests and external code import these as gce_rescue_v2.cli.<name>.
-from .output import OutputFormatter, _Spinner, _format_duration  # noqa: F401
+from .output import (  # noqa: F401
+    OutputFormatter, _Spinner, _format_duration, print_error,
+)
 from .preflight import get_gcloud_config, _create_tracked_client  # noqa: F401
 from .checkpoint_ui import (  # noqa: F401
     _prompt_incomplete_operation,
@@ -35,6 +39,10 @@ from .rescue import handle_rescue  # noqa: F401
 from .restore import handle_restore  # noqa: F401
 from .diagnose import handle_diagnose  # noqa: F401
 from .repair import handle_repair, _show_repair_results, _show_boot_verification  # noqa: F401
+
+
+# --format values that print the result document of the run on stdout.
+MACHINE_FORMATS = ('json', 'yaml')
 
 
 class CustomArgumentParser(argparse.ArgumentParser):
@@ -147,6 +155,7 @@ class CustomArgumentParser(argparse.ArgumentParser):
         lines.append("For help, run:")
         lines.append("  $ gce-rescue --help")
 
+        current_result().record_error(lines[0], 'Arguments')
         self.exit(2, f"{error_prefix()} " + "\n".join(lines) + "\n\n")
 
 
@@ -391,7 +400,9 @@ def _add_common_args(parser: argparse.ArgumentParser):
         metavar='FORMAT',
         choices=['json', 'yaml', 'table', 'disable'],
         default='disable',
-        help='Output format: json, yaml, table, disable. Default: disable'
+        help='Output format: json, yaml, table, disable. Default: disable.'
+             ' With json or yaml, stdout gets only the result document;'
+             ' progress and messages go to stderr.'
     )
     output.add_argument(
         '--verbosity',
@@ -830,15 +841,54 @@ def _replace_unprintable_characters() -> None:
 
 
 def main():
-    """Main CLI entry point (gcloud-compatible)."""
+    """Main CLI entry point (gcloud-compatible).
+
+    With --format=json or yaml, stdout gets one result document and nothing
+    else, however the command ends. All other output goes to stderr.
+    """
+    start_result()
+    try:
+        args = create_parser().parse_args()
+    except SystemExit as e:
+        output_format = _requested_format(sys.argv[1:])
+        if e.code and output_format in MACHINE_FORMATS:
+            _print_document(argparse.Namespace(), output_format, e.code,
+                            sys.stdout)
+        raise
+
+    if args.format not in MACHINE_FORMATS:
+        return _run_command(args)
+
+    stdout = sys.stdout
+    with contextlib.redirect_stdout(sys.stderr):
+        exit_code = _run_command(args)
+    _print_document(args, args.format, exit_code, stdout)
+    return exit_code
+
+
+def _requested_format(argv: List[str]) -> Optional[str]:
+    """The --format value of a command line that could not be parsed."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument('--format', nargs='?')
+    return parser.parse_known_args(argv)[0].format
+
+
+def _print_document(args: argparse.Namespace, output_format: str,
+                    exit_code: int, file: TextIO) -> None:
+    """Print the result document of a json or yaml run."""
+    document = current_result().document(
+        getattr(args, 'command', None), getattr(args, 'instance_name', None),
+        getattr(args, 'zone', None), getattr(args, 'project', None), exit_code)
+    print(OutputFormatter.format_output(document, output_format).rstrip('\n'),
+          file=file, flush=True)
+
+
+def _run_command(args: argparse.Namespace) -> int:
+    """Run the command and return its exit code."""
 
     _replace_unprintable_characters()
     exit_code = 0
     try:
-        # Parse arguments
-        parser = create_parser()
-        args = parser.parse_args()
-
         # Validate
         if not validate_args(args):
             exit_code = 1
@@ -855,16 +905,16 @@ def main():
                 exit_code = handle_repair(args)
             version_checker.display_notice()
         else:
-            print(f"{error_prefix()} (gce-rescue) Unknown command: {args.command}",
-                  file=sys.stderr)
+            print_error(f"(gce-rescue) Unknown command: {args.command}")
             exit_code = 1
 
     except KeyboardInterrupt:
         print("\n\nOperation cancelled by user.", file=sys.stderr)
+        current_result().record_not_done('INTERRUPTED')
+        current_result().record_error("Operation cancelled by user.")
         return 130  # Standard exit code for SIGINT
     except Exception as e:
-        print(f"{error_prefix()} (gce-rescue) Unexpected error: {str(e)}",
-              file=sys.stderr)
+        print_error(f"(gce-rescue) Unexpected error: {str(e)}", None)
         if '--verbosity=debug' in sys.argv or '--verbosity debug' in sys.argv:
             import traceback
             traceback.print_exc()

@@ -15,6 +15,7 @@ import google_auth_httplib2
 import httplib2
 
 from ..core.auth import RetryingHttpRequest
+from ..utils.command_result import PREFLIGHT, current_result
 
 
 @dataclass
@@ -83,6 +84,10 @@ class ValidationResults:
         print("\nPre-flight validation failed:\n")
         for result in failures:
             print(f"  {result.validator_name}: {result.message}")
+            missing = ', '.join((result.details or {}).get('missing') or [])
+            current_result().record_error(
+                f"{result.validator_name}: {result.message}"
+                + (f": {missing}" if missing else ''), PREFLIGHT)
 
             # Special handling for IAM permission failures
             if result.details and 'missing' in result.details:
