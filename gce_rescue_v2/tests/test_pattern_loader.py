@@ -432,7 +432,7 @@ class TestShippedPatterns:
 
     def test_filesystem_patterns_present(self):
         fs_patterns = [p for p in BOOT_ERROR_PATTERNS if p.category == 'filesystem']
-        assert len(fs_patterns) == 6
+        assert len(fs_patterns) == 7
 
     def test_filesystem_pattern_names_prefixed(self):
         """All filesystem pattern names should carry the category prefix."""

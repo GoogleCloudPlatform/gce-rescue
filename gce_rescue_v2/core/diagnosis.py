@@ -414,7 +414,8 @@ def failed_mount_point(detected_pattern: str) -> str:
     return path
 
 
-def _select_matches(pattern_def, text: str, in_latest_boot, after_boot):
+def _select_matches(pattern_def, text: str, in_latest_boot, after_boot,
+                    device_missing):
     """Pick the match(es) that represent a pattern definition.
 
     One candidate per line: when several expressions match the same line, the
@@ -435,6 +436,8 @@ def _select_matches(pattern_def, text: str, in_latest_boot, after_boot):
             printed it.
         after_boot: Tells for a position in text whether the boot that
             printed it had already finished.
+        device_missing: Tells for a match whether the boot that printed it
+            reports that the device it names does not exist.
     """
     by_line = {}  # line start -> (expression index, match)
     for idx, regex_pattern in enumerate(pattern_def.patterns):
@@ -442,7 +445,8 @@ def _select_matches(pattern_def, text: str, in_latest_boot, after_boot):
             found = [m for m in re.finditer(
                          regex_pattern, text, re.MULTILINE | re.IGNORECASE)
                      if not (pattern_def.ignore_after_boot
-                             and after_boot(m.start()))]
+                             and after_boot(m.start()))
+                     and not device_missing(m)]
         except re.error as e:
             logger.error(f"Invalid regex pattern: {regex_pattern} - {e}")
             continue
@@ -551,18 +555,23 @@ def merge_windows_serial_output(port1: str, port2: str, vm_status: str) -> str:
     return f"{port1}{PORT2_HEADER}{port2}"
 
 
+def _boot_spans(serial_output: str) -> List[Tuple[int, int]]:
+    """Return the (start, end) span of every boot in serial_output."""
+    bounds = [0]
+    bounds += [m.start()
+               for m in _boundaries(_BOOT_BOUNDARY_RE, serial_output)]
+    bounds.append(len(serial_output))
+    return list(zip(bounds, bounds[1:]))
+
+
 def finished_boot_spans(serial_output: str) -> List[Tuple[int, int]]:
     """Return the (start, end) spans printed after their own boot finished.
 
     Each span runs from the first success marker of a boot to the start of
     the next boot, so a finished boot never vouches for the one after it.
     """
-    bounds = [0]
-    bounds += [m.start()
-               for m in _boundaries(_BOOT_BOUNDARY_RE, serial_output)]
-    bounds.append(len(serial_output))
     spans = []
-    for start, end in zip(bounds, bounds[1:]):
+    for start, end in _boot_spans(serial_output):
         boot = serial_output[start:end]
         found = [re.search(marker, boot, re.IGNORECASE)
                  for marker in BOOT_SUCCESS_MARKERS]
@@ -570,6 +579,11 @@ def finished_boot_spans(serial_output: str) -> List[Tuple[int, int]]:
         if done:
             spans.append((start + min(done), end))
     return spans
+
+
+# 'mount: /mnt/data: special device /dev/sdz does not exist.'
+_MISSING_DEVICE_RE = re.compile(
+    r'\bdevice (/dev/\S+) does not exist', re.IGNORECASE)
 
 
 # OOM kill evidence: the kill line ('Memory cgroup out of memory: Killed
@@ -956,6 +970,15 @@ def analyze_serial_output(
     def _after_boot(pos: int) -> bool:
         return any(start <= pos < end for start, end in finished_spans)
 
+    missing_devices = [
+        (start, end, set(_MISSING_DEVICE_RE.findall(serial_output, start, end)))
+        for start, end in _boot_spans(serial_output)]
+
+    def _device_missing(match) -> bool:
+        device = match.groupdict().get('device')
+        return any(start <= match.start() < end and device in missing
+                   for start, end, missing in missing_devices)
+
     # Check each pattern. Serial console buffers accumulate across reboots,
     # so use the newest matching line over all of the pattern's expressions
     # (see _select_matches); fstab device findings keep one match per device
@@ -980,7 +1003,8 @@ def analyze_serial_output(
             continue
         multi = pattern_def.name in _FSTAB_MULTI_MATCH_NAMES
         for match in _select_matches(
-                pattern_def, serial_output, _in_latest_boot, _after_boot):
+                pattern_def, serial_output, _in_latest_boot, _after_boot,
+                _device_missing):
             logger.info(f"Detected pattern: {pattern_def.name} - {match.group(0)}")
 
             boot_pos = match.start()
