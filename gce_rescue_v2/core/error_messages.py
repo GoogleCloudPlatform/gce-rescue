@@ -37,9 +37,15 @@ class ErrorSuggestion:
         self.commands = commands or []
 
     def format(self, vm_name: str = None, zone: str = None, project: str = None,
-               disk_name: str = None) -> str:
-        """Format the error with context-specific details."""
+               disk_name: str = None, api_error: str = None) -> str:
+        """Format the error with context-specific details.
+
+        The causes are only guesses, so pass the message of the API as
+        api_error to show it too.
+        """
         lines = [f"{error_prefix()} {self.message}"]
+        if api_error:
+            lines.append(f"Compute Engine reported: {api_error}")
 
         if self.causes:
             lines.append("")
@@ -124,6 +130,20 @@ VM_START_TIMEOUT = ErrorSuggestion(
         "gcloud compute instances describe {vm_name} --zone={zone} --project={project} --format='value(status)'",
         "gcloud compute instances get-serial-port-output {vm_name} --zone={zone} --project={project}",
         "gcloud compute project-info describe --project={project} --format='value(quotas)'",
+    ]
+)
+
+VM_START_QUOTA_EXCEEDED = ErrorSuggestion(
+    message="Failed to start VM: quota exceeded",
+    causes=[
+        "The region's quota for CPUs, GPUs or IP addresses is used up",
+    ],
+    suggestions=[
+        "Check the region's quotas and request an increase if needed",
+        "Or stop VMs in the region that are not needed",
+    ],
+    commands=[
+        "gcloud compute regions list --project={project}",
     ]
 )
 
@@ -483,6 +503,11 @@ def get_error_suggestion(error_msg: str, operation: str = None) -> Optional[Erro
     if operation == 'set_machine_type' and (
             'quota' in error_lower or 'machinetype' in error_lower):
         return MACHINE_TYPE_CHANGE_FAILED
+
+    # A VM that cannot start for lack of quota (check before the generic
+    # quota check, which describes disks)
+    if operation == 'start_vm' and 'quota' in error_lower:
+        return VM_START_QUOTA_EXCEEDED
 
     # Disk resize cooldown / rate limit (check before generic 'limit' quota check)
     if 'cannot be resized' in error_lower or 'rate limit' in error_lower:

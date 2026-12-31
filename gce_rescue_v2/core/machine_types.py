@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 # f1-micro and g1-small are the shared-core types of the N1 series.
 _SHARED_CORE_SERIES = {'f1': 'n1', 'g1': 'n1'}
 
+_NAME_RE = re.compile(r'[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?')
 _VCPU_COUNT_RE = re.compile(r'-\d+')
 
 # Accelerator-optimized series (A2, A3, A4, A4X, G2, G4). g1-small is N1.
@@ -20,6 +21,11 @@ _ACCELERATOR_SERIES_RE = re.compile(r'(?:a\d+x?|g[2-9])')
 def machine_type_name(machine_type: str) -> str:
     """Return the short name of a machine type given as a name or a URL."""
     return machine_type.rstrip('/').split('/')[-1]
+
+
+def is_valid_name(name: str) -> bool:
+    """Whether the API accepts the text as the name of a machine type."""
+    return bool(_NAME_RE.fullmatch(name))
 
 
 def _series(name: str) -> str:
