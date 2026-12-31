@@ -3630,6 +3630,77 @@ class TestMountErrorsOutsideFstab:
         assert orchestrator.get_fixable_categories(data) == ['grub']
 
 
+class TestMissingDeviceIsNotCorruption:
+    """Mounting a device that does not exist is not corruption (#379)."""
+
+    BOOT = "[    0.000000] Linux version 6.1.0-18-cloud-amd64 (gcc) #1 SMP\n"
+    DONE = "systemd[1]: Startup finished in 1.2s (kernel) + 9.0s (userspace).\n"
+    BLOCKDEV = "[   21.500000] /dev/sdz: Can't open blockdev\n"
+    MISSING = "mount: /mnt/data: special device /dev/sdz does not exist.\n"
+
+    @staticmethod
+    def _filesystem_findings(serial):
+        return [e['detected_pattern'] for e in _diagnose(serial)['boot_errors']
+                if e['category'] == 'filesystem']
+
+    def test_startup_script_mount_after_boot_is_healthy(self):
+        data = _diagnose(
+            self.BOOT + self.DONE + self.BLOCKDEV
+            + "google_metadata_script_runner[812]: startup-script: "
+            + self.MISSING)
+        assert data['boot_errors'] == []
+        assert data['diagnosis_status'] == 'healthy'
+
+    def test_kernel_line_alone_after_boot_is_ignored(self):
+        assert self._filesystem_findings(
+            self.BOOT + self.DONE + self.BLOCKDEV) == []
+
+    @pytest.mark.parametrize('lines', [
+        BLOCKDEV + MISSING,
+        MISSING + BLOCKDEV,
+    ])
+    def test_missing_device_during_boot_is_only_an_fstab_error(self, lines):
+        data = _diagnose(self.BOOT + lines)
+        assert [e['name'] for e in data['boot_errors']] == [
+            'fstab_device_not_exist']
+
+    def test_unopenable_device_during_boot_is_reported(self):
+        assert self._filesystem_findings(
+            self.BOOT + self.BLOCKDEV + self.DONE) == [
+                "/dev/sdz: Can't open blockdev"]
+
+    def test_another_missing_device_does_not_hide_a_damaged_one(self):
+        damaged = "[    4.129800] /dev/sdb: Can't open blockdev\n"
+        assert self._filesystem_findings(
+            self.BOOT + damaged + self.BLOCKDEV + self.MISSING) == [
+                "/dev/sdb: Can't open blockdev"]
+
+    @pytest.mark.parametrize('line', [
+        "EXT4-fs error (device sdb1): ext4_find_entry:1463: inode #2",
+        "XFS (sdb1): Metadata corruption detected at xfs_agf_read_verify",
+    ])
+    def test_corruption_after_boot_is_still_reported(self, line):
+        """Only the blockdev line depends on the boot having finished."""
+        findings = self._filesystem_findings(
+            self.BOOT + self.DONE + self.BLOCKDEV + self.MISSING
+            + f"[   60.000000] {line}\n")
+        assert len(findings) == 1
+        assert findings[0] in line
+
+    @pytest.mark.parametrize('earlier_boot', [DONE, MISSING])
+    def test_earlier_boot_does_not_excuse_the_latest_one(self, earlier_boot):
+        assert self._filesystem_findings(
+            self.BOOT + earlier_boot + self.BOOT + self.BLOCKDEV) == [
+                "/dev/sdz: Can't open blockdev"]
+
+    def test_later_boot_does_not_excuse_an_earlier_one(self):
+        data = _diagnose(
+            self.BOOT + self.BLOCKDEV + self.BOOT + self.MISSING)
+        assert {e['category']: e.get('earlier_boot', False)
+                for e in data['boot_errors']} == {
+                    'filesystem': True, 'fstab': False}
+
+
 # ---------------------------------------------------------------------------
 # TestDistroBroadeningRedTeamRegressions
 # ---------------------------------------------------------------------------
@@ -5328,6 +5399,111 @@ class TestNetworkBootDetection:
         severities = {e.name: e.severity for e in result.boot_errors}
         assert severities.get('network_unit_failed') == 'error'
         assert 'network_wait_online_timeout' not in severities
+
+    def test_wait_online_hung_truncated_spinner_detected(self):
+        serial = (
+            "[    0.000000] Linux version 6.8.0-31-generic\n"
+            "[***] (2 of 2) A start job is running for\u2026to be "
+            "Configured (2min / no limit)\n"
+        )
+        result = analyze_serial_output(serial, 'test-vm', 'zone-a',
+                                       'TERMINATED')
+        severities = {e.name: e.severity for e in result.boot_errors}
+        assert severities.get('network_wait_online_hung') == 'error'
+        assert 'network_wait_online_timeout' not in severities
+
+    def test_wait_online_hung_long_elapsed_detected(self):
+        serial = (
+            "[    0.000000] Linux version 6.8.0-31-generic\n"
+            "A start job is running for systemd-networkd-wait-online"
+            ".service (31min 21s / no limit)\n"
+        )
+        result = analyze_serial_output(serial, 'test-vm', 'zone-a',
+                                       'TERMINATED')
+        names = [e.name for e in result.boot_errors]
+        assert 'network_wait_online_hung' in names
+
+
+    def test_wait_online_hung_ubuntu_job_form_detected(self):
+        serial = (
+            "[    0.000000] Linux version 6.8.0-31-generic\n"
+            "Job systemd-networkd-wait-online.se\u2026start "
+            "running (1min 1s / no limit)\n"
+        )
+        result = analyze_serial_output(serial, 'test-vm', 'zone-a',
+            'TERMINATED')
+        names = [e.name for e in result.boot_errors]
+        assert 'network_wait_online_hung' in names
+
+    def test_wait_online_seconds_elapsed_not_hung(self):
+        serial = (
+            "[    0.000000] Linux version 6.8.0-31-generic\n"
+            "A start job is running for Wait for Network to be "
+            "Configured (45s / no limit)\n"
+        )
+        result = analyze_serial_output(serial, 'test-vm', 'zone-a',
+                                       'TERMINATED')
+        names = [e.name for e in result.boot_errors]
+        assert 'network_wait_online_hung' not in names
+
+    def test_wait_online_finite_limit_not_hung(self):
+        serial = (
+            "[    0.000000] Linux version 6.8.0-31-generic\n"
+            "A start job is running for Wait for Network to be "
+            "Configured (2min 5s / 5min)\n"
+        )
+        result = analyze_serial_output(serial, 'test-vm', 'zone-a',
+                                       'TERMINATED')
+        names = [e.name for e in result.boot_errors]
+        assert 'network_wait_online_hung' not in names
+
+    def test_unrelated_unit_no_limit_not_network(self):
+        serial = (
+            "[    0.000000] Linux version 6.8.0-31-generic\n"
+            "A start job is running for Hold until boot process "
+            "finishes up (2min / no limit)\n"
+        )
+        result = analyze_serial_output(serial, 'test-vm', 'zone-a',
+                                       'TERMINATED')
+        categories = {e.category for e in result.boot_errors}
+        assert 'network' not in categories
+
+    def test_metadata_unreachable_exhausted_detected(self):
+        serial = (
+            "[    0.000000] Linux version 6.8.0-31-generic\n"
+            "google-guest-agent[812]: Exhausted 10 retry attempts to "
+            "connect to MDS. Last error: Get "
+            "http://169.254.169.254:80: connect: network is "
+            "unreachable\n"
+        )
+        result = analyze_serial_output(serial, 'test-vm', 'zone-a',
+                                       'TERMINATED')
+        names = [e.name for e in result.boot_errors]
+        assert 'network_metadata_unreachable' in names
+
+    def test_single_metadata_unreachable_not_detected(self):
+        serial = (
+            "[    0.000000] Linux version 6.8.0-31-generic\n"
+            "curl: (7) Failed to connect to 169.254.169.254 port 80: "
+            "connect: network is unreachable\n"
+        )
+        result = analyze_serial_output(serial, 'test-vm', 'zone-a',
+                                       'TERMINATED')
+        names = [e.name for e in result.boot_errors]
+        assert 'network_metadata_unreachable' not in names
+
+    def test_wait_online_hung_cleared_by_boot_success(self):
+        serial = (
+            "[    0.000000] Linux version 6.8.0-31-generic\n"
+            "[***] (2 of 2) A start job is running for\u2026to be "
+            "Configured (2min / no limit)\n"
+            "[  142.512345] systemd[1]: Startup finished in 4.2s "
+            "(kernel) + 138.1s (userspace) = 142.3s.\n"
+            "ubuntu login: \n"
+        )
+        data = _diagnose(serial)
+        assert data['diagnosis_status'] == 'healthy'
+        assert data['boot_errors'] == []
 
     def test_benign_unit_failures_do_not_fire_network(self):
         """The healthy-noise units (apt-daily, motd-news style) must not

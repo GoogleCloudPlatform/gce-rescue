@@ -7,6 +7,10 @@
 # Reads BOOT_MODE (uefi, bios or unknown), the firmware that the affected disk
 # boots with. The result is SUCCESS only when every step that this firmware
 # needs has worked; otherwise it is FAILED with the reasons.
+#
+# Commands inside the target run through the shared chroot helper
+# (fixes/lib/chroot.sh), which the composer inlines because of this line:
+# gce-rescue-requires: chroot
 
 SYSROOT="/mnt/sysroot"
 
@@ -31,18 +35,38 @@ problem() {
     problems="${problems:+$problems; }$1"
 }
 
+# Mount points of the target that this script mounted, last one first.
+grub_mounted=""
+
+# Mounts device $1 at $2 (a path inside the target) and remembers it.
+grub_mount() {
+    if mount "$1" "$SYSROOT$2" 2>/dev/null; then
+        grub_mounted="$2${grub_mounted:+ $grub_mounted}"
+    else
+        log "WARNING: Could not mount $1 to $SYSROOT$2"
+    fi
+}
+
+# Undoes grub_mount and chroot_enter; what was mounted before stays mounted.
+grub_release() {
+    local mp
+    for mp in $grub_mounted; do
+        umount "$SYSROOT$mp" 2>/dev/null || umount -l "$SYSROOT$mp" 2>/dev/null \
+            || log "WARNING: Could not unmount $SYSROOT$mp"
+    done
+    grub_mounted=""
+    chroot_leave
+}
+
 log "=== GRUB repair started ==="
 
 if [ ! -d "$SYSROOT" ] || ! mountpoint -q "$SYSROOT"; then
     repair_result "FAILED:sysroot not mounted at $SYSROOT"
 else
 
-# 1. Bind mounts for chroot (/proc, /sys, /dev, /dev/pts, /run)
-for dir in proc sys dev dev/pts run; do
-    if [ -d "$SYSROOT/$dir" ] && ! mountpoint -q "$SYSROOT/$dir"; then
-        mount -o bind "/$dir" "$SYSROOT/$dir" 2>/dev/null || true
-    fi
-done
+# 1. Bind mounts for chroot (/proc, /sys, /dev, /dev/pts, /run). No DNS:
+#    nothing is downloaded.
+chroot_enter --no-dns
 
 # 2. Check for separate /boot partition on target disk and mount if unmounted
 if [ -d "$SYSROOT/boot" ] && ! mountpoint -q "$SYSROOT/boot"; then
@@ -50,7 +74,7 @@ if [ -d "$SYSROOT/boot" ] && ! mountpoint -q "$SYSROOT/boot"; then
     if [ -n "$boot_dev" ] && [ -b "/dev/$boot_dev" ]; then
         if grep -qE '\s+/boot\s+' "$SYSROOT/etc/fstab" 2>/dev/null; then
             log "Mounting separate /boot partition /dev/$boot_dev to $SYSROOT/boot"
-            mount "/dev/$boot_dev" "$SYSROOT/boot" 2>/dev/null || true
+            grub_mount "/dev/$boot_dev" /boot
         fi
     fi
 fi
@@ -60,7 +84,7 @@ if [ -d "$SYSROOT/boot/efi" ] && ! mountpoint -q "$SYSROOT/boot/efi"; then
     efi_dev=$(lsblk -rf /dev/disk/by-id/google-${disk:-affected-disk} 2>/dev/null | grep -iE 'vfat|fat|msdos' | head -1 | awk '{print $1}')
     if [ -n "$efi_dev" ] && [ -b "/dev/$efi_dev" ]; then
         log "Mounting EFI partition /dev/$efi_dev to $SYSROOT/boot/efi"
-        mount "/dev/$efi_dev" "$SYSROOT/boot/efi" 2>/dev/null || true
+        grub_mount "/dev/$efi_dev" /boot/efi
     fi
 fi
 
@@ -124,7 +148,7 @@ if [ -s "$SYSROOT/boot/grub/grub.cfg" ] && [ ! -f "$SYSROOT/boot/grub/grub.cfg.g
     cp "$SYSROOT/boot/grub/grub.cfg" "$SYSROOT/boot/grub/grub.cfg.gce-repair-backup" 2>/dev/null || true
 fi
 if [ "$is_debian" = true ] && [ -x "$SYSROOT/usr/sbin/update-grub" ]; then
-    chroot "$SYSROOT" update-grub 2>&1 | tee -a "$LOGFILE"
+    chroot_exec update-grub 2>&1 | tee -a "$LOGFILE"
     if [ ${PIPESTATUS[0]} -eq 0 ] && [ -s "$SYSROOT/boot/grub/grub.cfg" ]; then
         fixes=$((fixes + 1))
         repair_line "[FIXED] grub: Successfully regenerated /boot/grub/grub.cfg via update-grub"
@@ -152,7 +176,7 @@ elif [ -x "$SYSROOT/usr/sbin/grub2-mkconfig" ] || [ -x "$SYSROOT/sbin/grub2-mkco
     if [ -s "$SYSROOT/$cfg_dest" ] && [ ! -f "$SYSROOT/$cfg_dest.gce-repair-backup" ]; then
         cp "$SYSROOT/$cfg_dest" "$SYSROOT/$cfg_dest.gce-repair-backup" 2>/dev/null || true
     fi
-    chroot "$SYSROOT" "$mkconfig_cmd" -o "$cfg_dest" 2>&1 | tee -a "$LOGFILE"
+    chroot_exec "$mkconfig_cmd" -o "$cfg_dest" 2>&1 | tee -a "$LOGFILE"
     if [ ${PIPESTATUS[0]} -eq 0 ] && [ -s "$SYSROOT/$cfg_dest" ]; then
         fixes=$((fixes + 1))
         repair_line "[FIXED] grub: Successfully regenerated $cfg_dest via grub2-mkconfig"
@@ -166,7 +190,7 @@ elif [ -x "$SYSROOT/usr/sbin/grub2-mkconfig" ] || [ -x "$SYSROOT/sbin/grub2-mkco
         fi
     fi
 elif [ -x "$SYSROOT/usr/sbin/grub-mkconfig" ]; then
-    chroot "$SYSROOT" grub-mkconfig -o /boot/grub/grub.cfg 2>&1 | tee -a "$LOGFILE"
+    chroot_exec grub-mkconfig -o /boot/grub/grub.cfg 2>&1 | tee -a "$LOGFILE"
     if [ ${PIPESTATUS[0]} -eq 0 ] && [ -s "$SYSROOT/boot/grub/grub.cfg" ]; then
         fixes=$((fixes + 1))
         repair_line "[FIXED] grub: Successfully regenerated /boot/grub/grub.cfg via grub-mkconfig"
@@ -210,7 +234,7 @@ else
     else
         # Name the target: without it, grub-install takes the firmware of the
         # rescue VM, which can be UEFI although this disk boots with BIOS.
-        chroot "$SYSROOT" "$grub_inst" --target=i386-pc "$target_disk" 2>&1 | tee -a "$LOGFILE"
+        chroot_exec "$grub_inst" --target=i386-pc "$target_disk" 2>&1 | tee -a "$LOGFILE"
         rc=${PIPESTATUS[0]}
         if [ "$rc" -eq 0 ]; then
             fixes=$((fixes + 1))
@@ -230,6 +254,8 @@ else
         repair_result "FAILED:0 fixes applied"
     fi
 fi
+
+grub_release
 
 fi # end sysroot guard
 

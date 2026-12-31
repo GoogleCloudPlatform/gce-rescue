@@ -35,6 +35,8 @@ from gce_rescue_v2.utils.report_formatter import DiagnosisReportFormatter
 
 SCRIPT = (Path(__file__).parent.parent / 'startup_scripts' / 'fixes'
           / 'selinux_fix.sh')
+CHROOT_LIB = SCRIPT.parent / 'lib' / 'chroot.sh'
+CHROOT_DNS_HEADER = '# gce-rescue: temporary DNS settings used during repair'
 
 POLICY_FAIL = 'Failed to load SELinux policy, freezing.'
 RELABEL = '*** Warning -- SELinux targeted policy relabel is required. ***'
@@ -382,13 +384,21 @@ needs_bash = pytest.mark.skipif(
 HARNESS = r'''
 export LOGFILE="$WORK/log"
 GCE_SELINUX_FIX_LIB_ONLY=1
+source "$CHROOT_LIB"
 source "$SCRIPT" 2>/dev/null
 SYSROOT="$ROOT"
-SELINUX_HOST_RESOLV="$WORK/host-resolv.conf"
-mountpoint() { [ "$2" = "$SYSROOT" ]; }
+CHROOT_HOST_RESOLV="$WORK/host-resolv.conf"
+# The partition an fstab entry names; the real lookup needs a disk.
+selinux_resolve_spec() { echo "/dev/fake-${1#LABEL=}"; }
+mountpoint() {
+    [ "$2" = "$SYSROOT" ] || grep -qxF "$2" "$WORK/mounted" 2>/dev/null
+}
 sync() { :; }
 timeout() { shift; "$@"; }
-mount() { echo "mount $*" >> "$WORK/mounts"; }
+mount() {
+    echo "mount $*" >> "$WORK/mounts"
+    echo "${*: -1}" >> "$WORK/mounted"
+}
 umount() { echo "umount $*" >> "$WORK/mounts"; }
 fake_pm() {
     local verb pkg t
@@ -543,9 +553,17 @@ class FakeRoot:
         f = self.work / name
         return f.read_text().splitlines() if f.exists() else []
 
+    def resolv_during_pm(self) -> str:
+        """The DNS settings the package manager saw, without the helper's
+        header line."""
+        header, rest = (self.work / 'resolv-during-pm').read_text().split('\n', 1)
+        assert header.startswith(CHROOT_DNS_HEADER)
+        return rest
+
     def run(self, findings='', pm='fail', grubby='noop'):
         env = dict(os.environ)
-        env.update({'SCRIPT': SCRIPT.as_posix(), 'ROOT': self.root.as_posix(),
+        env.update({'SCRIPT': SCRIPT.as_posix(),
+                    'CHROOT_LIB': CHROOT_LIB.as_posix(), 'ROOT': self.root.as_posix(),
                     'WORK': self.work.as_posix(),
                     'GCE_SELINUX_FINDINGS': findings,
                     'FAKE_PM': pm, 'FAKE_GRUBBY': grubby})
@@ -760,7 +778,7 @@ class TestPolicyReinstall:
         root = FakeRoot(tmp_path, policy='missing', tools=('dnf',))
         res = root.run(LOAD_FAIL, pm='ok')
         assert res.result == 'SUCCESS:1', res
-        assert (root.work / 'resolv-during-pm').read_text() == HOST_RESOLV
+        assert root.resolv_during_pm() == HOST_RESOLV
         assert (root.root / 'etc/resolv.conf').read_text() == TARGET_RESOLV
         # The resolv.conf backup is dropped once it is restored.
         assert not any(p.name == 'etc_resolv.conf' for p in root.backups())
@@ -770,7 +788,7 @@ class TestPolicyReinstall:
                         resolv=None)
         res = root.run(LOAD_FAIL, pm='ok')
         assert res.result == 'SUCCESS:1', res
-        assert (root.work / 'resolv-during-pm').read_text() == HOST_RESOLV
+        assert root.resolv_during_pm() == HOST_RESOLV
         assert not (root.root / 'etc/resolv.conf').exists()
 
     def test_symlinked_target_resolv_restored(self, tmp_path):
@@ -783,10 +801,11 @@ class TestPolicyReinstall:
             pytest.skip('symlinks not available')
         res = root.run(LOAD_FAIL, pm='ok')
         assert res.result == 'SUCCESS:1', res
-        assert (root.work / 'resolv-during-pm').read_text() == HOST_RESOLV
+        assert root.resolv_during_pm() == HOST_RESOLV
         assert link.is_symlink()
         assert os.readlink(link) == '/run/systemd/resolve/stub-resolv.conf'
-        assert not (root.root / 'etc/resolv.conf.gce-rescue-orig').exists()
+        assert [p.name for p in (root.root / 'etc').glob('resolv.conf*')] == [
+            'resolv.conf']
 
     def test_bind_mounts_undone_in_reverse(self, tmp_path):
         root = FakeRoot(tmp_path, policy='missing', tools=('dnf',))
@@ -796,15 +815,45 @@ class TestPolicyReinstall:
         assert res.result == 'SUCCESS:1', res
         base = root.root.as_posix()
         assert root.work_lines('mounts') == [
-            f'mount -o bind /dev {base}/dev',
             f'mount -o bind /proc {base}/proc',
             f'mount -o bind /sys {base}/sys',
+            f'mount -o bind /dev {base}/dev',
             f'mount -o bind /run {base}/run',
             f'umount {base}/run',
+            f'umount {base}/dev',
             f'umount {base}/sys',
             f'umount {base}/proc',
-            f'umount {base}/dev',
         ]
+
+    @pytest.mark.parametrize('policy, cmdline, findings, pm, bls, expected', [
+        ('missing', 'quiet', LOAD_FAIL, 'ok', True, 'SUCCESS:'),
+        ('missing', 'quiet', LOAD_FAIL, 'fail', True, 'SUCCESS:'),
+        ('missing', 'quiet', LOAD_FAIL, 'fail', False, 'FAILED:'),
+        ('valid', 'autorelabel=1', LOOP, 'fail', True, 'SUCCESS:'),
+    ], ids=['reinstalled', 'selinux-0', 'no-boot-entries', 'autorelabel'])
+    def test_separate_boot_unmounted_before_the_binds(
+            self, tmp_path, policy, cmdline, findings, pm, bls, expected):
+        root = FakeRoot(tmp_path, policy=policy, cmdline=cmdline, bls=bls,
+                        tools=('dnf',))
+        for d in ('proc', 'run'):
+            (root.root / d).mkdir()
+        (root.root / 'etc/fstab').write_text(
+            'LABEL=BOOT /boot ext4 defaults 0 2\n'
+            'LABEL=EFI /boot/efi vfat defaults 0 2\n')
+        # Mounted by the base script, so it must stay mounted.
+        base = root.root.as_posix()
+        (root.work / 'mounted').write_text(f'{base}/proc\n')
+        res = root.run(findings, pm=pm)
+        assert res.result.startswith(expected), res
+        assert root.work_lines('mounts') == [
+            f'mount -o bind /run {base}/run',
+            f'mount /dev/fake-BOOT {base}/boot',
+            f'mount /dev/fake-EFI {base}/boot/efi',
+            f'umount {base}/boot/efi',
+            f'umount {base}/boot',
+            f'umount {base}/run',
+        ]
+        assert (root.root / 'etc/resolv.conf').read_text() == TARGET_RESOLV
 
     def test_mounts_and_dns_undone_on_failure(self, tmp_path):
         root = FakeRoot(tmp_path, policy='missing', tools=('dnf',))
