@@ -308,7 +308,8 @@ class TestFixExecutionOrdering:
                 {'category': 'zeta_future', 'severity': 'critical'},
                 {'category': 'grub', 'severity': 'critical'},
                 {'category': 'alpha_future', 'severity': 'critical'},
-                {'category': 'fstab', 'severity': 'critical'},
+                {'category': 'fstab', 'severity': 'critical',
+                 'detected_pattern': 'UUID=1234-abcd does not exist'},
             ]
         }
         with patch(
