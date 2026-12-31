@@ -1,6 +1,7 @@
 """Pre-flight validation helpers for CLI commands."""
 
 import sys
+from pathlib import Path
 from typing import Optional
 
 
@@ -122,6 +123,29 @@ _DEFAULT_IMAGE_PROJECTS = {
 TRUSTED_IMAGE_CONSTRAINT = 'constraints/compute.trustedImageProjects'
 
 
+def check_fix_script_os(vm_info, fix_script: Optional[str]) -> Optional[str]:
+    """Pre-flight: is the --fix-script file made for the OS of the VM?
+
+    Only the suffix is checked: .sh is for Linux, .ps1 for Windows, any other
+    name is accepted. Used by both handle_rescue and handle_repair.
+
+    Returns:
+        An error message, None if the script can be used.
+    """
+    from ..utils.os_detection import detect_os_type
+    script_os = {'.sh': 'linux', '.ps1': 'windows'}.get(
+        Path(fix_script or '').suffix.lower())
+    vm_os = detect_os_type(vm_info)
+    if script_os in (None, vm_os):
+        return None
+    return (
+        f"--fix-script OS mismatch: VM is {vm_os}, but {fix_script} is for"
+        f" {script_os}.\n"
+        "      Use a bash script (.sh) for Linux and a PowerShell script"
+        " (.ps1) for Windows."
+    )
+
+
 def resolve_rescue_image_project(vm_info, rescue_image_url=None) -> str:
     """Return the GCP project the rescue image will come from.
 
@@ -231,6 +255,75 @@ def check_image_org_policy(compute, project, image_project, command='rescue',
         f"--rescue-image=projects/{example_project}/global/images/IMAGE\n"
         f"\n"
         f"  (An image family also works: .../global/images/family/FAMILY)"
+    )
+
+
+def check_rescue_image_firmware(compute, vm_info, project, zone, instance_name,
+                                session_id, command, mode,
+                                rescue_image_url=None) -> Optional[str]:
+    """Pre-flight: does the rescue image have the firmware setting of the VM?
+
+    Compute Engine only accepts a boot disk whose UEFI setting is the one of
+    the VM, so a rescue disk from another image is refused after the VM was
+    stopped. Checks --rescue-image, or else the default image for the VM's
+    OS and architecture.
+
+    Returns:
+        An error message if the two differ, else None. Also None when the
+        firmware of the VM or of the image is not known: then Compute Engine
+        decides, see RESCUE_IMAGE_FIRMWARE in core.error_messages.
+    """
+    from ..core.config import RescueConfig, build_user_agent
+    from ..orchestration.rescue import RescueOrchestrator
+    from ..utils.os_detection import (
+        BOOT_MODE_UEFI, BOOT_MODE_UNKNOWN, boot_mode_from_features,
+        detect_architecture, detect_boot_mode, detect_os_type,
+    )
+
+    vm_mode = detect_boot_mode(vm_info)
+    if vm_mode == BOOT_MODE_UNKNOWN:
+        return None
+
+    image_url = rescue_image_url
+    if not image_url:
+        config = RescueConfig()
+        if detect_os_type(vm_info) == 'windows':
+            image = (config.windows_rescue_image_project,
+                     config.windows_rescue_image_family)
+        elif detect_architecture(vm_info) == 'arm64':
+            image = (config.arm64_rescue_image_project,
+                     config.arm64_rescue_image_family)
+        else:
+            image = (config.rescue_image_project, config.rescue_image_family)
+        image_url = 'projects/{}/global/images/family/{}'.format(*image)
+
+    tracked = _create_tracked_client(compute, build_user_agent(
+        session_id=session_id, command=command, mode=mode,
+        step='image-preflight-firmware'))
+    try:
+        image_mode = boot_mode_from_features(
+            RescueOrchestrator.fetch_custom_image(tracked, image_url))
+    except Exception:  # pylint: disable=broad-except
+        return None  # unreadable -> let the operation proceed
+
+    if image_mode in (vm_mode, BOOT_MODE_UNKNOWN):
+        return None
+
+    needed = 'with' if vm_mode == BOOT_MODE_UEFI else 'without'
+    return (
+        f"Rescue image does not match the firmware of the VM.\n"
+        f"  VM boots with:    {vm_mode.upper()}\n"
+        f"  Image boots with: {image_mode.upper()} ({image_url})\n"
+        f"\n"
+        f"Compute Engine would refuse the rescue disk. Nothing was changed.\n"
+        f"Use an image {needed} the UEFI_COMPATIBLE guest OS feature:\n"
+        f"  $ gce-rescue {command} {instance_name} --zone={zone} "
+        f"--project={project} "
+        f"--rescue-image=projects/PROJECT/global/images/IMAGE\n"
+        f"\n"
+        f"To see the features of an image, run:\n"
+        f"  $ gcloud compute images describe IMAGE --project=PROJECT "
+        f"--format='value(guestOsFeatures[].type)'"
     )
 
 

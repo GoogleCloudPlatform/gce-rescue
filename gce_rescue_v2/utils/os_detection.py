@@ -312,17 +312,30 @@ def detect_boot_mode(vm: Dict[str, Any]) -> str:
     if boot_disk is None:
         return BOOT_MODE_UNKNOWN
 
+    boot_mode = boot_mode_from_features(boot_disk)
+    if (boot_mode != BOOT_MODE_UEFI
+            and (vm.get('shieldedInstanceConfig') or {}).get('enableSecureBoot')):
+        return BOOT_MODE_UEFI
+    return boot_mode
+
+
+def boot_mode_from_features(resource: Dict[str, Any]) -> str:
+    """Firmware mode of a disk or image, from its guest OS features.
+
+    Args:
+        resource: Attached disk or image resource from GCP API
+
+    Returns:
+        BOOT_MODE_UEFI, BOOT_MODE_BIOS, or BOOT_MODE_UNKNOWN when the
+        resource lists no guest OS features.
+    """
     features = {
         feature.get('type')
-        for feature in boot_disk.get('guestOsFeatures') or []
+        for feature in resource.get('guestOsFeatures') or []
         if isinstance(feature, dict)
     }
     if 'UEFI_COMPATIBLE' in features:
         return BOOT_MODE_UEFI
-
-    if (vm.get('shieldedInstanceConfig') or {}).get('enableSecureBoot'):
-        return BOOT_MODE_UEFI
-
     return BOOT_MODE_BIOS if features else BOOT_MODE_UNKNOWN
 
 

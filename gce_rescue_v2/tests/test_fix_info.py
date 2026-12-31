@@ -436,9 +436,9 @@ class TestShippedFixInfo:
     def test_machine_id_fix_guidance_loaded(self):
         assert 'machine_id' in CATEGORY_FIX_GUIDANCE
 
-    def test_machine_id_is_not_auto_repairable(self):
-        """machine_id stays auto_repair: false until machine_id_fix.sh lands."""
-        assert 'machine_id' not in SUPPORTED_FIX_CATEGORIES
+    def test_machine_id_is_auto_repairable(self):
+        """machine_id_fix.sh regenerates /etc/machine-id."""
+        assert 'machine_id' in SUPPORTED_FIX_CATEGORIES
 
     def test_machine_id_patterns_have_fixes(self):
         """Every machine_id pattern should have at least one fix suggestion."""

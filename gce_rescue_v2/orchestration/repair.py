@@ -8,6 +8,7 @@ Supported fix categories (filesystem/initramfs/grub scripts land with this
 change):
     - fstab: Comments out invalid UUID/device/label entries
     - filesystem: Repairs the filesystem (fsck) before the mount attempt
+    - machine_id: Regenerates a missing or invalid /etc/machine-id
     - initramfs: Rebuilds the initramfs inside the target chroot
     - selinux: Schedules a full relabel, switches SELINUXTYPE= to the
       installed policy or reinstalls a missing one, removes an autorelabel
@@ -59,8 +60,8 @@ from ..utils.os_detection import detect_boot_mode, detect_os_flavor
 # for backward compatibility; RESCUE_COMPLETE_MARKER is the marker used by
 # the rescue startup script).
 from .compose import (
-    RESCUE_COMPLETE_MARKER, compose_startup_script, is_safe_repair_target,
-    strip_shebang,
+    REPAIR_RESULT_MARKER, RESCUE_COMPLETE_MARKER, compose_startup_script,
+    is_safe_repair_target, strip_shebang,
 )
 from .checkpoint import CheckpointManager
 from .rescue import RescueOrchestrator
@@ -68,7 +69,6 @@ from .restore import RestoreOrchestrator
 
 # Marker prefixes emitted by fix scripts to serial console
 REPAIR_LINE_MARKER = 'GCE-REPAIR-LINE:'
-REPAIR_RESULT_MARKER = 'GCE-REPAIR-RESULT:'
 
 # systemd device units on the console, e.g. 'dev-sdc.device' or
 # 'dev-disk-by\x2duuid-<uuid>.device' (escaped form, before decoding).
@@ -155,16 +155,18 @@ def systemd_device_unit_to_fstab_target(unit: str) -> Optional[str]:
 #   2. disk_full — expand partition/filesystem and reclaim space before
 #      later fixes (initramfs, grub) write new files to the boot disk.
 #   3. fstab — mount-config edits on the now-clean filesystem.
-#   4. initramfs — rebuild the initrd after config changes.
-#   5. selinux — a relabel only matters once the disk mounts and the kernel
+#   4. machine_id — before the repairs that run kernel and GRUB tools, which
+#      read /etc/machine-id.
+#   5. initramfs — rebuild the initrd after config changes.
+#   6. selinux — a relabel only matters once the disk mounts and the kernel
 #      boots, so it follows the disk, filesystem and initramfs fixes.
-#   6. grub — last on Linux, because GRUB config regeneration must see the
+#   7. grub — last on Linux, because GRUB config regeneration must see the
 #      rebuilt initrd to reference the correct images.
-#   7. windows_boot_manager — Windows BCD rebuild via windows_bcd_fix.ps1.
+#   8. windows_boot_manager — Windows BCD rebuild via windows_bcd_fix.ps1.
 # Categories not listed here keep their diagnosis order, after the known ones.
 FIX_EXECUTION_ORDER = [
-    'filesystem', 'disk_full', 'fstab', 'initramfs', 'selinux', 'grub',
-    'windows_boot_manager',
+    'filesystem', 'disk_full', 'fstab', 'machine_id', 'initramfs', 'selinux',
+    'grub', 'windows_boot_manager',
 ]
 
 # Explicit script filename overrides for categories whose fix script does not
@@ -200,6 +202,9 @@ SNAPSHOT_REQUIRED_CATEGORIES = {
 # lacks the disk driver looks "healthy" for the first three minutes. The
 # wait ends early as soon as the boot reaches userspace.
 INITRAMFS_BOOT_WAIT_SECONDS = 270
+
+# A missing systemd device can take 90 seconds to fail on a normal boot.
+BOOT_WAIT_SECONDS = 150
 
 # Post-restore boot check after an SELinux repair: a scheduled relabel
 # (/.autorelabel) runs before the boot reaches userspace, rewrites the label
@@ -561,8 +566,8 @@ class RepairOrchestrator:
         """Return list of categories from diagnosis that have fix scripts.
 
         The list is sorted into FIX_EXECUTION_ORDER (filesystem, disk_full,
-        fstab, initramfs, selinux, grub) so fix scripts always compose in
-        dependency order; unknown categories keep their diagnosis order
+        fstab, machine_id, initramfs, selinux, grub) so fix scripts always
+        compose in dependency order; unknown categories keep their diagnosis order
         after the known ones.
         filesystem is excluded when its findings only name non-boot devices
         (see _filesystem_errors_on_boot_disk); initramfs is excluded when a
@@ -1148,8 +1153,14 @@ class RepairOrchestrator:
                 # rescue command's messaging (#133). Category floors can raise
                 # the timeout, so the number tells the user what was tried.
                 vr = getattr(rescue, 'verification_result', None)
-                if vr and vr.details and vr.details.get('timed_out'):
-                    secs = vr.details.get('timeout_seconds')
+                details = (vr.details if vr else None) or {}
+                mount_error = details.get('console_error')
+                if mount_error:
+                    self._log_error(
+                        f"The affected disk was not mounted: {mount_error}"
+                    )
+                elif details.get('timed_out'):
+                    secs = details.get('timeout_seconds')
                     self._log_error(
                         f"Startup verification timed out after {secs}s. "
                         "The disk may not have mounted."
@@ -1167,11 +1178,12 @@ class RepairOrchestrator:
                     )
                 for fix_line in repair_results.get('fix_lines', []):
                     self._log_error(f"  {fix_line}")
-                self._log_error(
-                    "A long-running fix (fsck, initramfs rebuild) may still "
-                    "be executing - check the serial console before "
-                    "restoring, or the restore can interrupt it mid-write."
-                )
+                if not mount_error:
+                    self._log_error(
+                        "A long-running fix (fsck, initramfs rebuild) may "
+                        "still be executing - check the serial console before "
+                        "restoring, or the restore can interrupt it mid-write."
+                    )
                 self._log_error(
                     "VM is in rescue mode for manual investigation."
                 )
@@ -2029,7 +2041,6 @@ class RepairOrchestrator:
         """
         from ..core.diagnosis import analyze_serial_output, latest_boot_completed
 
-        BOOT_WAIT_SECONDS = 45
         POLL_SECONDS = 15
         deadline = max(
             [BOOT_WAIT_SECONDS]
@@ -2074,7 +2085,9 @@ class RepairOrchestrator:
             serial_output = ''
             waited = 0
             while True:
-                step = min(POLL_SECONDS, deadline - waited)
+                step = min(
+                    45 if waited == 0 else POLL_SECONDS, deadline - waited
+                )
                 for i in range(step):
                     sys.stdout.write(
                         f"\rVerifying boot (waiting {deadline - waited - i}s "
@@ -2083,19 +2096,15 @@ class RepairOrchestrator:
                     sys.stdout.flush()
                     time.sleep(1)
                 waited += step
-                # The first look happens at the classic 45 s mark so short
-                # waits behave as before; later looks only end the wait early
-                # when the boot has visibly completed on serial port 1.
-                if waited >= deadline:
-                    _, serial_output = _fetch_serial()
+                port1_output, serial_output = _fetch_serial()
+                boot_completed = latest_boot_completed(port1_output)
+                if boot_completed:
+                    self._log_debug(
+                        f"Boot completed after {waited}s; verifying now"
+                    )
                     break
-                if waited >= BOOT_WAIT_SECONDS:
-                    port1_output, serial_output = _fetch_serial()
-                    if latest_boot_completed(port1_output):
-                        self._log_debug(
-                            f"Boot completed after {waited}s; verifying now"
-                        )
-                        break
+                if waited >= deadline:
+                    break
 
             if latest_boot_only:
                 serial_output = latest_boot_output(serial_output)
@@ -2117,6 +2126,9 @@ class RepairOrchestrator:
             sys.stdout.flush()
 
             if diagnosis.diagnosis_status == 'healthy':
+                if not boot_completed:
+                    self._log_debug("Boot completion could not be confirmed")
+                    return {'verified': None, 'errors': []}
                 self._log_debug("Boot verification: VM is booting normally")
                 return {'verified': True, 'errors': []}
             elif diagnosis.diagnosis_status == 'boot_errors_detected':

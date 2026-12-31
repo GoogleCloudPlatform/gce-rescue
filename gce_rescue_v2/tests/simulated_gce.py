@@ -58,6 +58,9 @@ _RESCUE_DISK_RE = re.compile(r'^rescue-disk-\d+$')
 _DURATION = {'stop': 12, 'start': 8}
 _DEFAULT_DURATION = 3
 
+# The only image without UEFI_COMPATIBLE.
+BIOS_IMAGE = 'bios-image'
+
 _MACHINE_TYPES = [
     {'name': 'e2-small', 'memoryMb': 2048, 'guestCpus': 2},
     {'name': 'e2-medium', 'memoryMb': 4096, 'guestCpus': 2},
@@ -116,6 +119,11 @@ def _build_client(service, version, credentials=None, requestBuilder=None,
     return client
 
 
+def _guest_os_features(uefi: bool) -> List[Dict[str, str]]:
+    return [{'type': 'VIRTIO_SCSI_MULTIQUEUE'}] + (
+        [{'type': 'UEFI_COMPATIBLE'}] if uefi else [])
+
+
 class ApiError(Exception):
     """An error response of the API."""
 
@@ -156,8 +164,14 @@ class SimulatedGCE:
         self.console_fault = ''
         # What the repair script reports once it has run.
         self.fix_line = '[FIXED] fstab: entry'
+        # What the startup script of the rescue VM prints, if not its normal
+        # end. Without GCE-RESCUE-COMPLETE it does not finish.
+        self.startup_output: Optional[str] = None
         self.serial = ''
         self._console_later: List[tuple] = []
+        # Firmware of the VM; a new boot disk must have the same setting. None
+        # accepts every disk. set_firmware() also lists it on the boot disk.
+        self.uefi: Optional[bool] = None
         self.snapshots: Dict[str, Dict[str, Any]] = {}
         self.snapshot_status = 'READY'
         # Instance groups the VM is in, e.g. 'zones/us-central1-a/web'.
@@ -274,6 +288,18 @@ class SimulatedGCE:
             operation['done_at'] for operation in self._operations.values()])
         self._settle()
 
+    def set_firmware(self, uefi: bool, listed: bool = True):
+        """Let the VM boot with UEFI or BIOS.
+
+        Args:
+            uefi: Whether the VM boots with UEFI.
+            listed: Whether the boot disk lists its guest OS features. Those
+                of older images do not.
+        """
+        self.uefi = uefi
+        if listed:
+            self.vm['disks'][0]['guestOsFeatures'] = _guest_os_features(uefi)
+
     def operation_error(self, operation: Dict[str, Any]) -> Optional[str]:
         """The error of a finished operation, None if it succeeded."""
         return self._operations[operation['name']]['error']
@@ -385,6 +411,8 @@ class SimulatedGCE:
         else:
             raise ApiError(404, f'{url.path} was not found')
 
+        if path[:2] == ['images', 'family']:
+            path = ['images', path[2]]
         resource = path[0] if path else 'project'
         name = path[1] if len(path) > 1 else None
         verb = path[2] if len(path) > 2 else {
@@ -480,14 +508,21 @@ class SimulatedGCE:
         """The rescue OS mounts the original disk once it is attached."""
         if self._script_done or not self.in_rescue_mode():
             return
-        script = self.metadata().get('startup-script', '')
+        metadata = self.metadata()
+        script = (metadata.get('startup-script', '')
+                  + metadata.get('windows-startup-script-ps1', ''))
         if 'GCE-RESCUE-COMPLETE' not in script:
             return
         self._script_done = True
+        if self.startup_output is not None:
+            self.serial += self.startup_output
+            return
         if self.console_fault and 'GCE-REPAIR-RESULT' in script:
             self.console_fault = ''
             self.serial += (f'GCE-REPAIR-LINE:{self.fix_line}\n'
                             'GCE-REPAIR-RESULT:SUCCESS:1\n')
+        if '=== Repair fixes completed ===' in script:
+            self.serial += '=== Repair fixes completed ===\n'
         self.serial += 'GCE-RESCUE-COMPLETE\n'
 
     # --- project -----------------------------------------------------------
@@ -495,10 +530,9 @@ class SimulatedGCE:
     def _project_get(self, name, query, payload):
         return {'name': PROJECT}
 
-    def _images_family(self, name, query, payload):
-        return {'name': 'debian-12', 'diskSizeGb': '10'}
-
-    _images_get = _images_family
+    def _images_get(self, name, query, payload):
+        return {'name': name, 'diskSizeGb': '10',
+                'guestOsFeatures': _guest_os_features(name != BIOS_IMAGE)}
 
     def _machineTypes_list(self, name, query, payload):
         self._need('compute.machineTypes.list')
@@ -557,6 +591,7 @@ class SimulatedGCE:
                 'name': name, 'id': str(1001 + len(self._operations)),
                 'sizeGb': str(payload.get('sizeGb', 10)), 'status': 'READY',
                 'description': payload.get('description', ''),
+                'sourceImage': payload.get('sourceImage', ''),
                 'selfLink': f'{_ZONE_URL}/disks/{name}',
             }
         return self._operation(f'insert {name}', query, effect)
@@ -687,6 +722,11 @@ class SimulatedGCE:
             self._need_status('TERMINATED')
             if any(d.get('boot') for d in self.vm['disks']):
                 raise ApiError(400, 'The instance already has a boot disk')
+            image = self.disks[disk].get('sourceImage')
+            if (image and self.uefi is not None
+                    and self.uefi != (not image.endswith(f'/{BIOS_IMAGE}'))):
+                raise ApiError(400, 'UEFI setting must be the same for the '
+                                    'instance and the boot disk.')
 
         def effect():
             attachment = {

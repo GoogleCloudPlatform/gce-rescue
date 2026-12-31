@@ -6,6 +6,7 @@ import pytest
 
 from gce_rescue_v2.orchestration.rescue import RescueOrchestrator
 from gce_rescue_v2.orchestration.checkpoint import CheckpointManager
+from gce_rescue_v2.orchestration.compose import isolate_custom_fix
 from gce_rescue_v2.core.config import RescueConfig
 from gce_rescue_v2.operations.base import OperationResult, BaseOperation
 from gce_rescue_v2.operations import (
@@ -699,7 +700,7 @@ class TestFixScriptComposition:
         fix = 'touch /mnt/sysroot/etc/fixed'
         orch = self._make_orchestrator(fix_script=fix)
         script = orch._generate_startup_script()
-        assert fix in script
+        assert isolate_custom_fix(fix) in script
         # signal_complete (serial marker + guest attribute) relocated after fix
         assert script.rindex('signal_complete') > script.index(fix)
         assert 'REPAIR_TARGETS' not in script
@@ -753,6 +754,38 @@ class TestFixScriptComposition:
         script = orch._generate_startup_script()
         assert 'DISK_NAME_PLACEHOLDER' not in script
         assert 'PASSWORD_PLACEHOLDER' not in script
+
+
+class TestFixScriptResult:
+    """How the custom fix script ended, read from the serial console."""
+
+    ENDED = '=== Repair fixes completed ===\n'
+    FAILED = 'GCE-REPAIR-RESULT:FAILED:'
+
+    @pytest.mark.parametrize('reads, status, error', [
+        ([ENDED], 'completed', None),
+        ([f'{FAILED}exit code 1\n{ENDED}'], 'failed', 'exit code 1'),
+        ([f'x: {FAILED}no space\r\nx: {FAILED}exit code 1\r\n{ENDED}'],
+         'failed', 'no space; exit code 1'),
+        ([f'{FAILED}bad \x1b[2J\n'], 'failed', 'bad \\x1b[2J'),
+        # The console can be behind the completion signal, or not readable.
+        (['', f'{FAILED}exit code 1\n{ENDED}'], 'failed', 'exit code 1'),
+        ([OSError('timeout'), '', ENDED], 'completed', None),
+        (['', '', ''], 'unknown', None),
+        ([OSError('denied')] * 3, 'unknown', None),
+    ])
+    def test_result(self, monkeypatch, reads, status, error):
+        monkeypatch.setattr(time, 'sleep', lambda seconds: None)
+        compute = MagicMock()
+        read = compute.instances.return_value.getSerialPortOutput.return_value
+        read.execute.side_effect = [
+            r if isinstance(r, Exception) else {'contents': r} for r in reads]
+        orch = RescueOrchestrator(compute=compute, project='p', zone='z',
+                                  vm_name='vm-1')
+        orch._read_fix_script_result()
+        assert orch.fix_script_status == status
+        assert orch.fix_script_error == error
+        assert read.execute.call_count == len(reads)
 
 
 class TestFixScriptPremountValidation:
