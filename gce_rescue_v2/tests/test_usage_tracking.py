@@ -141,7 +141,10 @@ class TestRepairFixLabel:
             return {'status': 'success'}
 
         with patch.object(orch, '_run_repair_flow', side_effect=_flow):
-            orch.execute(_diagnosis('grub', 'fstab'))
+            diagnosis = _diagnosis('grub', 'fstab')
+            diagnosis['boot_errors'][1]['detected_pattern'] = (
+                'UUID=1234-abcd does not exist')
+            orch.execute(diagnosis)
 
         assert ' fix/fstab+grub step/serial-parse' in captured['ua']
         # The script-generation instance lookup already carries it
