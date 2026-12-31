@@ -5524,6 +5524,24 @@ class TestAnalyzeSerialOutputOsScoping:
         assert linux_names == unknown_names
         assert 'filesystem_bad_superblock' in linux_names
 
+    def test_windows_data_disk_keeps_linux_checks(self):
+        """Only the boot disk tells the OS of the VM (#381)."""
+        vm_info = {
+            'status': 'RUNNING',
+            'disks': [
+                {'boot': True, 'licenses': [
+                    'projects/debian-cloud/global/licenses/debian-12']},
+                {'boot': False, 'guestOsFeatures': [{'type': 'WINDOWS'}]},
+            ],
+        }
+        compute = _make_compute(vm_info, (
+            "[    0.000000] Linux version 6.1.0-18-cloud-amd64 (gcc) #1 SMP\n"
+            "mount: /mnt/data: special device /dev/sdb does not exist.\n"))
+        op = DiagnoseOperation(compute, 'proj', 'zone-a', _make_logger())
+        data = op.execute('test-vm').rollback_data
+        assert [e['name'] for e in data['boot_errors']] == [
+            'fstab_device_not_exist']
+
 
 # ---------------------------------------------------------------------------
 # TestDiagnoseWindowsSerialPort2
