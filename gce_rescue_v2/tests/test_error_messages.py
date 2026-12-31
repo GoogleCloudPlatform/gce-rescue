@@ -7,7 +7,9 @@ from gce_rescue_v2.core.error_messages import (
     TRUSTED_IMAGE_BLOCKED,
     PERMISSION_DENIED,
     MACHINE_TYPE_CHANGE_FAILED,
+    DISK_ATTACH_FAILED,
     DISK_CREATE_FAILED,
+    DISK_NAME_EXISTS,
     VM_NOT_FOUND,
 )
 
@@ -64,6 +66,34 @@ class TestMachineTypeChangeMapping:
     def test_other_operations_unaffected(self):
         err = "Quota 'CPUS' exceeded. Limit: 24.0 in region us-central1."
         assert get_error_suggestion(err, operation='create_disk') is DISK_CREATE_FAILED
+
+
+class TestDiskNameExists:
+    """Issue #378: a failed disk creation is not reported as a failed attach."""
+
+    ERR = ("The resource 'projects/p/zones/z/disks/rescue-disk-1763370950403123'"
+           " already exists")
+
+    def test_create_disk(self):
+        assert get_error_suggestion(self.ERR, operation='create_disk') is DISK_NAME_EXISTS
+
+    def test_attach_is_unaffected(self):
+        err = "The disk resource 'projects/p/zones/z/disks/d' is already attached"
+        assert get_error_suggestion(err, operation='attach_disk') is DISK_ATTACH_FAILED
+
+    def test_digits_of_a_disk_name_are_not_a_status(self):
+        for digits in ('403', '404'):
+            err = (f"The disk resource 'projects/p/zones/z/disks/rescue-disk-"
+                   f"1763370950{digits}123' is already being used")
+            assert get_error_suggestion(err, operation='attach_disk') is None
+        assert (get_error_suggestion('<HttpError 403 when requesting x>')
+                is PERMISSION_DENIED)
+        assert get_error_suggestion('<HttpError 404 when requesting x>') is VM_NOT_FOUND
+
+    def test_shows_the_message_of_the_api(self):
+        out = DISK_NAME_EXISTS.format(
+            zone='z', project='p', disk_name='d', api_message=self.ERR)
+        assert self.ERR in out
 
 
 def test_every_command_names_the_project():
