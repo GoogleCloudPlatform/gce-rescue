@@ -69,3 +69,29 @@ def test_snapshots_of_other_disks_are_left_out():
         _snapshot('pre-rescue-web-2', 'web'),
         _snapshot('pre-rescue-web-3'),  # the API did not say which disk
     ]) == ['pre-rescue-web-2', 'pre-rescue-web-3']
+
+
+def test_all_pages_are_read():
+    """The newest snapshot can be on any page (#391)."""
+    compute = Mock()
+    listing = compute.snapshots.return_value.list
+    listing.return_value.execute.side_effect = [
+        {'items': [_snapshot('pre-rescue-web-1', 'web',
+                             '2026-01-01T00:00:00Z'),
+                   _snapshot('pre-rescue-web-data-4', 'web-data',
+                             '2026-04-01T00:00:00Z')],
+         'nextPageToken': 'page2'},
+        # A page can be empty although more pages follow.
+        {'nextPageToken': 'page3'},
+        {'items': [_snapshot('pre-rescue-web-2', 'web',
+                             '2026-02-01T00:00:00Z'),
+                   _snapshot('pre-rescue-web-3', 'web',
+                             '2026-03-01T00:00:00Z')]},
+    ]
+    found = find_safety_snapshots(compute, 'p', 'z', 'web')
+    assert [s['name'] for s in found] == [
+        'pre-rescue-web-3', 'pre-rescue-web-2', 'pre-rescue-web-1']
+    query = {'project': 'p', 'filter': 'name:pre-rescue-web-*'}
+    assert [c.kwargs for c in listing.call_args_list] == [
+        query, {**query, 'pageToken': 'page2'},
+        {**query, 'pageToken': 'page3'}]
