@@ -14,7 +14,11 @@ import shlex
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from ..core.diagnosis import is_safe_kernel_version, is_safe_root_device
+from ..core.diagnosis import (
+    is_safe_kernel_version,
+    is_safe_repair_target,
+    is_safe_root_device,
+)
 from ..utils.os_detection import BOOT_MODE_BIOS, BOOT_MODE_UEFI, BOOT_MODE_UNKNOWN
 
 # Pattern names handed to the selinux fix script (GCE_SELINUX_FINDINGS). The
@@ -35,16 +39,6 @@ FIXES_ENDED_MARKER = '=== Repair fixes completed ==='
 # is replaced by 'unknown' before it is written into the shell script.
 _SAFE_OS_FLAVOR_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 
-# fstab repair targets (UUID=..., LABEL=..., /dev/..., mount points) come
-# from serial console text, which the guest controls, and are written into
-# a double-quoted shell variable. Only characters such identifiers use are
-# allowed: no quotes, $, backticks, spaces or control characters.
-_SAFE_REPAIR_TARGET_RE = re.compile(r'^[A-Za-z0-9/_.:@+=,-]{1,255}\Z')
-
-
-def is_safe_repair_target(value: object) -> bool:
-    """True if `value` may be written into the REPAIR_TARGETS variable."""
-    return isinstance(value, str) and bool(_SAFE_REPAIR_TARGET_RE.match(value))
 _VALID_BOOT_MODES = frozenset({BOOT_MODE_UEFI, BOOT_MODE_BIOS, BOOT_MODE_UNKNOWN})
 
 # Delimiters for an optional pre-mount block inside a fix script. Code between
