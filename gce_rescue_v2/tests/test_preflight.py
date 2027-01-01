@@ -83,6 +83,45 @@ class TestCheckImageOrgPolicy:
         err = preflight.check_image_org_policy(Mock(), 'gokulr', 'debian-cloud')
         assert err is not None
 
+    @pytest.mark.parametrize('policy, blocked', [
+        # A project in both lists is denied.
+        ({'allowedValues': ['projects/debian-cloud'],
+          'deniedValues': ['projects/debian-cloud']}, True),
+        ({'allowedValues': ['projects/debian-cloud'],
+          'deniedValues': ['projects/other']}, False),
+        ({'allowedValues': ['projects/other'],
+          'deniedValues': ['projects/another']}, True),
+        # 'is:' means the same as no prefix.
+        ({'allowedValues': ['is:projects/debian-cloud']}, False),
+        ({'allowedValues': ['is:projects/other']}, True),
+        ({'deniedValues': ['is:projects/debian-cloud']}, True),
+        ({'deniedValues': ['is:projects/other']}, False),
+        ({'allowedValues': ['projects/debian-cloud'],
+          'deniedValues': ['is:projects/debian-cloud']}, True),
+    ])
+    def test_denied_values_and_is_prefix(self, monkeypatch, policy, blocked):
+        """Both lists count, with and without the 'is:' prefix (#392)."""
+        self._patch_policy(monkeypatch, {'listPolicy': policy})
+        err = preflight.check_image_org_policy(
+            Mock(), 'gokulr', 'debian-cloud')
+        assert (err is not None) == blocked
+
+    def test_hint_names_only_usable_projects(self, monkeypatch):
+        self._patch_policy(monkeypatch, {'listPolicy': {
+            'allowedValues': ['projects/debian-cloud', 'is:projects/approved'],
+            'deniedValues': ['projects/debian-cloud']}})
+        err = preflight.check_image_org_policy(
+            Mock(), 'gokulr', 'debian-cloud')
+        assert 'Allowed image projects:       projects/approved\n' in err
+        assert '--rescue-image=projects/approved/global/images/IMAGE' in err
+
+    def test_own_project_not_blocked_by_denied_values(self, monkeypatch):
+        self._patch_policy(monkeypatch, {'listPolicy': {
+            'allowedValues': ['projects/other'],
+            'deniedValues': ['is:projects/gokulr']}})
+        assert preflight.check_image_org_policy(
+            Mock(), 'gokulr', 'gokulr') is None
+
     def test_fail_open_on_read_error(self, monkeypatch):
         # _fetch returns None when the policy can't be read -> must NOT block
         self._patch_policy(monkeypatch, None)
