@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `repair`: the SELinux, GRUB and disk-full repairs use the shared chroot helper, as the initramfs repair does. The commands inside the affected system are the same. The GRUB repair now unmounts the bind mounts, `/boot` and EFI partitions it mounted when it finishes; before, they stayed mounted. Its commands, and an `xfs_growfs` taken from the affected disk, now run with the fixed `PATH` and C locale of the helper (#273)
 
 ### Fixed
+- `rescue` / `restore`: after rollback starts, an interrupted run no longer offers Continue, which could skip steps already undone and report a false success. If saving rollback intent fails, the run still attempts to restore the VM (#370)
 - `rescue`: two VMs in the same zone can be rescued in the same second. The name of the rescue disk now ends in six random digits; before, the second rescue failed because the name was taken, and was rolled back. When a disk cannot be created, the message of Compute Engine is shown, and a name that is taken is no longer reported as "Failed to attach disk" (#378)
 - `diagnose`: detect a boot blocked indefinitely on `systemd-networkd-wait-online` (minutes elapsed, `no limit`) and exhausted metadata-server retries with `network is unreachable`, instead of reporting the VM healthy; the network guidance now also points at a missing netplan generator (`netplan.io`) leaving `/etc/netplan/*.yaml` unapplied (#277)
 - `rescue`: the Linux mount script mounts the partition that has `/etc` and `/usr`, not the first ext or XFS one, and fails when none does, for example with root on LVM. Before, a disk with `/boot` first had `/boot` mounted and reported success (#314)
@@ -85,6 +86,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `diagnose` / `rescue` / `repair`: a Windows data disk no longer makes a Linux VM look like Windows; the boot disk decides (#381)
 - `diagnose`: mounting a device that does not exist is no longer reported as filesystem corruption (#379)
 - `rescue` / `repair`: the trusted image policy check also reads the denied projects when the policy has an allowed list, and accepts values with the `is:` prefix (#392)
+- `restore` / `repair`: all pages of the snapshot list are read, so the newest safety snapshot is also found in a project with many snapshots (#391)
+- `diagnose`: automatic repair is also recommended when the missing device is an NVMe device or a `/dev/disk/by-partuuid/` or `/dev/disk/by-partlabel/` path (#390)
 
 ## [2.7.1] - 2026-11-23
 

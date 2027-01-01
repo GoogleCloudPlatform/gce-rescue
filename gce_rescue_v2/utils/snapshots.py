@@ -33,12 +33,17 @@ def find_safety_snapshots(compute, project: str, zone: str,
     The name alone is not enough: `pre-rescue-web-*` also matches the
     snapshots of a disk called `web-data`.
     """
-    response = compute.snapshots().list(
-        project=project,
-        filter=f"name:{safety_snapshot_prefix(disk_name)}*"
-    ).execute()
+    query = {'project': project,
+             'filter': f"name:{safety_snapshot_prefix(disk_name)}*"}
+    items = []
+    while True:
+        response = compute.snapshots().list(**query).execute()
+        items.extend(response.get('items', []))
+        if not response.get('nextPageToken'):
+            break
+        query['pageToken'] = response['nextPageToken']
     disk_path = f"/zones/{zone}/disks/{disk_name}"
-    snapshots = [s for s in response.get('items', [])
+    snapshots = [s for s in items
                  if s.get('sourceDisk', disk_path).endswith(disk_path)]
     return sorted(snapshots, key=lambda s: s.get('creationTimestamp', ''),
                   reverse=True)

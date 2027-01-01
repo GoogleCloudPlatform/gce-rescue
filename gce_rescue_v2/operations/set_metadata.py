@@ -593,6 +593,22 @@ class SetMetadataOperation(BaseOperation):
                      if item['key'] not in undo]
                     + [item for item in items if item['key'] in undo])
 
+            # Keep rollback intent until all undo steps have finished. Otherwise
+            # restoring metadata can re-enable Continue after a later failure.
+            current_items = current_metadata.get('items', [])
+            for item in current_items if isinstance(current_items, list) else []:
+                if item.get('key') != CHECKPOINT_KEY:
+                    continue
+                try:
+                    rolling_back = json.loads(item.get('value', '')).get(
+                        'context', {}).get('rollback_started', False)
+                except (ValueError, TypeError, AttributeError):
+                    rolling_back = False
+                if rolling_back:
+                    items = [entry for entry in items
+                             if entry.get('key') != CHECKPOINT_KEY] + [item]
+                break
+
             restore_metadata = {
                 'fingerprint': current_metadata.get('fingerprint'),
                 'items': items
