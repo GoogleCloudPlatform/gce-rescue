@@ -1115,7 +1115,8 @@ class TestFstabFixScript:
                 assert f'#{line}' in result
             else:
                 assert line in result
-        assert (sysroot / 'etc' / 'fstab.gce-repair-backup').exists()
+        backup = sysroot / 'etc' / 'fstab.gce-repair-backup'
+        assert backup.exists() == bool(commented)
         if commented:
             assert 'GCE-REPAIR-LINE:[FIXED]' in proc.stderr
 
@@ -1124,8 +1125,8 @@ class TestFstabFixScript:
         fix_path = (
             Path(__file__).parent.parent / 'startup_scripts' / 'fixes' / 'fstab_fix.sh'
         )
-        (tmp_path / 'etc').mkdir()
-        (tmp_path / 'var' / 'log').mkdir(parents=True)
+        (tmp_path / 'etc').mkdir(exist_ok=True)
+        (tmp_path / 'var' / 'log').mkdir(parents=True, exist_ok=True)
         fstab = tmp_path / 'etc' / 'fstab'
         fstab.write_bytes(content.encode())
         script = setup + fix_path.read_text(encoding='utf-8').replace(
@@ -1228,6 +1229,194 @@ class TestFstabFixScript:
         result, stderr = self._run_fix(tmp_path, content, 'UUID=2', setup)
         assert result == content
         assert 'GCE-REPAIR-RESULT:FAILED:could not write fstab' in stderr
+
+    # Two secondary disks: each repair run below can break on another one.
+    TWO_DISKS = ('UUID=1111 / ext4 defaults 0 1\n'
+                 'UUID=2 /d ext4 defaults 0 2\n'
+                 'UUID=3 /e ext4 defaults 0 2\n')
+
+    # Fails like a full disk: leaves half a backup, then returns an error.
+    BACKUP_FAILS = (
+        'cp() {\n'
+        '  case "$2" in\n'
+        '    *gce-repair-backup*) head -c 10 "$1" > "$2"; return 1 ;;\n'
+        '    *) command cp "$@" ;;\n'
+        '  esac\n'
+        '}\n'
+    )
+
+    # Writing the new fstab fails; putting a backup back works.
+    WRITE_FAILS = (
+        'cp() {\n'
+        '  case "$1:$2" in\n'
+        '    *gce-repair-backup*:*/etc/fstab) command cp "$@" ;;\n'
+        '    *:*/etc/fstab) : > "$2"; return 1 ;;\n'
+        '    *) command cp "$@" ;;\n'
+        '  esac\n'
+        '}\n'
+    )
+
+    @staticmethod
+    def _backups(tmp_path):
+        """The backup files by name, with their content."""
+        paths = (tmp_path / 'etc').glob('fstab.gce-repair-backup*')
+        return {path.name: path.read_bytes().decode() for path in paths}
+
+    @pytest.mark.skipif(
+        sys.platform != 'linux' or shutil.which('bash') is None,
+        reason='runs fstab_fix.sh under bash',
+    )
+    def test_fix_script_second_run_keeps_the_first_backup(self, tmp_path):
+        first, stderr = self._run_fix(tmp_path, self.TWO_DISKS, 'UUID=2')
+        assert self._backups(tmp_path) == {
+            'fstab.gce-repair-backup': self.TWO_DISKS}
+        assert '[INFO]' not in stderr
+
+        _, stderr = self._run_fix(tmp_path, first, 'UUID=3')
+
+        backups = self._backups(tmp_path)
+        assert backups.pop('fstab.gce-repair-backup') == self.TWO_DISKS
+        [(name, content)] = backups.items()
+        assert content == first
+        assert ('GCE-REPAIR-LINE:[INFO] fstab: The fstab from before this '
+                f'repair is at /etc/{name}\n') in stderr
+
+    @pytest.mark.skipif(
+        sys.platform != 'linux' or shutil.which('bash') is None,
+        reason='runs fstab_fix.sh under bash',
+    )
+    def test_fix_script_run_without_a_change_leaves_the_backup(self, tmp_path):
+        first, _ = self._run_fix(tmp_path, self.TWO_DISKS, 'UUID=2')
+
+        _, stderr = self._run_fix(tmp_path, first, 'UUID=9999')
+
+        assert 'GCE-REPAIR-RESULT:NO_ISSUES:0' in stderr
+        assert self._backups(tmp_path) == {
+            'fstab.gce-repair-backup': self.TWO_DISKS}
+
+    @pytest.mark.skipif(
+        sys.platform != 'linux' or shutil.which('bash') is None,
+        reason='runs fstab_fix.sh under bash',
+    )
+    @pytest.mark.parametrize('earlier_run', [False, True])
+    def test_fix_script_edits_nothing_without_a_backup(self, tmp_path,
+                                                       earlier_run):
+        content = self.TWO_DISKS
+        if earlier_run:
+            content, _ = self._run_fix(tmp_path, content, 'UUID=2')
+        before = self._backups(tmp_path)
+
+        result, stderr = self._run_fix(tmp_path, content, 'UUID=3',
+                                       self.BACKUP_FAILS)
+
+        assert result == content
+        assert self._backups(tmp_path) == before
+        assert 'GCE-REPAIR-RESULT:FAILED:could not create backup' in stderr
+        assert '[FIXED]' not in stderr
+
+    @pytest.mark.skipif(
+        sys.platform != 'linux' or shutil.which('bash') is None,
+        reason='runs fstab_fix.sh under bash',
+    )
+    def test_fix_script_replaces_an_empty_backup(self, tmp_path):
+        (tmp_path / 'etc').mkdir()
+        (tmp_path / 'etc' / 'fstab.gce-repair-backup').write_bytes(b'')
+
+        self._run_fix(tmp_path, self.TWO_DISKS, 'UUID=2')
+
+        assert self._backups(tmp_path) == {
+            'fstab.gce-repair-backup': self.TWO_DISKS}
+
+    @pytest.mark.skipif(
+        sys.platform != 'linux' or shutil.which('bash') is None,
+        reason='runs fstab_fix.sh under bash',
+    )
+    def test_fix_script_puts_back_the_file_of_before_this_run(self, tmp_path):
+        first, _ = self._run_fix(tmp_path, self.TWO_DISKS, 'UUID=2')
+
+        result, stderr = self._run_fix(tmp_path, first, 'UUID=3',
+                                       self.WRITE_FAILS)
+
+        assert result == first
+        assert 'the original was put back' in stderr
+        assert self._backups(tmp_path) == {
+            'fstab.gce-repair-backup': self.TWO_DISKS}
+
+    @pytest.mark.skipif(
+        sys.platform != 'linux' or shutil.which('bash') is None,
+        reason='runs fstab_fix.sh under bash',
+    )
+    def test_fix_script_keeps_the_first_backup_when_the_write_fails(
+            self, tmp_path):
+        self._run_fix(tmp_path, self.TWO_DISKS, 'UUID=2', self.WRITE_FAILS)
+
+        assert self._backups(tmp_path) == {
+            'fstab.gce-repair-backup': self.TWO_DISKS}
+
+    @pytest.mark.skipif(
+        sys.platform != 'linux' or shutil.which('bash') is None,
+        reason='runs fstab_fix.sh under bash',
+    )
+    def test_fix_script_names_this_runs_copy_when_it_cannot_put_it_back(
+            self, tmp_path):
+        first, _ = self._run_fix(tmp_path, self.TWO_DISKS, 'UUID=2')
+        every_write_fails = (
+            'cp() {\n'
+            '  case "$2" in\n'
+            '    */etc/fstab) : > "$2"; return 1 ;;\n'
+            '    *) command cp "$@" ;;\n'
+            '  esac\n'
+            '}\n'
+        )
+
+        _, stderr = self._run_fix(tmp_path, first, 'UUID=3', every_write_fails)
+
+        backups = self._backups(tmp_path)
+        backups.pop('fstab.gce-repair-backup')
+        [(name, content)] = backups.items()
+        assert content == first
+        this_runs = f'{tmp_path.as_posix()}/etc/{name}'
+        assert f'copy it back from {this_runs}\n' in stderr
+
+    @pytest.mark.skipif(
+        sys.platform != 'linux' or shutil.which('bash') is None,
+        reason='runs fstab_fix.sh under bash',
+    )
+    def test_fix_script_runs_in_the_same_second_keep_their_copies(self,
+                                                                  tmp_path):
+        same_second = 'date() { echo 20300101-000000; }\n'
+        content = self.TWO_DISKS + 'UUID=4 /f ext4 defaults 0 2\n'
+        befores = []
+        for target in ('UUID=2', 'UUID=3', 'UUID=4'):
+            befores.append(content)
+            content, _ = self._run_fix(tmp_path, content, target, same_second)
+
+        assert sorted(self._backups(tmp_path).values()) == sorted(befores)
+
+    @pytest.mark.skipif(
+        sys.platform != 'linux' or shutil.which('bash') is None,
+        reason='runs fstab_fix.sh under bash',
+    )
+    @pytest.mark.parametrize('write_fails', [False, True])
+    def test_fix_script_keeps_its_copy_when_it_cannot_be_renamed(
+            self, tmp_path, write_fails):
+        setup = 'mv() { return 1; }\n'
+        if write_fails:
+            setup += self.WRITE_FAILS
+
+        result, stderr = self._run_fix(tmp_path, self.TWO_DISKS, 'UUID=2',
+                                       setup)
+
+        if write_fails:
+            # The copy under its own name was used to put the file back.
+            assert result == self.TWO_DISKS
+            assert 'the original was put back' in stderr
+            assert self._backups(tmp_path) == {}
+        else:
+            [(name, content)] = self._backups(tmp_path).items()
+            assert name != 'fstab.gce-repair-backup'
+            assert content == self.TWO_DISKS
+            assert f'is at /etc/{name}\n' in stderr
 
 
 # ---------------------------------------------------------------------------

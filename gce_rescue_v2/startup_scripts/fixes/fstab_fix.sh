@@ -104,12 +104,15 @@ if [ ! -f "$FSTAB" ]; then
     repair_result "FAILED:fstab not found at $FSTAB"
 else
 
-# Create backup
-cp "$FSTAB" "$BACKUP"
-if [ $? -ne 0 ]; then
+# Copy the file as it is before this run. The copy becomes $BACKUP only while
+# there is none: a later run must not replace the first backup.
+saved="$BACKUP-$(date '+%Y%m%d-%H%M%S')"
+[ -e "$saved" ] && saved="$saved-$$"
+if ! cp "$FSTAB" "$saved"; then
+    rm -f "$saved"
     repair_result "FAILED:could not create backup"
 else
-log "Backup created: $BACKUP"
+log "Backup created: $saved"
 
 fixes=0
 line_num=0
@@ -182,18 +185,30 @@ while IFS= read -r line || [ -n "$line" ]; do
 
 done < "$FSTAB"
 
+# An empty $BACKUP is what a failed copy leaves, so it does not count.
+if [ $fixes -eq 0 ]; then
+    rm -f "$saved"
+elif [ ! -s "$BACKUP" ] && mv -f "$saved" "$BACKUP"; then
+    saved="$BACKUP"
+    log "Backup kept as: $saved"
+fi
+
 # Replace fstab only when something changed. A failed copy (for example on a
-# full disk) can leave a partial file, so the original is put back.
+# full disk) can leave a partial file, so the file from before is put back.
 if [ $fixes -eq 0 ]; then
     log "=== fstab repair completed: 0 issues fixed ==="
     repair_result "NO_ISSUES:0"
 elif cp "$tmpfile" "$FSTAB"; then
+    if [ "$saved" != "$BACKUP" ]; then
+        repair_line "[INFO] fstab: The fstab from before this repair is at ${saved#"$SYSROOT"}"
+    fi
     log "=== fstab repair completed: $fixes issues fixed ==="
     repair_result "SUCCESS:$fixes"
-elif cp "$BACKUP" "$FSTAB"; then
+elif cp "$saved" "$FSTAB"; then
+    [ "$saved" != "$BACKUP" ] && rm -f "$saved"
     repair_result "FAILED:could not write fstab, the original was put back"
 else
-    repair_result "FAILED:could not write fstab, copy it back from $BACKUP"
+    repair_result "FAILED:could not write fstab, copy it back from $saved"
 fi
 rm -f "$tmpfile"
 
