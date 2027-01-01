@@ -85,6 +85,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `diagnose` / `repair`: `PARTUUID=` and `PARTLABEL=` entries are no longer shown as `UUID=` and `LABEL=` (#380)
 - `diagnose` / `rescue` / `repair`: a Windows data disk no longer makes a Linux VM look like Windows; the boot disk decides (#381)
 - `diagnose`: mounting a device that does not exist is no longer reported as filesystem corruption (#379)
+- `diagnose`: automatic repair is also recommended when the missing device is an NVMe device or a `/dev/disk/by-partuuid/` or `/dev/disk/by-partlabel/` path (#390)
 
 ## [2.7.1] - 2026-11-23
 
