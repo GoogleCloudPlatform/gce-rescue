@@ -512,16 +512,22 @@ def _extract_identifier(detected_pattern: str) -> Optional[str]:
         (r'dev-disk-by-uuid-([\w-]+)\.device', 'UUID={}'),
         # PARTUUID= style
         (r'PARTUUID=([\w-]+)', 'PARTUUID={}'),
+        # /dev/disk/by-partuuid/ style
+        (r'/by-partuuid/([\w-]+)', 'PARTUUID={}'),
         # systemd escaped: dev-disk-by-partuuid-UUID.device
         (r'dev-disk-by-partuuid-([\w-]+)\.device', 'PARTUUID={}'),
         # /dev/sdXN device
         (r'/dev/(sd[a-z]+\d*)', '/dev/{}'),
+        # /dev/nvmeXnY device, with or without pZ
+        (r'/dev/(nvme\d+n\d+(?:p\d+)?)', '/dev/{}'),
         # LABEL= style (not PARTLABEL=)
         (r'(?<!PART)LABEL=([\w-]+)', 'LABEL={}'),
         # PARTLABEL= style
         (r'PARTLABEL=([\w-]+)', 'PARTLABEL={}'),
         # /dev/disk/by-label/ style
         (r'/by-label/([\w-]+)', 'LABEL={}'),
+        # /dev/disk/by-partlabel/ style
+        (r'/by-partlabel/([\w-]+)', 'PARTLABEL={}'),
     ]
 
     for regex, fmt in patterns:
