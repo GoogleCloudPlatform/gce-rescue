@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch, MagicMock
 
 import pytest
 
+from gce_rescue_v2.core.diagnosis import analyze_serial_output
 from gce_rescue_v2.orchestration.repair import (
     RepairOrchestrator,
     FIX_EXECUTION_ORDER,
@@ -3329,3 +3330,104 @@ class TestWindowsBootVerificationWait:
         assert result['verified'] is None
         assert result['errors'] == []
 
+
+class TestFstabLabelIsReadWhole:
+    """A label is not cut at the first character outside [\\w-] (#397)."""
+
+    @staticmethod
+    def _targets(line):
+        logger = logging.getLogger('test_label_targets')
+        logger.console_level = logging.WARNING
+        orch = RepairOrchestrator(
+            Mock(), 'proj', 'zone-a', 'vm-1', logger=logger)
+        return orch._extract_fstab_targets({'boot_errors': [
+            {'category': 'fstab', 'detected_pattern': line}]})
+
+    @pytest.mark.parametrize('line,expected', [
+        ('Timed out waiting for device /dev/disk/by-label/data.old.',
+         ['LABEL=data.old']),
+        ('Timed out waiting for device /dev/disk/by-partlabel/data.old.',
+         ['PARTLABEL=data.old']),
+        ('Timed out waiting for device dev-disk-by\\x2dlabel-data.old.device.',
+         ['LABEL=data.old']),
+        ("mount: /old: can't find LABEL=data.old.", ['LABEL=data.old']),
+        ("mount: /old: can't find PARTLABEL=data.old.",
+         ['PARTLABEL=data.old']),
+        ('special device LABEL=data.old does not exist', ['LABEL=data.old']),
+        ('special device LABEL="data.old" does not exist', ['LABEL=data.old']),
+        ("special device PARTLABEL='data.old' does not exist",
+         ['PARTLABEL=data.old']),
+        ("mount: can't find 'LABEL=data.old'.", ['LABEL=data.old']),
+        ('mount: LABEL=data.old: mount failed', ['LABEL=data.old']),
+        ('special device LABEL=/srv does not exist', ['LABEL=/srv']),
+        ('Timed out waiting for device /dev/disk/by-label/\\x2fsrv.',
+         ['LABEL=/srv']),
+        # A label that ends in a full stop is not read as a shorter one.
+        ('Timed out waiting for device /dev/disk/by-label/data..',
+         ['LABEL=data.']),
+        ('special device LABEL=data. does not exist', ['LABEL=data.']),
+        # A label the repair script cannot take gives no target, never a
+        # shorter label that may belong to a healthy disk.
+        ('Timed out waiting for device /dev/disk/by-label/my\\x20data.', []),
+        ('special device LABEL="my data" does not exist', []),
+        ('special device LABEL=data$x does not exist', []),
+        ('special device LABEL=data(1) does not exist', []),
+        ("special device LABEL='bob's disk' does not exist", []),
+        ('special device LABEL="" does not exist', []),
+        ("mount: can't find 'LABEL=data.old'", ['LABEL=data.old']),
+    ])
+    def test_target_is_the_whole_label(self, line, expected):
+        assert self._targets(line) == expected
+
+    @pytest.mark.skipif(
+        sys.platform != 'linux' or shutil.which('bash') is None,
+        reason='runs fstab_fix.sh under bash',
+    )
+    @pytest.mark.parametrize('tag,console', [
+        ('LABEL', 'Timed out waiting for device /dev/disk/by-label/data.old.'),
+        ('LABEL', 'Timed out waiting for device '
+                  'dev-disk-by\\x2dlabel-data.old.device.'),
+        ('LABEL', 'mount: /old: special device LABEL=data.old '
+                  'does not exist.'),
+        ('PARTLABEL', 'Timed out waiting for device '
+                      '/dev/disk/by-partlabel/data.old.'),
+        ('PARTLABEL', 'mount: /old: special device PARTLABEL=data.old '
+                      'does not exist.'),
+    ])
+    def test_repair_leaves_the_shorter_label_alone(self, tmp_path, tag,
+                                                   console):
+        diagnosis = analyze_serial_output(
+            '[    0.000000] Linux version 6.1.0\n'
+            f'[   93.000000] systemd[1]: {console}\n',
+            'vm-1', 'zone-a', 'TERMINATED', os_type='linux')
+        logger = logging.getLogger('test_label_repair')
+        logger.console_level = logging.WARNING
+        orch = RepairOrchestrator(
+            Mock(), 'proj', 'zone-a', 'vm-1', logger=logger)
+        targets = orch._extract_fstab_targets({'boot_errors': [
+            {'category': e.category, 'detected_pattern': e.detected_pattern,
+             'context_lines': e.context_lines}
+            for e in diagnosis.boot_errors]})
+
+        healthy = f'{tag}=data /data ext4 defaults 0 2'
+        broken = f'{tag}=data.old /old ext4 defaults 0 2'
+        (tmp_path / 'etc').mkdir()
+        (tmp_path / 'var' / 'log').mkdir(parents=True)
+        fstab = tmp_path / 'etc' / 'fstab'
+        fstab.write_text(f'{healthy}\n{broken}\n')
+        script = (
+            Path(__file__).parent.parent / 'startup_scripts' / 'fixes'
+            / 'fstab_fix.sh'
+        ).read_text(encoding='utf-8').replace(
+            'SYSROOT="/mnt/sysroot"', f'SYSROOT="{tmp_path.as_posix()}"')
+        proc = subprocess.run(
+            ['bash', '-c', script], capture_output=True, text=True,
+            env={**os.environ, 'REPAIR_TARGETS': '\n'.join(targets),
+                 'LOGFILE': (tmp_path / 'repair.log').as_posix()},
+            check=False,
+        )
+
+        assert proc.returncode == 0, proc.stderr
+        lines = fstab.read_text().splitlines()
+        assert healthy in lines
+        assert f'#{broken}' in lines

@@ -151,6 +151,39 @@ def systemd_device_unit_to_fstab_target(unit: str) -> Optional[str]:
             return path
     return None
 
+
+# A filesystem or partition label is not limited to the characters of a UUID,
+# so these take the whole word (or the quoted text) and leave it to
+# is_safe_repair_target() to accept it. udev writes '/' in a by-label name as
+# '\\x2f', so a real '/' ends the name there.
+_LABEL_VALUE = r'(?:(["\'])(?P<quoted>.*?)\1(?!\w)|(?P<word>\S+))'
+_LABEL_PATTERNS = (
+    (re.compile(r'(?<!PART)LABEL=' + _LABEL_VALUE, re.IGNORECASE), 'LABEL='),
+    (re.compile(r'/by-label/(?P<word>[^\s/]+)', re.IGNORECASE), 'LABEL='),
+    (re.compile(r'PARTLABEL=' + _LABEL_VALUE, re.IGNORECASE), 'PARTLABEL='),
+    (re.compile(r'/by-partlabel/(?P<word>[^\s/]+)', re.IGNORECASE),
+     'PARTLABEL='),
+)
+
+
+def _console_label(match: re.Match) -> str:
+    """Label of a _LABEL_PATTERNS match, without the message around it.
+
+    From an unquoted word it removes closing quotes, one ':', ',' or ';',
+    and one full stop at the end of the matched text. A full stop that the
+    match goes on after stays, so that a label ending in '.' is not read as
+    a shorter one.
+    """
+    word = match.groupdict().get('word')
+    if word is None:
+        return _systemd_unescape(match.group('quoted'))
+    ends_text = not match.string[match.end():].strip()
+    word = word.rstrip('"\'')
+    if word.endswith((':', ',', ';')) or (ends_text and word.endswith('.')):
+        word = word[:-1].rstrip('"\'')
+    return _systemd_unescape(word)
+
+
 # Fix scripts must run in dependency order, regardless of the order categories
 # appear in the diagnosis:
 #   1. filesystem — fsck first, so later fixes edit files on a clean
@@ -1622,12 +1655,6 @@ class RepairOrchestrator:
             (r'/dev/(sd[a-z]+\d*)', '/dev/'),
             # Raw NVMe devices (e.g. /dev/nvme0n1, /dev/nvme1n1p2)
             (r'/dev/(nvme\d+n\d+(?:p\d+)?)', '/dev/'),
-            # Filesystem label from "LABEL=xxx" (not PARTLABEL=) or by-label path
-            (r'(?<!PART)LABEL=([\w-]+)', 'LABEL='),
-            (r'/by-label/([\w-]+)', 'LABEL='),
-            # Partition label from "PARTLABEL=xxx" or by-partlabel path
-            (r'PARTLABEL=([\w-]+)', 'PARTLABEL='),
-            (r'/by-partlabel/([\w-]+)', 'PARTLABEL='),
         ]
 
         for err in diagnosis.get('boot_errors', []):
@@ -1636,6 +1663,16 @@ class RepairOrchestrator:
             pattern_text = err.get('detected_pattern', '')
             if not pattern_text:
                 continue
+
+            # Labels are read before the escapes are decoded: '\x20' is a space
+            # inside a label, not the end of it.
+            labels = []
+            for regex, prefix in _LABEL_PATTERNS:
+                match = regex.search(pattern_text)
+                if match:
+                    label = _console_label(match)
+                    if label:
+                        labels.append(prefix + label)
 
             # Decode systemd hex escapes (e.g. \x2d -> '-') before matching
             pattern_text = re.sub(
@@ -1652,7 +1689,7 @@ class RepairOrchestrator:
                         seen.add(value)
                         targets.append(value)
 
-            for value in self._extract_systemd_unit_targets(err):
+            for value in labels + self._extract_systemd_unit_targets(err):
                 if value not in seen:
                     seen.add(value)
                     targets.append(value)
