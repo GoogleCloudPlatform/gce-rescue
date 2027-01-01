@@ -164,6 +164,9 @@ def _validate_boot_attachment(value: Any) -> Optional[Dict[str, Any]]:
 def _validate_context(context: Any) -> Dict[str, Any]:
     _require_type(context, dict, 'context')
     clean: Dict[str, Any] = {}
+    if 'rollback_started' in context:
+        _require_type(context['rollback_started'], bool, 'rollback_started')
+        clean['rollback_started'] = context['rollback_started']
     for key in _CONTEXT_NAMES:
         if context.get(key) is not None:
             _check_name(context[key], key, _RESOURCE_NAME)
