@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `repair`: the fstab repair reads the whole `LABEL=` or `PARTLABEL=` value from the serial console. Before, `data.old` was read as `data`, so the repair could also comment out the entry of a healthy disk with that shorter label (#397)
+- `diagnose`: the report and the repair plan name the whole label too, and name no label that the repair cannot use (#397)
 - `rescue` / `restore`: after rollback starts, an interrupted run no longer offers Continue, which could skip steps already undone and report a false success. If saving rollback intent fails, the run still attempts to restore the VM (#370)
 - `rescue`: two VMs in the same zone can be rescued in the same second. The name of the rescue disk now ends in six random digits; before, the second rescue failed because the name was taken, and was rolled back. When a disk cannot be created, the message of Compute Engine is shown, and a name that is taken is no longer reported as "Failed to attach disk" (#378)
 - `diagnose`: detect a boot blocked indefinitely on `systemd-networkd-wait-online` (minutes elapsed, `no limit`) and exhausted metadata-server retries with `network is unreachable`, instead of reporting the VM healthy; the network guidance now also points at a missing netplan generator (`netplan.io`) leaving `/etc/netplan/*.yaml` unapplied (#277)

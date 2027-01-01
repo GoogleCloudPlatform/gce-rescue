@@ -390,6 +390,73 @@ def _fstab_subject(text: str) -> str:
     return ''
 
 
+def systemd_unescape(text: str) -> str:
+    """Decode systemd \\xNN escapes (e.g. '\\x2d' -> '-')."""
+    return re.sub(
+        r'\\x([0-9a-fA-F]{2})', lambda m: chr(int(m.group(1), 16)), text
+    )
+
+
+# A filesystem or partition label is not limited to the characters of a UUID,
+# so these take the whole word (or the quoted text) and leave it to
+# is_safe_repair_target() to accept it. udev writes '/' in a by-label name as
+# '\\x2f', so a real '/' ends the name there.
+_LABEL_VALUE = r'(?:(["\'])(?P<quoted>.*?)\1(?!\w)|(?P<word>\S+))'
+_LABEL_PATTERNS = (
+    (re.compile(r'(?<!PART)LABEL=' + _LABEL_VALUE, re.IGNORECASE), 'LABEL='),
+    (re.compile(r'/by-label/(?P<word>[^\s/]+)', re.IGNORECASE), 'LABEL='),
+    (re.compile(r'PARTLABEL=' + _LABEL_VALUE, re.IGNORECASE), 'PARTLABEL='),
+    (re.compile(r'/by-partlabel/(?P<word>[^\s/]+)', re.IGNORECASE),
+     'PARTLABEL='),
+)
+
+
+def _console_label(match: re.Match) -> str:
+    """Label of a _LABEL_PATTERNS match, without the message around it.
+
+    From an unquoted word it removes closing quotes, one ':', ',' or ';',
+    and one full stop at the end of the matched text. A full stop that the
+    match goes on after stays, so that a label ending in '.' is not read as
+    a shorter one.
+    """
+    word = match.groupdict().get('word')
+    if word is None:
+        return systemd_unescape(match.group('quoted'))
+    ends_text = not match.string[match.end():].strip()
+    word = word.rstrip('"\'')
+    if word.endswith((':', ',', ';')) or (ends_text and word.endswith('.')):
+        word = word[:-1].rstrip('"\'')
+    return systemd_unescape(word)
+
+
+def console_label_targets(text: str) -> List[str]:
+    """LABEL= and PARTLABEL= targets that a console message names.
+
+    The values are whole and not yet checked: pass each one to
+    is_safe_repair_target() before using it.
+    """
+    targets = []
+    for regex, prefix in _LABEL_PATTERNS:
+        match = regex.search(text)
+        if match:
+            label = _console_label(match)
+            if label:
+                targets.append(prefix + label)
+    return targets
+
+
+# fstab repair targets (UUID=..., LABEL=..., /dev/..., mount points) come
+# from serial console text, which the guest controls, and are written into
+# a double-quoted shell variable. Only characters such identifiers use are
+# allowed: no quotes, $, backticks, spaces or control characters.
+_SAFE_REPAIR_TARGET_RE = re.compile(r'^[A-Za-z0-9/_.:@+=,-]{1,255}\Z')
+
+
+def is_safe_repair_target(value: object) -> bool:
+    """True if `value` may be written into the REPAIR_TARGETS variable."""
+    return isinstance(value, str) and bool(_SAFE_REPAIR_TARGET_RE.match(value))
+
+
 # No path after 'Dependency failed for': that rule stores only 'for /d'.
 _FAILED_MOUNT_RE = re.compile(
     r'Failed to mount (/\S*?)[.:]?(?:\s|$)'

@@ -7,7 +7,12 @@ following gcloud conventions and trivy/kubectl-style design.
 import re
 import textwrap
 from typing import Dict, Any, List, Optional
-from ..core.diagnosis import SEVERITY_ORDER, failed_mount_point
+from ..core.diagnosis import (
+    SEVERITY_ORDER,
+    console_label_targets,
+    failed_mount_point,
+    is_safe_repair_target,
+)
 from ..core.fix_catalog import CATEGORY_FIX_GUIDANCE, GRUB_EFI_GRUBENV_PATTERN
 from .colors import red, yellow, green, bold, dim
 from .safe_text import safe_text
@@ -319,7 +324,7 @@ class DiagnosisReportFormatter:
                 (err.get('name') in INITRAMFS_REBUILD_PATTERNS)
                 if err['category'] == 'initramfs'
                 else (err['category'] != 'fstab'
-                      or _extract_identifier(err.get('detected_pattern', '')))
+                      or _fstab_repair_has_target(err))
                 for err in errors
                 if err['category'] in auto_fixable
             )
@@ -520,14 +525,6 @@ def _extract_identifier(detected_pattern: str) -> Optional[str]:
         (r'/dev/(sd[a-z]+\d*)', '/dev/{}'),
         # /dev/nvmeXnY device, with or without pZ
         (r'/dev/(nvme\d+n\d+(?:p\d+)?)', '/dev/{}'),
-        # LABEL= style (not PARTLABEL=)
-        (r'(?<!PART)LABEL=([\w-]+)', 'LABEL={}'),
-        # PARTLABEL= style
-        (r'PARTLABEL=([\w-]+)', 'PARTLABEL={}'),
-        # /dev/disk/by-label/ style
-        (r'/by-label/([\w-]+)', 'LABEL={}'),
-        # /dev/disk/by-partlabel/ style
-        (r'/by-partlabel/([\w-]+)', 'PARTLABEL={}'),
     ]
 
     for regex, fmt in patterns:
@@ -535,7 +532,28 @@ def _extract_identifier(detected_pattern: str) -> Optional[str]:
         if match:
             return fmt.format(match.group(1))
 
+    # Labels follow the rule of the repair, so that the report names the
+    # entry the repair will look for. They are read from the text as the
+    # console printed it: '\\x20' is a space inside a label.
+    for target in console_label_targets(detected_pattern):
+        if is_safe_repair_target(target):
+            return target
+
     return failed_mount_point(detected_pattern) or None
+
+
+def _fstab_repair_has_target(error: Dict[str, Any]) -> bool:
+    """Whether the fstab repair finds an entry for this finding."""
+    pattern = error.get('detected_pattern') or ''
+    if _extract_identifier(pattern):
+        return True
+    if not console_label_targets(pattern):
+        return False
+    # The label cannot be used, so none is shown. The repair can still find
+    # the entry by its device unit or failed mount point.
+    from ..orchestration.repair import RepairOrchestrator
+    return any(map(is_safe_repair_target,
+                   RepairOrchestrator._extract_systemd_unit_targets(error)))
 
 
 def _category_label(category: str) -> str:
