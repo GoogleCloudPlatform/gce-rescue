@@ -44,6 +44,7 @@ from .verify_startup import VerifyStartupOperation
 from .diagnose import DiagnoseOperation
 from .resize_disk import ResizeDiskOperation
 from .set_machine_type import SetMachineTypeOperation
+from .collect_evidence import CollectEvidenceOperation
 
 __all__ = [
     # Base classes
@@ -63,4 +64,5 @@ __all__ = [
     'DiagnoseOperation',
     'ResizeDiskOperation',
     'SetMachineTypeOperation',
+    'CollectEvidenceOperation',
 ]
