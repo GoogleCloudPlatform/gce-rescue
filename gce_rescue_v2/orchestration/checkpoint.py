@@ -169,6 +169,10 @@ class CheckpointData:
         return (self.operation == 'rescue'
                 and self.current_step < RESCUE_ORIGINAL_ATTACHED_STEP)
 
+    def rollback_started(self) -> bool:
+        """Whether forward progress may already have been undone."""
+        return self.context.get('rollback_started', False)
+
     def get_last_completed_operation(self) -> Optional[str]:
         """Get the name of the last completed operation."""
         if self.completed_operations:
@@ -410,6 +414,29 @@ class CheckpointManager:
 
         return session_id
 
+    def mark_rollback_started(self, checkpoint: Optional[CheckpointData] = None) -> bool:
+        """Persist the rollback intent before undoing any step.
+
+        A crash during undo must not leave a checkpoint that can be resumed
+        forward. Use the metadata fingerprint to avoid overwriting a newer run.
+        """
+        try:
+            metadata, fingerprint = self._get_vm_metadata()
+            saved = CheckpointData.from_json(metadata[CHECKPOINT_KEY])
+            check_checkpoint_scope(saved, self.project, self.zone, self.vm_name)
+            if checkpoint and saved.session_id != checkpoint.session_id:
+                return False
+            if self._current_session_id and saved.session_id != self._current_session_id:
+                return False
+            if saved.rollback_started():
+                return True
+            saved.context['rollback_started'] = True
+            metadata[CHECKPOINT_KEY] = saved.to_json()
+            return self._set_vm_metadata(metadata, fingerprint)
+        except Exception as e:  # pylint: disable=broad-except
+            self._log_error(f"Cannot mark rollback in checkpoint: {e}")
+            return False
+
     def update_checkpoint(self, step: int, operation_name: str,
                          rollback_data: Dict[str, Any] = None,
                          context_updates: Dict[str, Any] = None) -> bool:
@@ -599,7 +626,7 @@ class CheckpointManager:
             return None
 
         # Check if operation is incomplete (not all steps done)
-        if checkpoint.current_step < checkpoint.total_steps:
+        if checkpoint.rollback_started() or checkpoint.current_step < checkpoint.total_steps:
             self._log_debug(
                 f"Incomplete operation detected: {checkpoint.operation} "
                 f"({checkpoint.current_step}/{checkpoint.total_steps} steps)"
