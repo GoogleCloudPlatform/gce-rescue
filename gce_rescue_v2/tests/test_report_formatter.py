@@ -886,3 +886,70 @@ def test_commands_of_every_rule_are_complete(formatter, pattern):
     assert 'ZONE' not in report
     assert (report.count('--zone=us-central1-a')
             == report.count('--zone=us-central1-a --project=my-proj'))
+
+
+def _boot_error(pattern):
+    return {
+        'vm_name': 'test-vm', 'zone': 'us-central1-a', 'status': 'RUNNING',
+        'diagnosis_status': 'boot_errors_detected',
+        'boot_errors': [{
+            'name': 'fstab_device_not_exist', 'category': 'fstab',
+            'severity': 'critical', 'description': 'Device does not exist',
+            'detected_pattern': pattern,
+        }],
+    }
+
+
+@pytest.mark.parametrize('line, target', [
+    ('special device LABEL=data.old does not exist', 'LABEL=data.old'),
+    ('special device LABEL="data.old" does not exist', 'LABEL=data.old'),
+    ("special device PARTLABEL='data.old' does not exist",
+     'PARTLABEL=data.old'),
+    ("mount: /old: can't find LABEL=data.old.", 'LABEL=data.old'),
+    ("mount: /old: can't find PARTLABEL=data.old.", 'PARTLABEL=data.old'),
+    ('Timed out waiting for device /dev/disk/by-label/data.old.',
+     'LABEL=data.old'),
+    ('Timed out waiting for device /dev/disk/by-partlabel/data.old.',
+     'PARTLABEL=data.old'),
+    # A label that ends in a full stop is not read as a shorter one.
+    ('Timed out waiting for device /dev/disk/by-label/data..', 'LABEL=data.'),
+    ('Timed out waiting for device /dev/disk/by-label/\\x2fsrv.',
+     'LABEL=/srv'),
+])
+def test_identifier_is_the_whole_label(formatter, line, target):
+    """The report does not cut a label as the repair no longer does (#397)."""
+    report = formatter.format_report(_boot_error(line))
+    assert f'Identifier: {target}\n' in report
+
+
+@pytest.mark.parametrize('line', [
+    'Timed out waiting for device /dev/disk/by-label/my\\x20data.',
+    'special device LABEL="my data" does not exist',
+    'special device PARTLABEL=data(1) does not exist',
+    # Decoded, this one would put a terminal control sequence in the report.
+    'special device LABEL=data\\x1b[2J does not exist',
+])
+def test_no_identifier_for_a_label_the_repair_cannot_use(formatter, line):
+    report = formatter.format_report(_boot_error(line))
+    assert 'Identifier:' not in report
+    assert 'gce-rescue repair' not in report
+    assert '\x1b[2J' not in report
+
+
+def test_auto_repair_stays_when_the_mount_point_is_known(formatter):
+    """No label to show, but the repair still finds the entry by /old."""
+    line = 'Timed out waiting for device /dev/disk/by-label/my\\x20data.'
+    diagnosis = _boot_error(line)
+    diagnosis['boot_errors'][0]['context_lines'] = [
+        line, 'Dependency failed for /old.']
+    orchestrator = RepairOrchestrator(Mock(), 'p', 'z', 'test-vm')
+    assert orchestrator._extract_fstab_targets(diagnosis) == ['/old']
+    report = formatter.format_report(diagnosis)
+    assert 'Identifier:' not in report
+    assert 'gce-rescue repair' in report
+
+
+def test_a_finding_without_a_pattern_is_still_reported(formatter):
+    report = formatter.format_report(_boot_error(None))
+    assert 'Identifier:' not in report
+    assert 'gce-rescue repair' not in report

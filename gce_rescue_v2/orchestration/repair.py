@@ -41,7 +41,7 @@ from ..core.config import RescueConfig, RestoreConfig, VERSION, build_user_agent
 from ..core.diagnosis import (
     failed_mount_point, has_oom_kill, initramfs_kernel_versions,
     is_safe_root_device, latest_boot_output, merge_windows_serial_output,
-    oom_kills_only_memcg,
+    oom_kills_only_memcg, console_label_targets, systemd_unescape,
 )
 from ..core.fix_catalog import (
     BOOT_HINT_PATTERNS, GRUB_EFI_GRUBENV_PATTERN,
@@ -105,13 +105,6 @@ _BY_DIR_FSTAB_PREFIX = {
 }
 
 
-def _systemd_unescape(text: str) -> str:
-    """Decode systemd \\xNN escapes (e.g. '\\x2d' -> '-')."""
-    return re.sub(
-        r'\\x([0-9a-fA-F]{2})', lambda m: chr(int(m.group(1), 16)), text
-    )
-
-
 def systemd_device_unit_to_fstab_target(unit: str) -> Optional[str]:
     """Map a systemd device unit name to the identifier fstab uses.
 
@@ -135,7 +128,7 @@ def systemd_device_unit_to_fstab_target(unit: str) -> Optional[str]:
     name = unit[:-len('.device')] if unit.endswith('.device') else unit
     if not name.startswith('dev-'):
         return None
-    parts = [_systemd_unescape(p) for p in name.split('-')]
+    parts = [systemd_unescape(p) for p in name.split('-')]
     if any(not p or '/' in p for p in parts):
         return None
     path = '/' + '/'.join(parts)
@@ -150,6 +143,7 @@ def systemd_device_unit_to_fstab_target(unit: str) -> Optional[str]:
         if parts[2].startswith('by-'):
             return path
     return None
+
 
 # Fix scripts must run in dependency order, regardless of the order categories
 # appear in the diagnosis:
@@ -1622,12 +1616,6 @@ class RepairOrchestrator:
             (r'/dev/(sd[a-z]+\d*)', '/dev/'),
             # Raw NVMe devices (e.g. /dev/nvme0n1, /dev/nvme1n1p2)
             (r'/dev/(nvme\d+n\d+(?:p\d+)?)', '/dev/'),
-            # Filesystem label from "LABEL=xxx" (not PARTLABEL=) or by-label path
-            (r'(?<!PART)LABEL=([\w-]+)', 'LABEL='),
-            (r'/by-label/([\w-]+)', 'LABEL='),
-            # Partition label from "PARTLABEL=xxx" or by-partlabel path
-            (r'PARTLABEL=([\w-]+)', 'PARTLABEL='),
-            (r'/by-partlabel/([\w-]+)', 'PARTLABEL='),
         ]
 
         for err in diagnosis.get('boot_errors', []):
@@ -1636,6 +1624,10 @@ class RepairOrchestrator:
             pattern_text = err.get('detected_pattern', '')
             if not pattern_text:
                 continue
+
+            # Labels are read before the escapes are decoded: '\x20' is a space
+            # inside a label, not the end of it.
+            labels = console_label_targets(pattern_text)
 
             # Decode systemd hex escapes (e.g. \x2d -> '-') before matching
             pattern_text = re.sub(
@@ -1652,7 +1644,7 @@ class RepairOrchestrator:
                         seen.add(value)
                         targets.append(value)
 
-            for value in self._extract_systemd_unit_targets(err):
+            for value in labels + self._extract_systemd_unit_targets(err):
                 if value not in seen:
                     seen.add(value)
                     targets.append(value)
