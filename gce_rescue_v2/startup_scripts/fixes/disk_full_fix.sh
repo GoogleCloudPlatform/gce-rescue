@@ -10,7 +10,9 @@
 #    NOTE: Never deletes any files from the customer's disk.
 #
 # The boot disk was already enlarged when this runs, so a partition or
-# filesystem that could not be expanded is reported as FAILED.
+# filesystem that could not be expanded is reported as FAILED. With
+# DISK_FULL_EXPAND_ONLY (repair --expand-only) no resize ran first: the fix is
+# reported only if the filesystem grew.
 #
 # When the rescue OS has no xfs_growfs, the target's own is run through the
 # shared chroot helper (fixes/lib/chroot.sh), which the composer inlines
@@ -22,6 +24,14 @@ DISK_FULL_PART_EXPANDED=false
 DISK_FULL_FS_EXPANDED=false
 DISK_FULL_EXPANDED_DEV=""
 DISK_FULL_FSCK_ERROR=""
+DISK_FULL_BYTES_BEFORE=""
+
+# Size of an ext2/3/4 filesystem in bytes, to tell how much resize2fs added.
+disk_full_ext_bytes() {
+    dumpe2fs -h "$1" 2>/dev/null | awk '/^Block count:/ {count = $3}
+        /^Block size:/ {size = $3}
+        END {if (count && size) printf "%.0f", count * size}'
+}
 
 udevadm settle 2>/dev/null || sleep 2
 
@@ -82,6 +92,9 @@ if [ -n "$disk_p_pre" ]; then
                         DISK_FULL_FSCK_ERROR="e2fsck could not repair the filesystem on $real_part (exit code $fsck_rc)"
                         log "[REPAIR] ERROR: $DISK_FULL_FSCK_ERROR"
                     else
+                        if [ "${DISK_FULL_EXPAND_ONLY:-}" = "true" ]; then
+                            DISK_FULL_BYTES_BEFORE=$(disk_full_ext_bytes "$real_part")
+                        fi
                         resize2fs "$real_part" 2>&1 | tee -a "$LOGFILE"
                         if [ ${PIPESTATUS[0]} -eq 0 ]; then
                             DISK_FULL_FS_EXPANDED=true
@@ -108,6 +121,59 @@ repair_line() {
 repair_result() {
     echo "GCE-REPAIR-RESULT:$1" >&2
     log "Repair result: $1"
+}
+
+# Size of the mounted filesystem in bytes.
+disk_full_fs_bytes() {
+    df -P -B1 "$SYSROOT" 2>/dev/null | tail -1 | awk '{print $2}'
+}
+
+# What to do when the root partition has no room to grow. A disk resize adds
+# space at the end of the disk, out of reach of a partition another one follows.
+disk_full_no_room_advice() {
+    local name start other
+    # The mounted root, not DISK_FULL_EXPANDED_DEV: that can be a /boot partition.
+    name=$(readlink -f "$(findmnt -n -o SOURCE "$SYSROOT" 2>/dev/null)")
+    name=${name##*/}
+    start=$(cat "/sys/class/block/$name/start" 2>/dev/null)
+    if [ -z "$start" ]; then
+        echo "if it is the last partition on the disk, re-run with --resize-disk-gb=<GB>, otherwise free space in rescue mode"
+        return
+    fi
+    # "$name/.." is the disk that holds the partition.
+    for other in "/sys/class/block/$name/.."/*/start; do
+        if [ "$(cat "$other")" -gt "$start" ]; then
+            echo "another partition follows the root partition, so --resize-disk-gb would not help; free space in rescue mode"
+            return
+        fi
+    done
+    echo "re-run with --resize-disk-gb=<GB> or free space in rescue mode"
+}
+
+# A smaller gain can be partition alignment, not new space: on a full disk whose
+# last partition ends on a 1 MiB boundary, parted still adds about 1 MiB.
+DISK_FULL_MIN_GROWTH=$((32 * 1024 * 1024))
+
+# Count an expansion as a fix. The tools also exit 0 when there is nothing to
+# grow, so with --expand-only the filesystem must have grown.
+# Arguments: bytes before, bytes after, the line to report.
+disk_full_report() {
+    if [ "${DISK_FULL_EXPAND_ONLY:-}" = "true" ]; then
+        if [ -z "$1" ] || [ -z "$2" ]; then
+            failure="the filesystem size could not be read, so the expansion is not confirmed"
+            return
+        fi
+        if [ $(($2 - $1)) -lt "$DISK_FULL_MIN_GROWTH" ]; then
+            if [ "${DISK_FULL_PART_EXPANDED:-false}" = "true" ]; then
+                failure="less than 32 MiB of unallocated space to expand into; $(disk_full_no_room_advice)"
+            else
+                failure="the root partition could not be expanded; there may be no unallocated space after it: $(disk_full_no_room_advice)"
+            fi
+            return
+        fi
+    fi
+    fixes=$((fixes + 1))
+    repair_line "$3"
 }
 
 log "=== disk_full repair started ==="
@@ -159,13 +225,23 @@ if [ -n "${DISK_FULL_FSCK_ERROR:-}" ]; then
 elif [ "${DISK_FULL_FS_EXPANDED:-false}" = "true" ]; then
     new_size=$(df -h "$SYSROOT" 2>/dev/null | tail -1 | awk '{print $2}')
     avail_after=$(df -h "$SYSROOT" 2>/dev/null | tail -1 | awk '{print $4}')
-    fixes=$((fixes + 1))
-    repair_line "[FIXED] disk_full: Expanded root partition and filesystem on ${DISK_FULL_EXPANDED_DEV:-boot disk} (size: ${new_size:-expanded}, available: ${avail_after:-unknown})"
-elif [ "${DISK_FULL_PART_EXPANDED:-false}" = "true" ]; then
+    bytes_after=""
+    if [ "${DISK_FULL_EXPAND_ONLY:-}" = "true" ]; then
+        bytes_after=$(disk_full_ext_bytes "$DISK_FULL_EXPANDED_DEV")
+    fi
+    disk_full_report "$DISK_FULL_BYTES_BEFORE" "$bytes_after" "[FIXED] disk_full: Expanded root partition and filesystem on ${DISK_FULL_EXPANDED_DEV:-boot disk} (size: ${new_size:-expanded}, available: ${avail_after:-unknown})"
+elif [ "${DISK_FULL_PART_EXPANDED:-false}" = "true" ] || [ "${DISK_FULL_EXPAND_ONLY:-}" = "true" ]; then
+    # With --expand-only the filesystem is tried even when the partition did
+    # not grow: it may have been grown before, and neither tool can tell on a
+    # mounted partition. disk_full_report checks the size.
     mounted_fs=$(findmnt -n -o FSTYPE "$SYSROOT" 2>/dev/null)
     if [ "$mounted_fs" = "xfs" ]; then
         log "Expanding XFS filesystem at $SYSROOT..."
         xfs_rc=1
+        bytes_before=""
+        if [ "${DISK_FULL_EXPAND_ONLY:-}" = "true" ]; then
+            bytes_before=$(disk_full_fs_bytes)
+        fi
         if command -v xfs_growfs >/dev/null 2>&1; then
             xfs_growfs "$SYSROOT" 2>&1 | tee -a "$LOGFILE"
             xfs_rc=${PIPESTATUS[0]}
@@ -178,19 +254,28 @@ elif [ "${DISK_FULL_PART_EXPANDED:-false}" = "true" ]; then
         if [ $xfs_rc -eq 0 ]; then
             new_size=$(df -h "$SYSROOT" 2>/dev/null | tail -1 | awk '{print $2}')
             avail_after=$(df -h "$SYSROOT" 2>/dev/null | tail -1 | awk '{print $4}')
-            fixes=$((fixes + 1))
-            repair_line "[FIXED] disk_full: Expanded root partition and XFS filesystem (size: ${new_size:-expanded}, available: ${avail_after:-unknown})"
+            bytes_after=""
+            if [ "${DISK_FULL_EXPAND_ONLY:-}" = "true" ]; then
+                bytes_after=$(disk_full_fs_bytes)
+            fi
+            disk_full_report "$bytes_before" "$bytes_after" "[FIXED] disk_full: Expanded root partition and XFS filesystem (size: ${new_size:-expanded}, available: ${avail_after:-unknown})"
         else
             failure="xfs_growfs could not expand the filesystem"
         fi
     elif echo "$mounted_fs" | grep -qiE '^ext[2-4]$' && [ -n "$DISK_FULL_EXPANDED_DEV" ]; then
         log "Expanding ext filesystem on $DISK_FULL_EXPANDED_DEV..."
+        if [ "${DISK_FULL_EXPAND_ONLY:-}" = "true" ] && [ -z "$DISK_FULL_BYTES_BEFORE" ]; then
+            DISK_FULL_BYTES_BEFORE=$(disk_full_ext_bytes "$DISK_FULL_EXPANDED_DEV")
+        fi
         resize2fs "$DISK_FULL_EXPANDED_DEV" 2>&1 | tee -a "$LOGFILE"
         if [ ${PIPESTATUS[0]} -eq 0 ]; then
             new_size=$(df -h "$SYSROOT" 2>/dev/null | tail -1 | awk '{print $2}')
             avail_after=$(df -h "$SYSROOT" 2>/dev/null | tail -1 | awk '{print $4}')
-            fixes=$((fixes + 1))
-            repair_line "[FIXED] disk_full: Expanded root partition and filesystem on $DISK_FULL_EXPANDED_DEV (size: ${new_size:-expanded}, available: ${avail_after:-unknown})"
+            bytes_after=""
+            if [ "${DISK_FULL_EXPAND_ONLY:-}" = "true" ]; then
+                bytes_after=$(disk_full_ext_bytes "$DISK_FULL_EXPANDED_DEV")
+            fi
+            disk_full_report "$DISK_FULL_BYTES_BEFORE" "$bytes_after" "[FIXED] disk_full: Expanded root partition and filesystem on $DISK_FULL_EXPANDED_DEV (size: ${new_size:-expanded}, available: ${avail_after:-unknown})"
         else
             failure="resize2fs could not expand the filesystem on $DISK_FULL_EXPANDED_DEV"
         fi

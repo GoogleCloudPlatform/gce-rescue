@@ -102,9 +102,12 @@ class RescueConfig:
 
     # Boot disk resize increment (in GiB) for disk_full auto-repair.
     # None = not yet decided (CLI prompts interactively or defaults to 5 GiB);
-    # 0 = skip GCE disk resize (reclaim space in-guest only);
+    # 0 = skip the disk_full repair;
     # >0 = increase original boot disk capacity by this many GiB.
     resize_disk_gb: Optional[int] = None
+    # Run the disk_full fix without resizing the boot disk (--expand-only),
+    # for a disk that already has unallocated space.
+    expand_only: bool = False
 
     # Machine type for the oom repair (--machine-type). None = not decided
     # (CLI prompts interactively; --quiet skips the oom repair).

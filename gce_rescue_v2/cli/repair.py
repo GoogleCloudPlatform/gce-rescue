@@ -1357,6 +1357,10 @@ def handle_repair(args: argparse.Namespace) -> int:
     fixable = orchestrator.get_fixable_categories(diagnosis)
     unfixable = orchestrator.get_unfixable_categories(diagnosis)
     snapshot_enabled = getattr(args, 'snapshot', True)
+    if config.expand_only and not any(
+            e['category'] == 'disk_full' for e in boot_errors):
+        print("Note: no disk_full error found, "
+              "so --expand-only has no effect.")
 
     # Non-repair paths: compact message and return
     if not boot_errors:
@@ -1471,7 +1475,8 @@ def handle_repair(args: argparse.Namespace) -> int:
                     f"--zone={args.zone} --project={project}"
                 )
                 return 1
-        elif args.quiet and config.resize_disk_gb is None:
+        elif (args.quiet and config.resize_disk_gb is None
+                and not config.expand_only):
             config.resize_disk_gb = 0
             if hasattr(orchestrator, 'config'):
                 orchestrator.config.resize_disk_gb = 0
@@ -1542,7 +1547,8 @@ def handle_repair(args: argparse.Namespace) -> int:
 
         total_printed_lines = 0
         intro_printed = False
-        if 'disk_full' in fixable and config.resize_disk_gb is None:
+        if ('disk_full' in fixable and config.resize_disk_gb is None
+                and not config.expand_only):
             for line in intro_block:
                 print(line)
             total_printed_lines += len(intro_block)
@@ -1610,7 +1616,12 @@ def handle_repair(args: argparse.Namespace) -> int:
             if config.resize_disk_gb is not None
             else DEFAULT_DISK_RESIZE_INCREMENT_GB
         )
-        if current_size_gb is not None:
+        if config.expand_only:
+            disk_full_desc = (
+                "Expand filesystem into unallocated space (no disk resize), "
+                "and list largest directories"
+            )
+        elif current_size_gb is not None:
             new_size_gb = current_size_gb + resize_gb
             disk_full_desc = (
                 f"Resize boot disk (+{resize_gb} GB -> {new_size_gb} GB), "
