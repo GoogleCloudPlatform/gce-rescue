@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `repair`: the SELinux, GRUB and disk-full repairs use the shared chroot helper, as the initramfs repair does. The commands inside the affected system are the same. The GRUB repair now unmounts the bind mounts, `/boot` and EFI partitions it mounted when it finishes; before, they stayed mounted. Its commands, and an `xfs_growfs` taken from the affected disk, now run with the fixed `PATH` and C locale of the helper (#273)
 
 ### Fixed
+- `diagnose`: a VM that booted successfully is no longer reported as critical because a missing `nofail` disk timed out after the boot finished. The device-timeout and mount-dependency fstab rules now ignore matches printed after boot, like the other fstab rules, so `repair` is no longer recommended for a working VM (#416)
 - `rescue` / `restore`: rollback now waits for timed-out VM start and stop operations to complete before undoing their changes (#419).
 - `rescue`: mount a disk with a damaged journal read-only with `norecovery` and pass `nouuid` only for XFS (including in the manual-intervention hint) (#405)
 - `diagnose` / `repair`: a root filesystem that needs a manual `fsck` is reported as damaged. The `(initramfs)` prompt alone no longer leads to an initramfs rebuild (#413)

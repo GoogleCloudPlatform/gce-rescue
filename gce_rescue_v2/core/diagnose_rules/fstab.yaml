@@ -22,6 +22,7 @@ patterns:
 
   - name: fstab_device_timeout
     severity: critical
+    ignore_after_boot: true
     description: "Device referenced in /etc/fstab timed out waiting"
     regex:
       # /dev/mapper/* timeouts are LVM activation failures and belong to
@@ -78,6 +79,7 @@ patterns:
 
   - name: fstab_dependency_failed
     severity: critical
+    ignore_after_boot: true
     description: "Mount point dependency failed (device not available)"
     regex:
       # (?!sysroot\b): /sysroot dependency failures are the initrd stage
