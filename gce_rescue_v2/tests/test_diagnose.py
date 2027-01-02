@@ -3654,6 +3654,59 @@ class TestMountErrorsOutsideFstab:
         assert orchestrator.get_fixable_categories(data) == ['grub']
 
 
+class TestMissingNofailDiskAfterBoot:
+    """A missing nofail disk after a finished boot is not critical (#416).
+
+    The device timeout for a missing `nofail` disk can be printed after
+    the boot has finished, on a VM that is working.
+    """
+
+    BOOT = "[    0.000000] Linux version 6.1.0-18-cloud-amd64 (gcc) #1 SMP\n"
+    DONE = (
+        "systemd[1]: Startup finished in 1.2s (kernel) "
+        "+ 9.0s (userspace).\n"
+    )
+    TIMEOUT = (
+        "systemd[1]: Timed out waiting for device "
+        "/dev/disk/by-uuid/deadbeef-1234-5678-9abc-def012345678\n"
+    )
+    DEPENDENCY = "systemd[1]: Dependency failed for /mnt/data\n"
+
+    @pytest.mark.parametrize('line', [TIMEOUT, DEPENDENCY])
+    def test_missing_nofail_disk_after_boot_is_ignored(self, line):
+        """Each missing-disk line after a finished boot is ignored."""
+        data = _diagnose(self.BOOT + self.DONE + line)
+        assert data['boot_errors'] == []
+        assert data['diagnosis_status'] == 'healthy'
+
+    def test_missing_nofail_disk_lines_after_boot_are_ignored(self):
+        """Both missing-disk lines after a finished boot are ignored."""
+        data = _diagnose(
+            self.BOOT + self.DONE + self.TIMEOUT + self.DEPENDENCY)
+        assert data['boot_errors'] == []
+        assert data['diagnosis_status'] == 'healthy'
+
+    @pytest.mark.parametrize('line,expected', [
+        (TIMEOUT, 'fstab_device_timeout'),
+        (DEPENDENCY, 'fstab_dependency_failed'),
+    ])
+    def test_missing_disk_during_boot_is_still_reported(
+            self, line, expected):
+        """Each missing-disk line during boot is still critical."""
+        data = _diagnose(self.BOOT + line)
+        assert [e['name'] for e in data['boot_errors']] == [expected]
+        assert data['boot_errors'][0]['severity'] == 'critical'
+
+    @pytest.mark.parametrize('line,expected', [
+        (TIMEOUT, 'fstab_device_timeout'),
+        (DEPENDENCY, 'fstab_dependency_failed'),
+    ])
+    def test_failure_in_the_next_boot_is_reported(self, line, expected):
+        """A finished boot does not vouch for the next boot."""
+        data = _diagnose(self.BOOT + self.DONE + self.BOOT + line)
+        assert [e['name'] for e in data['boot_errors']] == [expected]
+
+
 class TestMissingDeviceIsNotCorruption:
     """Mounting a device that does not exist is not corruption (#379)."""
 
