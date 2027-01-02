@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `rescue` / `restore`: rollback now waits for timed-out VM start and stop operations to complete before undoing their changes (#419).
+- `rescue`: mount a disk with a damaged journal read-only with `norecovery` and pass `nouuid` only for XFS (including in the manual-intervention hint) (#405)
 - `diagnose` / `repair`: a root filesystem that needs a manual `fsck` is reported as damaged. The `(initramfs)` prompt alone no longer leads to an initramfs rebuild (#413)
 - `repair`: with several repairs in one run, a result that reaches the serial console late is waited for, and a missing one is reported as a failure. Before, a failed repair could be left out and the run reported as a success (#412)
 - `repair`: the GRUB repair finds a separate `/boot` partition also when the fstab repair has commented out its entry. Before, the new `grub.cfg` went to the empty `/boot` folder of the root disk, which GRUB does not read, and the repair was reported as a success (#410)
