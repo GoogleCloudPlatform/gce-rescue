@@ -139,7 +139,7 @@ class CheckpointData:
             InvalidCheckpointError: The data is not a valid checkpoint.
         """
         data = validate_checkpoint_dict(data)
-        return cls(
+        checkpoint = cls(
             version=data.get('version', 1),
             operation=data['operation'],
             session_id=data['session_id'],
@@ -147,12 +147,27 @@ class CheckpointData:
             updated_at=data['updated_at'],
             current_step=data['current_step'],
             total_steps=data['total_steps'],
-            completed_operations=[
-                CompletedOperation.from_dict(op)
-                for op in data.get('completed_operations', [])
-            ],
+            completed_operations=[],
             context=data.get('context', {})
         )
+        checkpoint.add_completed([
+            CompletedOperation.from_dict(op)
+            for op in data.get('completed_operations', [])])
+        return checkpoint
+
+    def add_completed(self, operations: List[CompletedOperation]) -> None:
+        """Add completed steps, each one once.
+
+        A step that is there already is replaced. Rolling back a step twice
+        would fail the second time and stop the rollback.
+        """
+        for new in operations:
+            for index, old in enumerate(self.completed_operations):
+                if (old.step, old.name) == (new.step, new.name):
+                    self.completed_operations[index] = new
+                    break
+            else:
+                self.completed_operations.append(new)
 
     @classmethod
     def from_json(cls, json_str: str) -> 'CheckpointData':
@@ -474,7 +489,7 @@ class CheckpointManager:
             self._log_error(f"Warning: Session ID mismatch: {checkpoint.session_id} vs {self._current_session_id}")
 
         # Add completed operations
-        checkpoint.completed_operations.extend(self._unsaved)
+        checkpoint.add_completed(self._unsaved)
         checkpoint.current_step = step
         checkpoint.updated_at = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
 
@@ -530,9 +545,8 @@ class CheckpointManager:
         except ValueError as e:
             self._log_debug(f"Progress not saved with the step: {e}")
             return []
-        checkpoint.completed_operations.extend(self._unsaved)
-        checkpoint.completed_operations.append(CompletedOperation(
-            name=operation_name, step=step, rollback_data=rollback_data))
+        checkpoint.add_completed([*self._unsaved, CompletedOperation(
+            name=operation_name, step=step, rollback_data=rollback_data)])
         checkpoint.current_step = step
         checkpoint.updated_at = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
 
