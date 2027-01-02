@@ -95,6 +95,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `diagnose` / `repair`: mount errors from startup scripts and kubelet are no longer read as fstab errors, and an fstab finding without a target no longer blocks another repair (#304)
 - `diagnose` / `repair`: `PARTUUID=` and `PARTLABEL=` entries are no longer shown as `UUID=` and `LABEL=` (#380)
 - `diagnose` / `rescue` / `repair`: a Windows data disk no longer makes a Linux VM look like Windows; the boot disk decides (#381)
+- `diagnose` / `rescue` / `repair`: a Linux VM whose boot disk or project has `windows` in its name, for example `windows-exporter`, is no longer treated as Windows when the disk has a license
 - `diagnose`: mounting a device that does not exist is no longer reported as filesystem corruption (#379)
 - `rescue` / `repair`: the trusted image policy check also reads the denied projects when the policy has an allowed list, and accepts values with the `is:` prefix (#392)
 - `restore` / `repair`: all pages of the snapshot list are read, so the newest safety snapshot is also found in a project with many snapshots (#391)
