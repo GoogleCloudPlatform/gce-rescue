@@ -557,6 +557,30 @@ def test_failed_restore_rollback_cannot_continue(rescued):
 
 # --- the VM has changed since the run was interrupted ------------------------
 
+def test_rescue_with_local_ssd_rolls_back(gce):
+    """The rollback can stop the VM that runs from the rescue disk."""
+    gce.add_local_ssd()
+    before = gce.vm_state()
+    gce.fail('attach boot-disk')
+    assert gce.run('rescue', '--quiet', '--force') == 1
+    assert 'ROLLBACK FAILED' not in gce.output
+    assert_restored(gce, before)
+
+
+@pytest.mark.parametrize('choice', ['1', '2'])
+@pytest.mark.parametrize('position', cases(
+    RESCUE_CALLS, only=range(1, len(RESCUE_CALLS))))
+def test_interrupted_rescue_with_local_ssd(gce, position, choice):
+    gce.add_local_ssd()
+    before = gce.vm_state()
+    gce.interrupt(position, sent=False)
+    assert gce.run('rescue', '--quiet', '--force') == 130
+    assert gce.run('rescue', choice=choice) == 0
+    if gce.in_rescue_mode():
+        assert gce.run('restore', '--quiet', '--force') == 0
+    assert_restored(gce, before)
+
+
 @pytest.mark.parametrize('position', [11, 12])  # started, step 6 saved
 def test_declined_restore_rollback_keeps_the_vm_running(rescued, position):
     """Enter at the disk question does not stop a restored VM."""

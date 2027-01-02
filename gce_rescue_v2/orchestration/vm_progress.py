@@ -30,6 +30,11 @@ def has_rescue_mode(vm: Dict[str, Any]) -> bool:
                for item in (vm.get('metadata') or {}).get('items', []))
 
 
+def has_local_ssd(vm: Dict[str, Any]) -> bool:
+    """Whether a Local SSD is attached."""
+    return any(disk.get('type') == 'SCRATCH' for disk in vm.get('disks', []))
+
+
 def _rescue_step(saved: int, running: bool, original: Optional[str],
                  rescue: Optional[str], rescue_mode: bool) -> Optional[int]:
     """Step a rescue can continue after, None if the VM does not match."""
