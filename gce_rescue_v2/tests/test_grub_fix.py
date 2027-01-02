@@ -31,8 +31,14 @@ mount() {
     echo "mount ${*: -1}" >> "$WORK/mounts"
     echo "${*: -2:1}" >> "$WORK/devices"
     echo "${*: -1}" | sed "s|^$ROOT||" >> "$WORK/mounted"
+    # What is on the partition, if the test says so.
+    local content="$WORK/on-$(basename "${*: -2:1}")"
+    [ ! -d "$content" ] || cp -r "$content/." "${*: -1}"
 }
-umount() { echo "umount ${*: -1}" >> "$WORK/mounts"; }
+umount() {
+    echo "umount ${*: -1}" >> "$WORK/mounts"
+    case "${*: -1}" in "$ROOT"*) ;; *) rm -rf "${*: -1}"/* ;; esac
+}
 lsblk() {
     case "$1" in
         -lnpo) printf '%s\n' "$WORK/sdb disk" "$WORK/sdb1 part" \
@@ -40,7 +46,10 @@ lsblk() {
         *) printf '%s\n' "$PARTITIONS" ;;
     esac
 }
-blkid() { echo "$4-${5##*/sdb}"; }  # for example UUID-13
+blkid() {  # for example UUID-13
+    [ "$4" = TYPE ] && { echo ext4; return; }
+    echo "$4-${5##*/sdb}"
+}
 findmnt() { echo "$PARTITION"; }
 readlink() { echo "${@: -1}"; }
 chroot() {
@@ -289,6 +298,31 @@ def test_full_efi_configuration_is_not_a_wrapper(tmp_path, entries):
     assert disk.read('/boot/grub2/grub.cfg') == 'old'
 
 
+SLES_WRAPPER = '''search --no-floppy --fs-uuid --set=root cd300c15
+set prefix=(${root})/boot/grub2
+source "${prefix}/grub.cfg"
+'''
+
+
+def test_efi_wrapper_of_sles_is_kept(tmp_path):
+    """SLES 15: EFI/BOOT/grub.cfg loads the real file with 'source'."""
+    disk = Disk(tmp_path, family='rhel')
+    disk.write('/boot/efi/EFI/BOOT/grub.cfg', SLES_WRAPPER)
+    result, _, _ = disk.repair('uefi')
+    assert result == 'SUCCESS:1'
+    assert disk.read('/boot/grub2/grub.cfg') == 'new'
+    assert disk.read('/boot/efi/EFI/BOOT/grub.cfg') == SLES_WRAPPER.strip()
+
+
+@pytest.mark.parametrize('family', ['debian', 'rhel'])
+def test_missing_efi_configuration_is_a_failure(tmp_path, family):
+    disk = Disk(tmp_path, family=family)
+    disk.write('/boot/efi/EFI/BOOT/BOOTX64.EFI', 'x')
+    result, _, _ = disk.repair('uefi')
+    assert result == ('FAILED:grub.cfg is missing on the EFI partition, '
+                      'reinstall the GRUB EFI package')
+
+
 BINDS = ['/proc', '/sys', '/dev', '/dev/pts', '/run']
 
 
@@ -320,6 +354,52 @@ def test_boot_partition_is_the_one_in_fstab(tmp_path, spec):
     assert result == 'SUCCESS:2'
     assert disk.mounts('mount') == ['/boot', '/boot/efi']
     assert disk.devices() == ['sdb13', 'zero']
+
+
+def _comment_out_boot(disk, spec):
+    """What fstab_fix.sh leaves."""
+    disk.write('/etc/fstab', 'UUID=UUID-1 / ext4 defaults 0 1\n'
+               '# GCE-REPAIR: commented out entry matching diagnosed error\n'
+               f'#{spec} /boot ext4 defaults 0 2\n')
+
+
+def _put_boot_on(disk, number):
+    content = disk.work / f'on-sdb{number}'
+    (content / 'grub').mkdir(parents=True)
+    (content / 'vmlinuz-6.1').write_text('x')
+
+
+@pytest.mark.parametrize('spec', ['UUID=UUID-13', 'UUID=gone'])
+def test_boot_entry_commented_out_by_the_fstab_repair(tmp_path, spec):
+    """GRUB still reads that partition, so the new file goes there."""
+    disk = _separate_boot(tmp_path, mounted=BINDS)
+    _comment_out_boot(disk, spec)
+    _put_boot_on(disk, 13)
+    result, lines, _ = disk.repair('bios', partitions=PARTITIONS)
+    assert result == 'SUCCESS:2'
+    assert '/boot' in disk.mounts('mount')
+    assert disk.devices()[-2:] == ['sdb13', 'zero']
+    assert any('/boot is on' in x and 'sdb13' in x for x in lines)
+
+
+@pytest.mark.parametrize('numbers', [(), (13, 15)])
+def test_commented_out_boot_that_is_not_found_is_a_failure(tmp_path, numbers):
+    disk = _separate_boot(tmp_path, mounted=BINDS)
+    _comment_out_boot(disk, 'UUID=gone')
+    for number in numbers:
+        _put_boot_on(disk, number)
+    result, _, calls = disk.repair('bios', partitions=PARTITIONS)
+    assert result == 'FAILED:could not mount the separate /boot partition'
+    assert calls == []
+    assert disk.read(disk.cfg) == 'old'
+
+
+def test_commented_out_boot_that_was_never_a_partition(tmp_path):
+    disk = _separate_boot(tmp_path, mounted=BINDS)
+    _comment_out_boot(disk, 'UUID=gone')
+    disk.write('/boot/vmlinuz-6.1', 'x')
+    result, _, _ = disk.repair('bios', partitions=PARTITIONS)
+    assert result == 'SUCCESS:2'
 
 
 def test_no_boot_partition_in_fstab(tmp_path):

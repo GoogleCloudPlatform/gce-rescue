@@ -59,8 +59,9 @@ grub_release() {
 }
 
 # Whether grub.cfg file $1 only loads another one and has no boot entries.
+# RHEL 9 loads it with 'configfile', SLES with 'source'.
 grub_is_wrapper() {
-    grep -qE '^[[:space:]]*configfile[[:space:]]' "$1" \
+    grep -qE '^[[:space:]]*(configfile|source)[[:space:]]' "$1" \
         && ! grep -qE '^[[:space:]]*(menuentry|blscfg)' "$1"
 }
 
@@ -111,6 +112,10 @@ chroot_enter --no-dns
 if ! chroot_mount_target /boot; then
     repair_result "FAILED:could not mount the separate /boot partition"
 else
+
+if [ -n "${CHROOT_BOOT_UNLISTED:-}" ]; then
+    repair_line "[INFO] grub: /boot is on $CHROOT_BOOT_UNLISTED, but its entry in /etc/fstab is commented out. Correct the entry, or later kernel updates do not reach that partition"
+fi
 
 # 3. Mount EFI partition if present and unmounted
 if [ -d "$SYSROOT/boot/efi" ] && ! mountpoint -q "$SYSROOT/boot/efi"; then
@@ -246,6 +251,12 @@ else
         fi
     done
     if [ "$uefi" = true ]; then
+        # GRUB starts from a grub.cfg on the EFI partition, and nothing above
+        # creates one that is missing.
+        if [ -d "$SYSROOT/boot/efi/EFI" ] \
+                && [ -z "$(find "$SYSROOT/boot/efi/EFI" -name grub.cfg 2>/dev/null)" ]; then
+            problem "grub.cfg is missing on the EFI partition, reinstall the GRUB EFI package"
+        fi
         repair_line "[INFO] grub: The VM boots with UEFI, so only the configuration was regenerated; the bootloader files were not reinstalled"
     elif [ -z "$target_disk" ]; then
         problem "bootloader not reinstalled: the disk of $SYSROOT could not be determined"
