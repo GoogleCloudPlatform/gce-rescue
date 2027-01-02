@@ -213,6 +213,7 @@ class TestStateTracker:
         assert state.rollback_data == {"a": 1}
         assert state.timestamp == "ts"
 
+
 @pytest.mark.parametrize(
     "operation_cls, original, target, action, reverse",
     [
@@ -267,6 +268,8 @@ def test_late_vm_operation_rollback(
     assert handler.wait_for_late_step(tracker, operations)
     assert handler.rollback(tracker, operations)
     getattr(instances, reverse).assert_called_once()
+
+
 @pytest.mark.parametrize(
     "operation_cls, original, reverse",
     [
@@ -304,9 +307,11 @@ def test_unresolved_vm_operation(
     handler = RollbackHandler(Mock())
     operations = {operation.name: operation}
 
-    with patch.object(operation, "_wait_for_operation", return_value=completed), \
-         patch.object(operation, "_wait_for_status", return_value=False), \
-         patch("gce_rescue_v2.orchestration.rollback.current_result"):
+    with patch.object(
+        operation, "_wait_for_operation", return_value=completed
+    ), patch.object(
+        operation, "_wait_for_status", return_value=False
+    ), patch("gce_rescue_v2.orchestration.rollback.current_result"):
         assert handler.wait_for_late_step(tracker, operations) is can_rollback
 
     assert not tracker.operations[0].success

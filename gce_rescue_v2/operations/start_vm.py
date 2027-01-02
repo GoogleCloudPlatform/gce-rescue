@@ -262,6 +262,7 @@ class StartVMOperation(BaseOperation):
                 message=f"Failed to start VM: {error_msg}",
                 error=error_detail
             )
+
     def wait_again(self, rollback_data: dict) -> Optional[bool]:
         """Wait for a start operation that timed out."""
         return self._wait_for_vm_transition(
@@ -269,6 +270,7 @@ class StartVMOperation(BaseOperation):
             rollback_data['vm_name'],
             'RUNNING'
         )
+
     def rollback(self, rollback_data: dict,
                  tracking_label: Optional[str] = None) -> bool:
         """

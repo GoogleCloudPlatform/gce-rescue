@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `repair`: the SELinux, GRUB and disk-full repairs use the shared chroot helper, as the initramfs repair does. The commands inside the affected system are the same. The GRUB repair now unmounts the bind mounts, `/boot` and EFI partitions it mounted when it finishes; before, they stayed mounted. Its commands, and an `xfs_growfs` taken from the affected disk, now run with the fixed `PATH` and C locale of the helper (#273)
 
 ### Fixed
+- `rescue` / `restore`: rollback now waits for timed-out VM start and stop operations to complete before undoing their changes (#419).
 - `repair`: the fstab repair reads the whole `LABEL=` or `PARTLABEL=` value from the serial console. Before, `data.old` was read as `data`, so the repair could also comment out the entry of a healthy disk with that shorter label (#397)
 - `diagnose`: the report and the repair plan name the whole label too, and name no label that the repair cannot use (#397)
 - `repair`: a second fstab repair no longer overwrites `/etc/fstab.gce-repair-backup`, which keeps the first non-empty backup. A later repair that changes the file saves what it replaces as `/etc/fstab.gce-repair-backup-<date>-<time>` and names it in the results; one that changes nothing leaves no new file. A backup that an earlier version already overwrote cannot be brought back (#399)

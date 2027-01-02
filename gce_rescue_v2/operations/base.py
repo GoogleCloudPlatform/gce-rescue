@@ -406,6 +406,7 @@ class BaseOperation(ABC):
 
             # Wait before polling again
             time.sleep(2)
+
     def _wait_for_disk(self, operation: dict, vm_name: str, device_name: str,
                        attached: bool) -> Optional[bool]:
         """
