@@ -647,6 +647,26 @@ def analyze_serial_output(
                 and err.category not in SURVIVES_BOOT_SUCCESS_CATEGORIES
                 and err.severity != 'warning')
 
+    def _fstab_entry_id(pattern: str) -> str:
+        if not pattern:
+            return ''
+        for regex in (
+            r'UUID=([\w-]+)',
+            r'/by-uuid/([\w-]+)',
+            r'dev-disk-by-uuid-([\w-]+)\.device',
+            r'/dev/(sd[a-z]+\d*)',
+            r'for (/[\w./-]+)',
+            r'Failed to mount (/[\w./-]+)',
+            r'for ([\w.-]+)\.mount',
+        ):
+            match = re.search(regex, pattern, re.IGNORECASE)
+            if match:
+                value = match.group(1)
+                if value.endswith('.mount'):
+                    value = value[:-6]
+                return value.replace('-', '/') if '/' not in value and '.' in value else value
+        return ''
+
     if len(detected_errors) > 1:
         # Tier 1 is additionally gated on CRITICAL severity: emergency mode
         # is itself a critical boot-blocker, so only a finding that names a
@@ -673,14 +693,16 @@ def analyze_serial_output(
         # stale ssh auth error or a cpu_lockup runtime condition in the
         # serial buffer) must never erase fstab boot-blockers, and
         # warnings/runtime findings never demote anything.
-        root_cause_categories = {
-            e.category for e in detected_errors
-            if _is_boot_root_cause(e) and e.description not in _GENERIC_SYMPTOM
-        }
+        root_cause_ids = {}
+        for e in detected_errors:
+            if _is_boot_root_cause(e) and e.description not in _GENERIC_SYMPTOM:
+                ident = _fstab_entry_id(e.detected_pattern)
+                if ident:
+                    root_cause_ids.setdefault(e.category, set()).add(ident)
         detected_errors = [
             e for e in detected_errors
             if e.description not in _GENERIC_SYMPTOM
-            or e.category not in root_cause_categories
+            or _fstab_entry_id(e.detected_pattern) not in root_cause_ids.get(e.category, set())
         ]
 
     # Boot success detection: if VM is RUNNING and the LATEST boot completed
