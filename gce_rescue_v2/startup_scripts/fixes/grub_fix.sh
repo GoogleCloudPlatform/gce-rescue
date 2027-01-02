@@ -80,6 +80,10 @@ if ! chroot_mount_target /boot; then
     repair_result "FAILED:could not mount the separate /boot partition"
 else
 
+if [ -n "${CHROOT_BOOT_UNLISTED:-}" ]; then
+    repair_line "[INFO] grub: /boot is on $CHROOT_BOOT_UNLISTED, but its entry in /etc/fstab is commented out. Correct the entry, or later kernel updates do not reach that partition"
+fi
+
 # 3. Mount EFI partition if present and unmounted
 if [ -d "$SYSROOT/boot/efi" ] && ! mountpoint -q "$SYSROOT/boot/efi"; then
     efi_dev=$(lsblk -rf /dev/disk/by-id/google-${disk:-affected-disk} 2>/dev/null | grep -iE 'vfat|fat|msdos' | head -1 | awk '{print $1}')
