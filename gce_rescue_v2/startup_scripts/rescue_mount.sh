@@ -113,22 +113,35 @@ if [ -n "$disk_p" ]; then
     else
         log "First mount attempt did not succeed, trying alternatives..."
 
-        # Try with nouuid and norecovery (for XFS with dirty journal)
+        # Try read-only with norecovery (for dirty or damaged journals)
         if [ "$fs_type" = "xfs" ]; then
-            log "Trying XFS with nouuid,norecovery options..."
-            mount -o nouuid,norecovery "$dev_path" /mnt/sysroot 2>&1 | tee -a "$LOGFILE"
+            log "Trying XFS with ro,nouuid,norecovery options..."
+            mount -o ro,nouuid,norecovery "$dev_path" /mnt/sysroot 2>&1 | tee -a "$LOGFILE"
             if mountpoint -q /mnt/sysroot; then
                 mount_success=true
-                log "SUCCESS: Mounted XFS with norecovery option"
+                log "SUCCESS: Mounted XFS with ro,nouuid,norecovery options"
                 log "WARNING: Mounted read-only due to dirty journal"
+                log "Mount info: $(df -h /mnt/sysroot | tail -1)"
+            fi
+        else
+            log "Trying read-only mount with norecovery..."
+            mount -o ro,norecovery "$dev_path" /mnt/sysroot 2>&1 | tee -a "$LOGFILE"
+            if mountpoint -q /mnt/sysroot; then
+                mount_success=true
+                log "SUCCESS: Mounted read-only with norecovery option"
+                log "WARNING: Filesystem mounted as READ-ONLY"
                 log "Mount info: $(df -h /mnt/sysroot | tail -1)"
             fi
         fi
 
-        # Final fallback: try read-only
+        # Final fallback: try plain read-only
         if [ "$mount_success" = "false" ]; then
             log "Trying read-only mount..."
-            mount -o ro,nouuid "$dev_path" /mnt/sysroot 2>&1 | tee -a "$LOGFILE"
+            if [ "$fs_type" = "xfs" ]; then
+                mount -o ro,nouuid "$dev_path" /mnt/sysroot 2>&1 | tee -a "$LOGFILE"
+            else
+                mount -o ro "$dev_path" /mnt/sysroot 2>&1 | tee -a "$LOGFILE"
+            fi
             if mountpoint -q /mnt/sysroot; then
                 mount_success=true
                 log "SUCCESS: Mounted read-only"
@@ -140,7 +153,11 @@ if [ -n "$disk_p" ]; then
         if [ "$mount_success" = "false" ]; then
             log "ERROR: All mount attempts failed"
             log "Manual intervention required. Try:"
-            log "  mount -o nouuid $dev_path /mnt/sysroot"
+            if [ "$fs_type" = "xfs" ]; then
+                log "  mount -o ro,nouuid,norecovery $dev_path /mnt/sysroot"
+            else
+                log "  mount -o ro,norecovery $dev_path /mnt/sysroot"
+            fi
             log "  or check dmesg for mount errors"
             echo "FAILED: Mount error" > "$STATUS_FILE"
             exit 1
