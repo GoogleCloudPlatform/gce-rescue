@@ -171,6 +171,8 @@ class SimulatedGCE:
         self.encoding: Optional[str] = None
         self.answers: Dict[str, str] = {}
         self.questions: List[str] = []
+        # Press Enter when asked to confirm a disk, instead of its name.
+        self.decline_disks = False
         # Console text of a fault on the boot disk, printed on every boot
         # until a repair script has run against the disk.
         self.console_fault = ''
@@ -348,6 +350,10 @@ class SimulatedGCE:
         """
         self._faults.append(_Fault('late', call, 1, message, seconds))
 
+    def clear_faults(self):
+        """Forget the faults that have not happened yet."""
+        self._faults.clear()
+
     def outage(self, after: str, reads: int = 0):
         """Make the VM unreadable for a minute, once a request was made.
 
@@ -396,6 +402,8 @@ class SimulatedGCE:
         for text, answer in self.answers.items():
             if text in prompt:
                 self.questions.append(text)
+                if self.decline_disks and text == 'Type the disk name':
+                    return ''
                 return answer
         self._unsupported = f'question {prompt!r}'
         raise EOFError

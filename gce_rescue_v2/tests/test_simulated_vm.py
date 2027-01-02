@@ -557,6 +557,111 @@ def test_failed_restore_rollback_cannot_continue(rescued):
 
 # --- the VM has changed since the run was interrupted ------------------------
 
+@pytest.mark.parametrize('position', [11, 12])  # started, step 6 saved
+def test_declined_restore_rollback_keeps_the_vm_running(rescued, position):
+    """Enter at the disk question does not stop a restored VM."""
+    rescued.interrupt(position)
+    assert rescued.run('restore', '--quiet') == 130
+    state = rescued.vm_state()
+    rescued.decline_disks = True
+    assert rescued.run('restore', choice='2') == 1
+    rescued.decline_disks = False
+    assert rescued.calls == []
+    assert rescued.vm_state() == state
+    assert 'Nothing was rolled back' in rescued.output
+    assert rescued.run('restore', choice='1') == 0
+    assert_restored(rescued, rescued.original)
+
+
+def test_rollback_keeps_what_changed_after_the_user_started_the_vm(gce):
+    gce.fail('start', times=2)  # the rescue, and the rollback
+    assert gce.run('rescue', '--quiet') == 1
+    gce.vm['status'] = 'RUNNING'
+    for item in gce.vm['metadata']['items']:
+        if item['key'] == 'startup-script':
+            item['value'] = 'echo new'
+    assert gce.run('rescue', choice='2') == 0
+    assert 'stop' not in gce.calls and 'start' not in gce.calls
+    assert gce.metadata()['startup-script'] == 'echo new'
+    assert 'gce-rescue-checkpoint' not in gce.metadata()
+    assert gce.attached() == [(BOOT_DISK, True)]
+
+
+def forget_rollback(gce):
+    """Versions up to 2.8.0 did not save that a rollback had started."""
+    gce.clear_faults()  # the rollback can end before the interruption
+    for item in gce.vm['metadata']['items']:
+        if item['key'] == 'gce-rescue-checkpoint':
+            checkpoint = json.loads(item['value'])
+            checkpoint['context'].pop('rollback_started', None)
+            item['value'] = json.dumps(checkpoint)
+
+
+@pytest.mark.parametrize('undone', range(2, 9))
+@pytest.mark.parametrize('position', cases(
+    RESCUE_CALLS, only=range(2, len(RESCUE_CALLS) + 1)))
+def test_rescue_after_an_interrupted_rollback_of_an_old_version(
+        gce, position, undone):
+    """Continue either finishes the rescue or is not offered."""
+    before = gce.vm_state()
+    gce.interrupt(position)
+    gce.run('rescue', '--quiet')
+    gce.interrupt(undone)
+    gce.run('rescue', choice='2')
+    forget_rollback(gce)
+    if 'gce-rescue-checkpoint' in gce.metadata():
+        code = gce.run('rescue', choice='3')
+        if '[1] Continue' in gce.output:
+            code = gce.run('rescue', choice='1')
+            assert gce.in_rescue_mode() == (code == 0)
+        else:
+            assert gce.run('rescue', choice='2') == 0
+    if gce.in_rescue_mode():
+        assert gce.run('restore', '--quiet') == 0
+    assert gce.vm['status'] == 'RUNNING'
+    assert gce.attached() == [(BOOT_DISK, True)]
+    assert 'rescue-mode' not in gce.metadata()
+
+
+@pytest.mark.parametrize('undone', range(2, 8))
+@pytest.mark.parametrize('position', cases(
+    RESTORE_CALLS, only=range(2, len(RESTORE_CALLS) + 1)))
+def test_restore_after_an_interrupted_rollback_of_an_old_version(
+        rescued, position, undone):
+    rescued.interrupt(position)
+    rescued.run('restore', '--quiet')
+    rescued.interrupt(undone)
+    rescued.run('restore', choice='2')
+    forget_rollback(rescued)
+    if 'gce-rescue-checkpoint' in rescued.metadata():
+        rescued.run('restore', choice='3')
+        if '[1] Continue' in rescued.output:
+            assert rescued.run('restore', choice='1') == 0
+            assert rescued.attached() == [(BOOT_DISK, True)]
+        else:
+            assert rescued.run('restore', choice='2') == 0
+    if rescued.in_rescue_mode():
+        assert rescued.run('restore', '--quiet') == 0
+    assert rescued.vm['status'] == 'RUNNING'
+    assert rescued.attached() == [(BOOT_DISK, True)]
+    assert 'rescue-mode' not in rescued.metadata()
+
+
+def test_rescue_is_not_continued_when_the_user_put_the_disk_back(gce):
+    gce.interrupt('attach boot-disk', sent=False)
+    gce.run('rescue', '--quiet')
+    boot, = [d for d in gce.vm['disks']]
+    gce.vm['disks'] = [dict(boot, source=boot['source'].replace(
+        gce.rescue_disks()[0], BOOT_DISK), deviceName='persistent-disk-0')]
+    assert gce.run('rescue', choice='3') == 0
+    assert 'has changed since' in gce.output
+    assert '[1] Continue' not in gce.output
+    assert gce.run('rescue', choice='2') == 0
+    assert 'stop' not in gce.calls
+    assert gce.vm['status'] == 'RUNNING'
+    assert gce.attached() == [(BOOT_DISK, True)]
+
+
 @pytest.mark.parametrize('command, call', [
     ('rescue', 'attach rescue-disk'), ('restore', 'attach boot-disk')])
 def test_step_is_saved_once_after_a_failed_save(gce, monkeypatch, command,

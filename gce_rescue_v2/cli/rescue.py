@@ -69,7 +69,10 @@ def handle_rescue(args: argparse.Namespace) -> int:
         return 1
 
     if checkpoint:
-        action = checkpoint_ui._prompt_incomplete_operation(checkpoint, 'rescue')
+        vm_info, problem = checkpoint_ui._check_saved_progress(
+            compute, project, args.zone, args.instance_name, checkpoint)
+        action = checkpoint_ui._prompt_incomplete_operation(
+            checkpoint, 'rescue', problem)
 
         if action == 'abort':
             current_result().record_aborted()
