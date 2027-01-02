@@ -3740,6 +3740,17 @@ class TestSystemdEarlyDetection:
         assert 'systemd_no_console' in names
         assert 'fstab_device_timeout' in names
 
+    def test_two_fstab_faults_are_both_reported(self):
+        """A timeout for one entry must not hide a mount failure for another."""
+        serial = (
+            "Timed out waiting for device /dev/disk/by-uuid/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.\n"
+            "[FAILED] Failed to mount /mnt/backup.\n"
+        )
+        data = _diagnose(serial)
+        names = [e['name'] for e in data['boot_errors']]
+        assert 'fstab_device_timeout' in names
+        assert 'fstab_mount_failed' in names
+
     def test_benign_unit_failures_do_not_fire_systemd_early(self):
         """Scoping guard: ordinary '[FAILED] Failed to start ...' unit
         failures on an otherwise healthy boot must produce ZERO
