@@ -439,3 +439,25 @@ class BaseOperation(ABC):
             self._log_debug(f"Error reading the disks of the VM: {e}")
             return None
         return True if found == attached else None
+
+    def _wait_for_vm_transition(
+        self, operation: dict, vm_name: str, target_status: str
+    ) -> Optional[bool]:
+        """Wait for a late VM operation and its target state."""
+        if not self._wait_for_operation(operation):
+            return False if self._last_operation_error else None
+
+        def get_status():
+            return self.compute.instances().get(
+                project=self.project,
+                zone=self.zone,
+                instance=vm_name
+            ).execute()['status']
+
+        try:
+            if self._wait_for_status(get_status, target_status):
+                return True
+        except Exception as e:
+            self._log_debug(f"Error reading VM status: {e}")
+
+        return None

@@ -9,6 +9,10 @@ Tests:
 """
 
 from unittest.mock import Mock
+import pytest
+from unittest.mock import patch
+from gce_rescue_v2.operations.start_vm import StartVMOperation
+from gce_rescue_v2.operations.stop_vm import StopVMOperation
 
 from gce_rescue_v2.orchestration.rollback import (
     RollbackHandler,
@@ -208,3 +212,111 @@ class TestStateTracker:
         assert state.message == "ok"
         assert state.rollback_data == {"a": 1}
         assert state.timestamp == "ts"
+
+
+@pytest.mark.parametrize(
+    "operation_cls, original, target, action, reverse",
+    [
+        (StopVMOperation, "RUNNING", "TERMINATED", "stop", "start"),
+        (StartVMOperation, "TERMINATED", "RUNNING", "start", "stop"),
+    ],
+)
+def test_late_vm_operation_rollback(
+    mock_compute, operation_cls, original, target, action, reverse
+):
+    instances = mock_compute.instances()
+    instances.get().execute.return_value = {"status": original}
+
+    getattr(instances, action)().execute.return_value = {
+        "name": "vm-operation"
+    }
+
+    operation = operation_cls(
+        mock_compute, "test-project", "us-central1-a"
+    )
+
+    with patch.object(operation, "_wait_for_operation", return_value=False), \
+         patch.object(operation, "_wait_for_status", return_value=False):
+        result = operation.execute("test-vm", timeout=1)
+
+    assert not result.success
+
+    tracker = StateTracker()
+    tracker.add_operation(
+        operation.name, result.success,
+        result.message, result.rollback_data
+    )
+
+    # The original operation completes after the timeout.
+    instances.get().execute.return_value = {"status": target}
+    mock_compute.zoneOperations().get().execute.return_value = {
+        "status": "DONE"
+    }
+
+    def undo():
+        instances.get().execute.return_value = {"status": original}
+        return {"name": "rollback-operation"}
+
+    getattr(instances, reverse)().execute.side_effect = undo
+
+    # Ignore calls made while setting up the mock.
+    getattr(instances, reverse).reset_mock()
+
+    handler = RollbackHandler(Mock())
+    operations = {operation.name: operation}
+
+    assert handler.wait_for_late_step(tracker, operations)
+    assert handler.rollback(tracker, operations)
+    getattr(instances, reverse).assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "operation_cls, original, reverse",
+    [
+        (StopVMOperation, "RUNNING", "start"),
+        (StartVMOperation, "TERMINATED", "stop"),
+    ],
+)
+@pytest.mark.parametrize(
+    "completed, error, can_rollback",
+    [
+        (False, None, False),
+        (False, "API rejected operation", True),
+        (True, None, False),
+    ],
+)
+def test_unresolved_vm_operation(
+    mock_compute, operation_cls, original, reverse,
+    completed, error, can_rollback
+):
+    operation = operation_cls(
+        mock_compute, "test-project", "us-central1-a"
+    )
+    operation._last_operation_error = error
+
+    tracker = StateTracker()
+    tracker.add_operation(
+        operation.name, False, "Timeout",
+        {
+            "vm_name": "test-vm",
+            "original_status": original,
+            "operation": {"name": "vm-operation"}
+        }
+    )
+
+    handler = RollbackHandler(Mock())
+    operations = {operation.name: operation}
+
+    with patch.object(
+        operation, "_wait_for_operation", return_value=completed
+    ), patch.object(
+        operation, "_wait_for_status", return_value=False
+    ), patch("gce_rescue_v2.orchestration.rollback.current_result"):
+        assert handler.wait_for_late_step(tracker, operations) is can_rollback
+
+    assert not tracker.operations[0].success
+
+    if can_rollback:
+        assert handler.rollback(tracker, operations)
+
+    getattr(mock_compute.instances(), reverse).assert_not_called()

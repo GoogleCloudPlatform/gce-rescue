@@ -60,3 +60,42 @@ def test_no_root_partition_is_reported_as_a_failure():
     for text in (SCRIPT.read_text(), fallback):
         assert marker in text
     assert marker in STARTUP_FAILURE_MARKERS
+
+
+@pytest.mark.parametrize('fs_type, expected_fallback', [
+    ('ext4', '-o ro,norecovery'),
+    ('xfs', '-o ro,nouuid,norecovery'),
+])
+def test_mount_fallbacks_for_damaged_journal(tmp_path, fs_type, expected_fallback):
+    text = SCRIPT.read_text()
+    block = text.split('    mount_success=false\n')[1]
+    block = block.split('    # Mount proc, sys, dev for chroot')[0]
+    calls_file = tmp_path / 'calls.txt'
+    fakes = f'''
+fs_type={fs_type}
+dev_path=/dev/sdb2
+LOGFILE={tmp_path}/rescue.log
+STATUS_FILE={tmp_path}/status
+mounted=false
+log() {{ echo "$1" >> "$LOGFILE"; }}
+df() {{ echo "/dev/sdb2 10G 1G 9G 10% /mnt/sysroot"; }}
+mountpoint() {{ [ "$mounted" = "true" ]; }}
+mount() {{
+    echo "$*" >> "{calls_file}"
+    if [[ "$*" == *"{expected_fallback}"* ]]; then
+        mounted=true
+        return 0
+    fi
+    return 32
+}}
+'''
+    path = tmp_path / 'fallback.sh'
+    path.write_text(fakes + block)
+    result = subprocess.run(
+        [shutil.which('bash'), path.as_posix()],
+        capture_output=True, text=True, check=True, timeout=60)
+    assert result.returncode == 0
+    calls = calls_file.read_text().splitlines()
+    assert any(expected_fallback in c for c in calls)
+    if fs_type != 'xfs':
+        assert all('nouuid' not in c for c in calls)

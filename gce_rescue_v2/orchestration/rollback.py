@@ -110,7 +110,7 @@ class RollbackHandler:
     def wait_for_late_step(self, state_tracker: StateTracker,
                            operations_map: dict) -> bool:
         """
-        Wait for a disk operation that still ran when its step gave up.
+        Wait for a cloud operation that still ran when its step gave up.
 
         It can change the disks at any time, so nothing is undone before it
         has ended. If it made its change, the step counts as done and is
@@ -128,13 +128,13 @@ class RollbackHandler:
             if not running:
                 continue
             self._log_info("")
-            self._log_info("Waiting for the disk operation, which is still"
+            self._log_info("Waiting for the cloud operation, which is still"
                            " running...")
             operation = operations_map[step.operation_name]
             done = operation.wait_again(step.rollback_data)
             if done is None:
                 self._log_error("")
-                self._log_error("The disk operation is still running, so"
+                self._log_error("The cloud operation is still running, so"
                                 " nothing was rolled back. The progress is"
                                 " still saved.")
                 self._log_error("To see its status:")
