@@ -731,7 +731,8 @@ class RepairOrchestrator:
                 "fsck on the original disk and requires the pre-rescue "
                 "snapshot as its rollback. Re-run without --no-snapshot."
                 + (" To leave the disk size alone, use --resize-disk-gb=0."
-                   if 'disk_full' in fixable else "")
+                   if 'disk_full' in fixable and not self.config.expand_only
+                   else "")
             )
             return {'status': 'error', 'fixed_count': 0, 'fix_lines': [],
                     'error': f'{needs_snapshot} repair requires a snapshot '
@@ -1810,12 +1811,13 @@ class RepairOrchestrator:
         if 'selinux' in fixable:
             selinux_findings = self._extract_selinux_findings(diagnosis)
 
-        return compose_startup_script(base_script, fix_scripts, targets,
-                                      failing_kernel=failing_kernel,
-                                      root_device=root_device,
-                                      os_flavor=os_flavor,
-                                      boot_mode=boot_mode,
-                                      selinux_findings=selinux_findings)
+        return compose_startup_script(
+            base_script, fix_scripts, targets,
+            failing_kernel=failing_kernel, root_device=root_device,
+            os_flavor=os_flavor, boot_mode=boot_mode,
+            selinux_findings=selinux_findings,
+            disk_full_expand_only=(self.config.expand_only
+                                   and 'disk_full' in fixable))
 
     def _extract_selinux_findings(self, diagnosis: Dict[str, Any]) -> List[str]:
         """Return the distinct selinux pattern names in the diagnosis.

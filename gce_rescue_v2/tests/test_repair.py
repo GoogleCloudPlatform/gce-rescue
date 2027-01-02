@@ -3620,3 +3620,157 @@ class TestFstabLabelIsReadWhole:
         lines = fstab.read_text().splitlines()
         assert healthy in lines
         assert f'#{broken}' in lines
+
+
+def _disk_full_diagnosis(category='disk_full'):
+    return {
+        'vm_name': 'vm-1',
+        'zone': 'us-central1-a',
+        'status': 'RUNNING',
+        'diagnosis_status': 'boot_errors_detected',
+        'boot_errors': [{
+            'category': category,
+            'severity': 'critical',
+            'description': 'Boot disk has no free space',
+            'detected_pattern': 'No space left on device',
+            'suggested_fixes': [],
+        }],
+    }
+
+
+def _run_repair_command(flags, diagnosis, fixable, answers=()):
+    """handle_repair with a fake orchestrator; returns it, its config, rc."""
+    from gce_rescue_v2.cli import create_parser
+    from gce_rescue_v2.cli.repair import handle_repair
+
+    args = create_parser().parse_args(
+        ['repair', 'vm-1', '--zone=us-central1-a', '--project=proj'] + flags)
+    vm_info = {
+        'status': 'RUNNING',
+        'disks': [{
+            'boot': True,
+            'source': 'projects/proj/zones/us-central1-a/disks/boot-disk',
+            'deviceName': 'boot-disk',
+            'diskSizeGb': '10',
+            'licenses': ['projects/debian-cloud/global/licenses/debian-12'],
+        }],
+        'metadata': {'items': [], 'fingerprint': 'abc'},
+    }
+    compute = _make_compute(vm_info)
+    compute.disks.return_value.get.return_value.execute.return_value = {
+        'sizeGb': '10'
+    }
+    fake_orch = MagicMock()
+    fake_orch.validate.return_value = True
+    fake_orch.diagnose.return_value = diagnosis
+    fake_orch.get_fixable_categories.return_value = fixable
+    fake_orch.get_unfixable_categories.return_value = []
+    fake_orch._extract_fstab_targets.return_value = []
+    seen = {}
+
+    def build(*_, **kwargs):
+        seen['config'] = fake_orch.config = kwargs['config']
+        return fake_orch
+
+    fake_auth = MagicMock()
+    fake_auth.get_client.return_value = (compute, 'proj')
+    with patch('gce_rescue_v2.core.auth.AuthManager',
+               return_value=fake_auth), \
+         patch('gce_rescue_v2.cli.repair._create_tracked_client',
+               return_value=compute), \
+         patch('gce_rescue_v2.cli.preflight.check_image_org_policy',
+               return_value=None), \
+         patch('gce_rescue_v2.orchestration.repair.RepairOrchestrator',
+               side_effect=build), \
+         patch('gce_rescue_v2.cli.repair._show_repair_results',
+               return_value=0), \
+         patch('builtins.input', side_effect=list(answers)):
+        rc = handle_repair(args)
+    return fake_orch, seen['config'], rc
+
+
+class TestExpandOnly:
+    """--expand-only: the disk_full fix without the Compute Engine resize."""
+
+    @pytest.mark.parametrize('flags, answers', [
+        (['--expand-only', '--quiet'], []),
+        (['--expand-only'], ['y']),
+    ])
+    def test_repair_runs_without_a_resize(self, capsys, flags, answers):
+        orch, config, rc = _run_repair_command(
+            flags, _disk_full_diagnosis(), ['disk_full'], answers)
+        out = capsys.readouterr().out
+        assert rc == 0
+        orch.execute.assert_called_once()
+        assert config.expand_only is True
+        assert config.resize_disk_gb is None
+        assert 'Skipping [DISK_FULL]' not in out
+        assert 'Resize boot disk' not in out
+        if answers:
+            assert 'unallocated space' in out
+
+    def test_flag_excludes_a_resize_size(self, capsys):
+        from gce_rescue_v2.cli import create_parser
+
+        with pytest.raises(SystemExit):
+            create_parser().parse_args([
+                'repair', 'vm-1', '--zone=us-central1-a', '--expand-only',
+                '--resize-disk-gb=5'])
+        assert 'not allowed with' in capsys.readouterr().err
+
+    @pytest.mark.parametrize('diagnosis, fixable', [
+        ({'boot_errors': []}, []),
+        (_disk_full_diagnosis('fstab'), []),
+    ])
+    @pytest.mark.parametrize('flags', [['--quiet'],
+                                       ['--quiet', '--expand-only']])
+    def test_nothing_to_expand_is_said(self, capsys, flags, diagnosis,
+                                       fixable):
+        _run_repair_command(flags, diagnosis, fixable)
+        said = 'no disk_full error found' in capsys.readouterr().out
+        assert said is ('--expand-only' in flags)
+
+    def test_no_note_when_the_disk_is_full(self, capsys):
+        _run_repair_command(['--quiet', '--expand-only'],
+                            _disk_full_diagnosis(), ['disk_full'])
+        assert 'no disk_full error found' not in capsys.readouterr().out
+
+    def _orchestrator(self, **config):
+        compute = _make_compute({
+            'status': 'RUNNING',
+            'disks': [{'boot': True, 'source':
+                       'projects/proj/zones/zone-a/disks/boot-disk'}],
+            'metadata': {'items': [], 'fingerprint': 'abc'},
+        })
+        orch = RepairOrchestrator(
+            compute, 'proj', 'zone-a', 'vm-1',
+            config=RescueConfig(**config), logger=_make_logger())
+        orch._create_tracked_client = lambda label: compute
+        return orch
+
+    @pytest.mark.parametrize('expand_only', [True, False])
+    def test_startup_script_tells_the_fix_both_times(self, expand_only):
+        orch = self._orchestrator(expand_only=expand_only)
+        script = orch._generate_repair_script(_disk_full_diagnosis())
+        export = 'export DISK_FULL_EXPAND_ONLY="true"\n'
+        assert script.count(export) == (2 if expand_only else 0)
+
+    def test_no_export_without_a_disk_full_fix(self):
+        orch = self._orchestrator(expand_only=True)
+        diagnosis = _disk_full_diagnosis('selinux')
+        diagnosis['boot_errors'][0]['name'] = 'selinux_policy_load_failed'
+        script = orch._generate_repair_script(diagnosis)
+        assert 'DISK_FULL_EXPAND_ONLY="true"' not in script
+
+    @pytest.mark.parametrize('expand_only', [True, False])
+    def test_snapshot_refusal_offers_zero_only_without_the_flag(
+            self, expand_only):
+        orch = self._orchestrator(create_snapshot=False,
+                                  expand_only=expand_only)
+        orch._log_error = MagicMock()
+        with patch.object(orch, '_run_repair_flow') as flow:
+            result = orch.execute(_disk_full_diagnosis())
+        flow.assert_not_called()
+        assert result['status'] == 'error'
+        message = orch._log_error.call_args.args[0]
+        assert ('--resize-disk-gb=0' in message) is not expand_only

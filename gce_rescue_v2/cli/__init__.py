@@ -337,7 +337,8 @@ SUPPORTED FIXES
       (selinux=0 on the kernel command line if that is not possible);
       removes an autorelabel kernel argument that relabels every boot (Linux)
     - disk_full: Resizes the boot disk, expands the root filesystem, and
-      reports the largest directories (no files are deleted) (Linux)
+      reports the largest directories (no files are deleted); with
+      --expand-only the disk is not resized (Linux)
     - windows_boot_manager: Rebuilds the Windows Boot Configuration Data (BCD)
       store (Windows)
     - oom: Moves the VM to a larger machine type after confirmation
@@ -581,7 +582,8 @@ def _add_repair_args(parser: argparse.ArgumentParser):
         )
     )
 
-    disk_group = parser.add_argument_group('DISK RESIZE FLAGS')
+    disk_group = parser.add_argument_group(
+        'DISK RESIZE FLAGS').add_mutually_exclusive_group()
     disk_group.add_argument(
         '--resize-disk-gb',
         metavar='GB',
@@ -590,7 +592,17 @@ def _add_repair_args(parser: argparse.ArgumentParser):
         default=None,
         help=(
             'Amount of space in GiB to add to the boot disk when repairing'
-            ' a disk_full boot error (default: 5 GiB, 0 to skip resize).'
+            ' a disk_full boot error (default: 5 GiB, 0 to skip the'
+            ' disk_full repair).'
+        )
+    )
+    disk_group.add_argument(
+        '--expand-only',
+        action='store_true',
+        help=(
+            'Repair a disk_full boot error without resizing the boot disk:'
+            ' expand the root partition and filesystem into space the disk'
+            ' already has, e.g. after you resized it yourself.'
         )
     )
 
@@ -752,6 +764,9 @@ def args_to_rescue_config(args: argparse.Namespace) -> RescueConfig:
     # Boot disk resize increment for disk_full auto-repair
     if getattr(args, 'resize_disk_gb', None) is not None:
         config.resize_disk_gb = args.resize_disk_gb
+
+    if getattr(args, 'expand_only', False):
+        config.expand_only = True
 
     # Machine type for the oom repair
     if getattr(args, 'machine_type', None):

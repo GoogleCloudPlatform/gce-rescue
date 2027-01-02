@@ -112,13 +112,14 @@ def extract_premount_blocks(fix_script: str) -> Tuple[List[str], str]:
     return blocks, '\n'.join(remainder_lines)
 
 
-def _fix_env_exports(os_flavor: Optional[str],
-                     boot_mode: Optional[str]) -> str:
-    """Return the shell lines exporting OS_FLAVOR / BOOT_MODE ('' if neither).
+def _fix_env_exports(os_flavor: Optional[str], boot_mode: Optional[str],
+                     disk_full_expand_only: bool = False) -> str:
+    """Return the shell lines exporting the fix environment ('' if none).
 
-    Both values originate from API responses and are written into a shell
-    script, so they are re-validated here: a flavor outside the license /
-    image name shape becomes 'unknown', as does any unexpected boot mode.
+    OS_FLAVOR and BOOT_MODE originate from API responses and are written into
+    a shell script, so they are re-validated here: a flavor outside the
+    license / image name shape becomes 'unknown', as does any unexpected boot
+    mode.
     """
     lines = ''
     if os_flavor is not None:
@@ -131,6 +132,9 @@ def _fix_env_exports(os_flavor: Optional[str],
             boot_mode = BOOT_MODE_UNKNOWN
         lines += '# Firmware the affected disk boots with: uefi, bios or unknown\n'
         lines += f'export BOOT_MODE="{boot_mode}"\n'
+    if disk_full_expand_only:
+        lines += '# repair --expand-only: the boot disk was not resized\n'
+        lines += 'export DISK_FULL_EXPAND_ONLY="true"\n'
     return lines
 
 
@@ -239,7 +243,8 @@ def compose_startup_script(base_script: str, fix_scripts: List[str],
                            os_flavor: Optional[str] = None,
                            boot_mode: Optional[str] = None,
                            selinux_findings: Optional[List[str]] = None,
-                           custom: bool = False) -> str:
+                           custom: bool = False,
+                           disk_full_expand_only: bool = False) -> str:
     """Combine the base mount script with fix script(s) into one startup script.
 
     The base script's GCE-RESCUE-COMPLETE marker is relocated to the very end
@@ -272,6 +277,9 @@ def compose_startup_script(base_script: str, fix_scripts: List[str],
         REPAIR_TARGETS     Newline-separated fstab identifiers from diagnosis.
         GCE_FAILING_KERNEL Kernel release that failed to boot (may be empty).
         GCE_BOOT_ROOT      root= of the failed boot (may be empty).
+        DISK_FULL_EXPAND_ONLY
+                           'true' when the disk_full fix runs without a disk
+                           resize. Exported; also visible to pre-mount blocks.
 
     Args:
         base_script: The mount script, with disk placeholder already resolved.
@@ -306,6 +314,8 @@ def compose_startup_script(base_script: str, fix_scripts: List[str],
             names are dropped. None omits the variable.
         custom: The fix scripts are custom ones (--fix-script), which may
             call `exit`: run each of them as isolate_custom_fix() says.
+        disk_full_expand_only: Injects DISK_FULL_EXPAND_ONLY="true", for the
+            disk_full fix of repair --expand-only.
 
     Returns:
         The combined startup script.
@@ -316,7 +326,7 @@ def compose_startup_script(base_script: str, fix_scripts: List[str],
             PREMOUNT_ANCHOR line (the block would silently never run), or if
             a fix script requires a library that does not exist.
     """
-    env_exports = _fix_env_exports(os_flavor, boot_mode)
+    env_exports = _fix_env_exports(os_flavor, boot_mode, disk_full_expand_only)
 
     # Load declared libraries before composing anything else. For
     # diagnosis-driven repair this runs before the rescue starts; custom
