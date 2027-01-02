@@ -51,7 +51,8 @@ def detect_os_type(vm: Dict[str, Any]) -> str:
     Detection methods (in order of reliability):
     1. guestOsFeatures - GCP sets WINDOWS feature for Windows VMs
     2. Disk licenses - Windows disks have windows license URLs
-    3. Boot disk source image - Check if image name contains 'windows'
+    3. Boot disk name - Check if it contains 'windows', only when the disk has
+       no licenses
     """
 
     # A data disk does not tell which OS the VM boots. All disks are only
@@ -73,9 +74,10 @@ def detect_os_type(vm: Dict[str, Any]) -> str:
             if 'windows' in license_url.lower():
                 return OS_TYPE_WINDOWS
 
-    # Method 3: Check boot disk source image name
+    # Method 3: Check boot disk name. Users choose it, so it is only a guess for
+    # a disk without licenses.
     for disk in vm.get('disks', []):
-        if disk.get('boot'):
+        if disk.get('boot') and not disk.get('licenses'):
             source = disk.get('source', '').lower()
             if 'windows' in source:
                 return OS_TYPE_WINDOWS

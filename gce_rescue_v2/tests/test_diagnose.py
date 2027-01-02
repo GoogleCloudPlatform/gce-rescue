@@ -5718,6 +5718,25 @@ class TestAnalyzeSerialOutputOsScoping:
         assert [e['name'] for e in data['boot_errors']] == [
             'fstab_device_not_exist']
 
+    def test_windows_in_the_disk_name_keeps_linux_checks(self):
+        """The license of the boot disk tells the OS, not its name."""
+        vm_info = {
+            'status': 'RUNNING',
+            'disks': [{
+                'boot': True,
+                'source': 'projects/proj/zones/zone-a/disks/windows-exporter',
+                'licenses': [
+                    'projects/debian-cloud/global/licenses/debian-12'],
+            }],
+        }
+        compute = _make_compute(vm_info, (
+            "[    0.000000] Linux version 6.1.0-18-cloud-amd64 (gcc) #1 SMP\n"
+            "mount: /mnt/data: special device /dev/sdb does not exist.\n"))
+        op = DiagnoseOperation(compute, 'proj', 'zone-a', _make_logger())
+        data = op.execute('windows-exporter').rollback_data
+        assert [e['name'] for e in data['boot_errors']] == [
+            'fstab_device_not_exist']
+
 
 # ---------------------------------------------------------------------------
 # TestDiagnoseWindowsSerialPort2

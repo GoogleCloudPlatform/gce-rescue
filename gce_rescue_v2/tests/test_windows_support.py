@@ -89,6 +89,15 @@ class TestOSDetection:
         }
         assert detect_os_type(vm) == OS_TYPE_WINDOWS
 
+    @pytest.mark.parametrize('source', [
+        '/projects/p/zones/z/disks/windows-exporter',
+        '/projects/windows-tools/zones/z/disks/web-1',
+    ])
+    def test_license_wins_over_windows_in_the_disk_path(self, source):
+        """Users choose the disk and project names, not the license."""
+        vm = {'disks': [{**LINUX_BOOT_DISK, 'source': source}]}
+        assert detect_os_type(vm) == OS_TYPE_LINUX
+
     @pytest.mark.parametrize('data_first', [False, True])
     @pytest.mark.parametrize('data_disk', [WINDOWS_FEATURE, WINDOWS_LICENSE])
     def test_windows_data_disk_on_linux_vm(self, data_disk, data_first):
@@ -199,6 +208,23 @@ class TestRescueOrchestratorWindows:
         orchestrator._get_original_disk_info()
         assert orchestrator.os_type == OS_TYPE_LINUX
         assert orchestrator.original_disk_name == 'linux-disk'
+        script = orchestrator._generate_startup_script()
+        assert script.startswith('#!/bin/bash')
+
+    def test_windows_in_the_disk_name_keeps_the_linux_rescue(self):
+        from gce_rescue_v2.orchestration.rescue import RescueOrchestrator
+
+        mock_compute = Mock()
+        mock_compute.instances().get().execute.return_value = {'disks': [{
+            **LINUX_BOOT_DISK,
+            'source': '/projects/p/zones/z/disks/windows-exporter',
+            'deviceName': 'windows-exporter'}]}
+        orchestrator = RescueOrchestrator(
+            compute=mock_compute, project='test-project', zone='us-central1-a',
+            vm_name='windows-exporter', config=RescueConfig(), logger=None)
+
+        orchestrator._get_original_disk_info()
+        assert orchestrator.os_type == OS_TYPE_LINUX
         script = orchestrator._generate_startup_script()
         assert script.startswith('#!/bin/bash')
 
