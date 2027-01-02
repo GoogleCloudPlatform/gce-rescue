@@ -3,7 +3,7 @@
 import re
 import sys
 import time
-from typing import Any, Dict, List, Optional, TextIO
+from typing import Any, Dict, List, Optional, TextIO, Tuple
 
 from googleapiclient.errors import HttpError
 
@@ -15,6 +15,9 @@ from ..orchestration.ownership import (
     ConfirmDisk, OriginalDiskProof, OwnershipChecker, attach_disk_command,
     auto_delete_command, delete_snapshot_command, describe_disk_command,
     detach_disk_command, zonal_disk_name, zonal_disk_source,
+)
+from ..orchestration.vm_progress import (
+    disk_role, has_rescue_mode, resume_step,
 )
 from ..utils.colors import error_prefix, warning_prefix, clear_lines
 from ..utils.command_result import PREFLIGHT, current_result
@@ -48,13 +51,44 @@ def _warn_ignored_checkpoint(checkpoint_mgr: CheckpointManager, vm_name: str,
           " before you continue.", file=file)
 
 
-def _prompt_incomplete_operation(checkpoint: CheckpointData, operation_type: str) -> str:
+def _check_saved_progress(compute, project: str, zone: str, vm_name: str,
+                          checkpoint: CheckpointData
+                          ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """
+    Compare the saved progress with the VM, before it is continued.
+
+    Sets the step to continue after in the checkpoint (not in the metadata).
+
+    Args:
+        compute: GCP compute client
+        project: GCP project ID
+        zone: GCP zone
+        vm_name: VM name
+        checkpoint: Checkpoint data from the interrupted run
+
+    Returns:
+        The VM (None if it could not be read), and why the run cannot be
+        continued (None if it can).
+    """
+    try:
+        vm = _read_vm(compute, project, zone, vm_name, 'resume-check')
+    except Exception:  # pylint: disable=broad-except
+        return None, None  # the steps that follow report the API error
+    if not isinstance(vm, dict) or checkpoint.rollback_started():
+        return vm, None
+    checkpoint.current_step, problem = resume_step(checkpoint, vm)
+    return vm, problem
+
+
+def _prompt_incomplete_operation(checkpoint: CheckpointData, operation_type: str,
+                                 problem: Optional[str] = None) -> str:
     """
     Prompt user about incomplete operation (interactive mode only).
 
     Args:
         checkpoint: Checkpoint data from incomplete operation
         operation_type: 'rescue' or 'restore'
+        problem: Why the run cannot be continued, if it cannot
 
     Returns:
         'continue', 'rollback', or 'abort'
@@ -97,8 +131,10 @@ def _prompt_incomplete_operation(checkpoint: CheckpointData, operation_type: str
     lines_printed += 1
     print("What would you like to do?")
     lines_printed += 1
-    rolling_back = checkpoint.rollback_started()
-    if rolling_back:
+    rolling_back = checkpoint.rollback_started() or bool(problem)
+    if problem:
+        print(f"  {problem}")
+    elif rolling_back:
         print("  Rollback was started; forward progress may have been undone.")
     else:
         print(f"  [1] Continue  Resume from \"{next_step_name}\"")
@@ -499,6 +535,36 @@ def _disk_attachments(vm: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
             for d in vm.get('disks', []) if d.get('source')}
 
 
+def _drop_undone_steps(compute, project: str, zone: str, vm_name: str,
+                       checkpoint: CheckpointData, state_tracker,
+                       logger=None) -> None:
+    """
+    Drop the steps of a rescue that do not have to be undone any more.
+
+    When the VM boots from its original disk again, an earlier rollback or the
+    user has put it back, and it can be in use: it is not stopped, and its
+    metadata, which can have changed since, is not replaced.
+    """
+    context = checkpoint.context or {}
+    try:
+        vm = _read_vm(compute, project, zone, vm_name, 'rescue-reconcile')
+    except Exception as e:  # pylint: disable=broad-except
+        if logger:
+            logger.debug(f"[Reconcile] Could not fetch VM state: {e}")
+        return
+    if (not isinstance(vm, dict)
+            or disk_role(vm, context.get('original_disk_name')) != 'boot'):
+        return
+    done = {"Start VM"}
+    if vm.get('status') == 'RUNNING':
+        done.add("Stop VM")
+    if (not disk_role(vm, context.get('rescue_disk_name'))
+            and not has_rescue_mode(vm)):
+        done.add("Set Metadata")
+    state_tracker.operations = [
+        op for op in state_tracker.operations if op.operation_name not in done]
+
+
 def _add_reconciled(state_tracker, name: str, step: int,
                     rollback_data: Dict[str, Any]) -> None:
     """Add a step that ran but was not saved, in its place in the order."""
@@ -569,7 +635,8 @@ def _reconcile_restore_state(compute, project: str, zone: str, vm_name: str,
     status = vm.get('status')
     restored = bool(disks.get(original, {}).get('boot'))
 
-    if restored and status == 'RUNNING' and rescue not in disks:
+    if (restored and status == 'RUNNING' and rescue not in disks
+            and not has_rescue_mode(vm)):
         try:
             compute.disks().get(project=project, zone=zone, disk=rescue).execute()
         except HttpError as e:
@@ -608,6 +675,17 @@ def _reconcile_restore_state(compute, project: str, zone: str, vm_name: str,
         _add_reconciled(state_tracker, "Start VM", 6, {
             'vm_name': vm_name, 'original_status': 'TERMINATED'})
     return None
+
+
+def _boots_from_original(compute, project: str, zone: str, vm_name: str,
+                         checkpoint: CheckpointData) -> bool:
+    """Whether the original disk is the boot disk of the VM."""
+    try:
+        vm = _read_vm(compute, project, zone, vm_name, 'restore-reconcile')
+    except Exception:  # pylint: disable=broad-except
+        return False
+    return isinstance(vm, dict) and disk_role(
+        vm, (checkpoint.context or {}).get('original_disk_name')) == 'boot'
 
 
 def _handle_restore_checkpoint_rollback(compute, project: str, zone: str, vm_name: str,
@@ -677,6 +755,16 @@ def _handle_restore_checkpoint_rollback(compute, project: str, zone: str, vm_nam
     skipped = _vet_checkpoint_rollback(compute, project, zone, vm_name,
                                        checkpoint, state_tracker, logger,
                                        confirm=_confirm_disk, notes=notes)
+
+    # Without the rescue disk as boot disk there is no way back to rescue mode:
+    # do not stop a VM that already boots from its original disk.
+    if skipped and _boots_from_original(compute, project, zone, vm_name, checkpoint):
+        print_error(f"Nothing was rolled back: instance [{vm_name}] already"
+                    f" boots from its original disk, and a disk that rescue"
+                    f" mode needs was not confirmed.", ROLLBACK)
+        print("The progress is still saved. To finish the restore, run the"
+              " same command again and choose Continue.", file=sys.stderr)
+        return False
 
     # Check if there's anything to rollback
     rollback_ops = state_tracker.get_rollback_operations()
@@ -939,6 +1027,9 @@ def _handle_checkpoint_rollback(compute, project: str, zone: str, vm_name: str,
     # server-side but weren't checkpointed (e.g., Ctrl+C during API call)
     if checkpoint.operation == 'rescue':
         _reconcile_rescue_state(
+            compute, project, zone, vm_name, checkpoint, state_tracker, logger
+        )
+        _drop_undone_steps(
             compute, project, zone, vm_name, checkpoint, state_tracker, logger
         )
 

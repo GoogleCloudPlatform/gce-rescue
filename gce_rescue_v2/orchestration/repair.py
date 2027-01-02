@@ -71,6 +71,10 @@ from .checkpoint import CheckpointManager
 from .rescue import RescueOrchestrator
 from .restore import RestoreOrchestrator
 
+# Wait for results that are not on the serial console yet.
+RESULT_RETRIES = 3
+RESULT_RETRY_SECONDS = 5
+
 # Marker prefixes emitted by fix scripts to serial console
 REPAIR_LINE_MARKER = 'GCE-REPAIR-LINE:'
 
@@ -1156,7 +1160,8 @@ class RepairOrchestrator:
             self._update_progress("Repair")
             with self._progress_lock:
                 self._current_substep = 'Applying fix'
-            repair_results = self._parse_repair_results()
+            repair_results = self._wait_for_repair_results(
+                fixable_categories)
             with self._progress_lock:
                 if (self._current_line_substeps
                         and self._current_line_substeps[-1]
@@ -1911,6 +1916,40 @@ class RepairOrchestrator:
             content = content.split('\n', 1)[1]
 
         return content
+
+    def _wait_for_repair_results(self, categories: Optional[List[str]]
+                                 ) -> Dict[str, Any]:
+        """Read the repair results, one per category.
+
+        The completion signal can arrive before the last lines of the serial
+        console do, and the restore that follows wipes the console. So wait a
+        few seconds for missing results. A fix without a result may have
+        failed, and is never reported as a success.
+
+        Args:
+            categories: The repaired categories in the order of their fix
+                scripts, or None for a custom fix script.
+
+        Returns:
+            See _parse_repair_results().
+        """
+        results = self._parse_repair_results()
+        for _ in range(RESULT_RETRIES):
+            found = len(results.get('marker_results', []))
+            if not categories or found >= len(categories):
+                break
+            time.sleep(RESULT_RETRY_SECONDS)
+            results = self._parse_repair_results()
+        found = len(results.get('marker_results', []))
+        if not categories or not 0 < found < len(categories):
+            return results
+        # Which one is missing is only certain when none was lost in between.
+        missing = (f"no result for {len(categories) - found} of the"
+                   f" {len(categories)} repairs ({', '.join(categories)})")
+        results['status'] = 'failed'
+        results['error'] = '; '.join(
+            text for text in (results['error'], missing) if text)
+        return results
 
     def _parse_repair_results(self) -> Dict[str, Any]:
         """Parse repair results from serial console output.

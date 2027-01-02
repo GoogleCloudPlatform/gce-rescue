@@ -75,7 +75,10 @@ def handle_restore(args: argparse.Namespace) -> int:
         return 1
 
     if checkpoint:
-        action = checkpoint_ui._prompt_incomplete_operation(checkpoint, 'restore')
+        _, problem = checkpoint_ui._check_saved_progress(
+            compute, project, args.zone, args.instance_name, checkpoint)
+        action = checkpoint_ui._prompt_incomplete_operation(
+            checkpoint, 'restore', problem)
 
         if action == 'abort':
             current_result().record_aborted()

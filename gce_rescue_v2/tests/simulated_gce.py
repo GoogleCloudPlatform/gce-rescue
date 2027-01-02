@@ -171,6 +171,8 @@ class SimulatedGCE:
         self.encoding: Optional[str] = None
         self.answers: Dict[str, str] = {}
         self.questions: List[str] = []
+        # Press Enter when asked to confirm a disk, instead of its name.
+        self.decline_disks = False
         # Console text of a fault on the boot disk, printed on every boot
         # until a repair script has run against the disk.
         self.console_fault = ''
@@ -317,6 +319,13 @@ class SimulatedGCE:
         if listed:
             self.vm['disks'][0]['guestOsFeatures'] = _guest_os_features(uefi)
 
+    def add_local_ssd(self):
+        """Attach a Local SSD. It has no disk resource."""
+        self.vm['disks'].append({
+            'type': 'SCRATCH', 'mode': 'READ_WRITE', 'boot': False,
+            'deviceName': 'local-ssd-0', 'autoDelete': True,
+            'interface': 'NVME'})
+
     def operation_error(self, operation: Dict[str, Any]) -> Optional[str]:
         """The error of a finished operation, None if it succeeded."""
         return self._operations[operation['name']]['error']
@@ -348,6 +357,10 @@ class SimulatedGCE:
         """
         self._faults.append(_Fault('late', call, 1, message, seconds))
 
+    def clear_faults(self):
+        """Forget the faults that have not happened yet."""
+        self._faults.clear()
+
     def outage(self, after: str, reads: int = 0):
         """Make the VM unreadable for a minute, once a request was made.
 
@@ -364,7 +377,8 @@ class SimulatedGCE:
     def attached(self) -> List[tuple]:
         """The attached disks as (name, is boot disk), boot disk first."""
         return sorted(((d['source'].split('/')[-1], bool(d.get('boot')))
-                       for d in self.vm['disks']), key=lambda d: not d[1])
+                       for d in self.vm['disks'] if 'source' in d),
+                      key=lambda d: not d[1])
 
     def rescue_disks(self) -> List[str]:
         return [name for name in self.disks if _RESCUE_DISK_RE.match(name)]
@@ -377,7 +391,8 @@ class SimulatedGCE:
             'disks': sorted(
                 ({k: d.get(k) for k in ('source', 'deviceName', 'boot',
                                         'autoDelete', 'mode', 'interface')}
-                 for d in self.vm['disks']), key=lambda d: d['source']),
+                 for d in self.vm['disks']),
+                key=lambda d: d['source'] or ''),
             'metadata': self.metadata(),
             'existing disks': sorted(self.disks),
         })
@@ -396,6 +411,8 @@ class SimulatedGCE:
         for text, answer in self.answers.items():
             if text in prompt:
                 self.questions.append(text)
+                if self.decline_disks and text == 'Type the disk name':
+                    return ''
                 return answer
         self._unsupported = f'question {prompt!r}'
         raise EOFError
@@ -606,7 +623,7 @@ class SimulatedGCE:
 
     def _users(self, name: str) -> List[str]:
         return [self.vm['selfLink'] for d in self.vm['disks']
-                if d['source'].endswith(f'/disks/{name}')]
+                if d.get('source', '').endswith(f'/disks/{name}')]
 
     def _disks_get(self, name, query, payload):
         self._need('compute.disks.get')
@@ -708,6 +725,10 @@ class SimulatedGCE:
 
     def _instances_stop(self, name, query, payload):
         self._need('compute.instances.stop')
+        if (any(d['type'] == 'SCRATCH' for d in self.vm['disks'])
+                and 'discardLocalSsd' not in query):
+            raise ApiError(400, 'VM has a Local SSD attached but an undefined '
+                                'value for `discard-local-ssd`.')
 
         def accepted():
             if self.vm['status'] != 'TERMINATED':

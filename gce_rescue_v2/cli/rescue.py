@@ -13,6 +13,7 @@ from ..utils.logger import setup_logging
 from ..utils.snapshots import safety_snapshot_prefix
 from ..orchestration.checkpoint import CheckpointManager
 from ..orchestration import RescueOrchestrator
+from ..orchestration.vm_progress import has_local_ssd as vm_has_local_ssd
 from .output import OutputFormatter, print_error
 from . import preflight
 from . import checkpoint_ui
@@ -69,7 +70,10 @@ def handle_rescue(args: argparse.Namespace) -> int:
         return 1
 
     if checkpoint:
-        action = checkpoint_ui._prompt_incomplete_operation(checkpoint, 'rescue')
+        vm_info, problem = checkpoint_ui._check_saved_progress(
+            compute, project, args.zone, args.instance_name, checkpoint)
+        action = checkpoint_ui._prompt_incomplete_operation(
+            checkpoint, 'rescue', problem)
 
         if action == 'abort':
             current_result().record_aborted()
@@ -80,8 +84,8 @@ def handle_rescue(args: argparse.Namespace) -> int:
             )
             return 0 if success else 1
         # action == 'continue': proceed with resume
-        vm_info = None
-        has_local_ssd = False
+        # The interrupted run had the user's consent to discard its data.
+        has_local_ssd = isinstance(vm_info, dict) and vm_has_local_ssd(vm_info)
         resuming = True
 
     if not resuming:
