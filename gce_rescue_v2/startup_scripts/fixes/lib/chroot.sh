@@ -233,19 +233,77 @@ chroot_resolve_spec() {
     return 1
 }
 
+# Whether the folder $1 holds a kernel and a GRUB configuration folder.
+chroot_is_boot() {
+    local kernel
+    for kernel in "$1"/vmlinuz-* "$1"/Image-*; do
+        if [ -e "$kernel" ]; then
+            [ -d "$1/grub" ] || [ -d "$1/grub2" ] || [ -d "$1/loader" ]
+            return
+        fi
+    done
+    return 1
+}
+
+# Prints the partition of the affected disk that holds /boot, found by its
+# content. Prints nothing when there is none, or more than one.
+chroot_find_boot() {
+    local part fstype opts dir src found=""
+    [ -n "${disk:-}" ] || return 1
+    src=$(findmnt -n -o SOURCE "$(chroot_target)" 2>/dev/null)
+    dir=$(mktemp -d) || return 1
+    for part in $(lsblk -lnpo NAME,TYPE "/dev/disk/by-id/google-$disk" 2>/dev/null \
+            | awk '$2 == "part" {print $1}'); do
+        [ "$part" = "$src" ] && continue
+        fstype=$(blkid -o value -s TYPE "$part" 2>/dev/null)
+        case "$fstype" in
+            ext[234]) opts=ro,norecovery ;;
+            xfs) opts=ro,norecovery,nouuid ;;
+            btrfs) opts=ro ;;
+            *) continue ;;
+        esac
+        mount -o "$opts" "$part" "$dir" >> "${LOGFILE:-/dev/null}" 2>&1 || continue
+        chroot_is_boot "$dir" && found="$found $part"
+        umount "$dir" 2>/dev/null || umount -l "$dir" 2>/dev/null
+    done
+    rmdir "$dir" 2>/dev/null
+    found="${found# }"
+    case "$found" in
+        ''|*' '*) return 1 ;;
+    esac
+    echo "$found"
+}
+
 # Mounts a target mount point (/boot or /boot/efi) listed in the target's
 # fstab and remembers it for chroot_leave. Returns 0 when it is mounted or
 # not listed, 1 when it is listed but could not be mounted. Not in a
 # subshell: the mount would not be remembered.
+#
+# A /boot entry that the fstab repair commented out still counts as listed,
+# because GRUB reads that partition. Its identifier is often what was wrong,
+# so the partition is then also looked up by its content.
+# CHROOT_BOOT_UNLISTED names the partition when it was mounted.
 chroot_mount_target() {
-    local mp="$1" root spec fstype dev
+    local mp="$1" root spec fstype dev unlisted=false
     root=$(chroot_target)
     mountpoint -q "$root$mp" && return 0
     read -r spec fstype <<EOF
 $(awk -v mp="$mp" '$1 !~ /^#/ && $2 == mp {print $1, $3; exit}' "$root/etc/fstab" 2>/dev/null)
 EOF
+    if [ -z "$spec" ] && [ "$mp" = "/boot" ]; then
+        spec=$(awk -v mp="$mp" '
+            prev ~ /^# GCE-REPAIR:/ && sub(/^#/, "") && $2 == mp {print $1; exit}
+            {prev = $0}' "$root/etc/fstab" 2>/dev/null)
+        [ -n "$spec" ] && unlisted=true
+    fi
     [ -z "$spec" ] && return 0
     dev=$(chroot_resolve_spec "$spec")
+    if [ "$unlisted" = true ]; then
+        [ -n "$dev" ] || dev=$(chroot_find_boot)
+        # No partition has it, so /boot is a folder of the root filesystem.
+        [ -z "$dev" ] && chroot_is_boot "$root$mp" && return 0
+        fstype=$(blkid -o value -s TYPE "$dev" 2>/dev/null)
+    fi
     if [ -z "$dev" ]; then
         chroot_log "Could not find the partition for $mp ($spec) on the affected disk"
         return 1
@@ -259,6 +317,7 @@ EOF
     if mountpoint -q "$root$mp"; then
         CHROOT_TARGET_MOUNTS="${mp#/}${CHROOT_TARGET_MOUNTS:+ $CHROOT_TARGET_MOUNTS}"
         chroot_log "Mounted $dev ($spec) at $root$mp"
+        [ "$unlisted" = true ] && CHROOT_BOOT_UNLISTED="$dev"
         return 0
     fi
     chroot_log "Failed to mount $dev ($spec) at $root$mp"

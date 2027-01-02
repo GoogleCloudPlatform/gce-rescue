@@ -391,6 +391,12 @@ def _no_waits():
         yield
 
 
+def _compute() -> Mock:
+    compute = Mock()
+    compute.instances().get().execute.return_value = {'disks': []}
+    return compute
+
+
 def _mutation(compute: Mock, resource: str, method: str) -> Mock:
     return getattr(getattr(compute, resource).return_value, method)
 
@@ -401,7 +407,7 @@ class TestOperationRollbackClient:
                              ids=CASE_IDS)
     def test_label_uses_tracked_client(self, cls: type, data: Dict[str, Any],
                                        resource: str, method: str) -> None:
-        compute, tracked = Mock(), Mock()
+        compute, tracked = _compute(), Mock()
         op = cls(compute, 'p', 'z')
         with patch.object(op, '_create_tracked_client',
                           return_value=tracked) as factory:
@@ -414,7 +420,7 @@ class TestOperationRollbackClient:
                              ids=CASE_IDS)
     def test_no_label_uses_bare_client(self, cls: type, data: Dict[str, Any],
                                        resource: str, method: str) -> None:
-        compute = Mock()
+        compute = _compute()
         op = cls(compute, 'p', 'z')
         with patch.object(op, '_create_tracked_client') as factory:
             assert op.rollback(data) is True
@@ -428,7 +434,7 @@ class TestOperationRollbackClient:
                                                resource: str,
                                                method: str) -> None:
         """Telemetry must never stop a rollback."""
-        compute = Mock()
+        compute = _compute()
         op = cls(compute, 'p', 'z')
         with patch.object(op, '_create_tracked_client',
                           side_effect=AttributeError('no credentials')):
