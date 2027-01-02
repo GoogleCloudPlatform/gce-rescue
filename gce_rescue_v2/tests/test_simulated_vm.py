@@ -8,12 +8,15 @@ one pass, the suite fails until its entry is removed here.
 """
 
 import copy
+import json
 import re
 import threading
 import time
 from unittest import mock
 
 import pytest
+
+from gce_rescue_v2.orchestration.checkpoint import CheckpointManager
 
 from . import simulated_gce
 from .simulated_gce import (
@@ -550,6 +553,40 @@ def test_failed_restore_rollback_cannot_continue(rescued):
     assert rescued.in_rescue_mode()
     assert rescued.run('restore', '--quiet') == 0
     assert_restored(rescued, rescued.original)
+
+
+# --- the VM has changed since the run was interrupted ------------------------
+
+@pytest.mark.parametrize('command, call', [
+    ('rescue', 'attach rescue-disk'), ('restore', 'attach boot-disk')])
+def test_step_is_saved_once_after_a_failed_save(gce, monkeypatch, command,
+                                                call):
+    if command == 'restore':
+        assert gce.run('rescue', '--quiet') == 0
+    before = gce.vm_state()
+    save = CheckpointManager._set_vm_metadata
+    failed = []
+
+    def fail_once(manager, *args):
+        if not failed and gce.calls and gce.calls[-1].startswith(call):
+            failed.append(call)
+            return False
+        return save(manager, *args)
+
+    monkeypatch.setattr(CheckpointManager, '_set_vm_metadata', fail_once)
+    gce.interrupt('attach boot-disk' if command == 'rescue'
+                  else 'delete rescue-disk', sent=False)
+    assert gce.run(command, '--quiet') == 130
+    assert failed
+    checkpoint = json.loads(gce.metadata()['gce-rescue-checkpoint'])
+    steps = [op['step'] for op in checkpoint['completed_operations']]
+    assert steps == sorted(set(steps))
+
+    assert gce.run(command, choice='2') == 0  # one rollback is enough
+    if command == 'rescue':
+        assert_restored(gce, before)
+    else:
+        assert gce.in_rescue_mode()
 
 
 def test_rollback_does_not_start_if_intent_cannot_be_saved(gce):
