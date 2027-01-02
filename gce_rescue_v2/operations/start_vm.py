@@ -287,12 +287,23 @@ class StartVMOperation(BaseOperation):
             if original_status == 'TERMINATED':
                 self._log_info(f"  Stopping VM {vm_name}...")
 
+                # Compute Engine refuses to stop a VM with Local SSD without
+                # this value. Its data was discarded when the run started.
+                vm = self.compute.instances().get(
+                    project=self.project, zone=self.zone, instance=vm_name
+                ).execute()
+                stop_params = {}
+                if any(disk.get('type') == 'SCRATCH'
+                       for disk in vm.get('disks') or []):
+                    stop_params['discardLocalSsd'] = True
+
                 compute = self._rollback_client(tracking_label)
                 compute.instances().stop(
                     requestId=str(uuid4()),
                     project=self.project,
                     zone=self.zone,
-                    instance=vm_name
+                    instance=vm_name,
+                    **stop_params
                 ).execute()
 
                 def get_status():

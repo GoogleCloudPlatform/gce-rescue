@@ -65,6 +65,38 @@ grub_is_wrapper() {
         && ! grep -qE '^[[:space:]]*(menuentry|blscfg)' "$1"
 }
 
+# The copy of a grub.cfg made by this run, the only one that may be written
+# back: a copy that an earlier run left behind can be of an older file.
+grub_saved=""
+
+# Copies $1 under a name of this run, if it has content.
+grub_save() {
+    grub_saved=""
+    [ -s "$1" ] || return 0
+    grub_saved="$1.gce-repair-backup-$(date '+%Y%m%d-%H%M%S')"
+    [ -e "$grub_saved" ] && grub_saved="$grub_saved-$$"
+    if ! cp "$1" "$grub_saved" 2>/dev/null; then
+        rm -f "$grub_saved"
+        grub_saved=""
+        log "WARNING: Could not back up $1, so there is nothing to put back if regeneration fails"
+    fi
+}
+
+# Writes the copy back over $1 after a failed regeneration. A file that still
+# matches it is not written to: that write could only damage it.
+grub_restore() {
+    [ -n "$grub_saved" ] || return 0
+    if cmp -s "$grub_saved" "$1"; then
+        rm -f "$grub_saved"
+        repair_line "grub: Regeneration failed - grub.cfg was not changed"
+    elif cp "$grub_saved" "$1" 2>/dev/null; then
+        rm -f "$grub_saved"
+        repair_line "grub: Regeneration failed - restored the pre-repair grub.cfg from backup"
+    else
+        problem "could not put back ${1#"$SYSROOT"}, copy it back from ${grub_saved#"$SYSROOT"}"
+    fi
+}
+
 log "=== GRUB repair started ==="
 
 if [ ! -d "$SYSROOT" ] || ! mountpoint -q "$SYSROOT"; then
@@ -149,23 +181,17 @@ fi
 
 # 5. Regenerate GRUB config inside chroot
 log "Regenerating GRUB configuration..."
-# Create pre-repair backups for damage containment if regeneration fails
-if [ -s "$SYSROOT/boot/grub/grub.cfg" ] && [ ! -f "$SYSROOT/boot/grub/grub.cfg.gce-repair-backup" ]; then
-    cp "$SYSROOT/boot/grub/grub.cfg" "$SYSROOT/boot/grub/grub.cfg.gce-repair-backup" 2>/dev/null || true
-fi
+# Each branch first copies the file it regenerates, for damage containment.
 if [ "$is_debian" = true ] && [ -x "$SYSROOT/usr/sbin/update-grub" ]; then
+    grub_save "$SYSROOT/boot/grub/grub.cfg"
     chroot_exec update-grub 2>&1 | tee -a "$LOGFILE"
     if [ ${PIPESTATUS[0]} -eq 0 ] && [ -s "$SYSROOT/boot/grub/grub.cfg" ]; then
         fixes=$((fixes + 1))
         repair_line "[FIXED] grub: Successfully regenerated /boot/grub/grub.cfg via update-grub"
-        rm -f "$SYSROOT/boot/grub/grub.cfg.gce-repair-backup" 2>/dev/null || true
+        rm -f "$grub_saved"
     else
         problem "update-grub failed"
-        if [ -f "$SYSROOT/boot/grub/grub.cfg.gce-repair-backup" ]; then
-            if cp "$SYSROOT/boot/grub/grub.cfg.gce-repair-backup" "$SYSROOT/boot/grub/grub.cfg" 2>/dev/null; then
-                repair_line "grub: Regeneration failed - restored the pre-repair grub.cfg from backup"
-            fi
-        fi
+        grub_restore "$SYSROOT/boot/grub/grub.cfg"
     fi
 elif [ -x "$SYSROOT/usr/sbin/grub2-mkconfig" ] || [ -x "$SYSROOT/sbin/grub2-mkconfig" ]; then
     mkconfig_cmd="grub2-mkconfig"
@@ -181,35 +207,26 @@ elif [ -x "$SYSROOT/usr/sbin/grub2-mkconfig" ] || [ -x "$SYSROOT/sbin/grub2-mkco
         fi
     fi
     mkdir -p "$(dirname "$SYSROOT/$cfg_dest")"
-    if [ -s "$SYSROOT/$cfg_dest" ] && [ ! -f "$SYSROOT/$cfg_dest.gce-repair-backup" ]; then
-        cp "$SYSROOT/$cfg_dest" "$SYSROOT/$cfg_dest.gce-repair-backup" 2>/dev/null || true
-    fi
+    grub_save "$SYSROOT$cfg_dest"
     chroot_exec "$mkconfig_cmd" -o "$cfg_dest" 2>&1 | tee -a "$LOGFILE"
     if [ ${PIPESTATUS[0]} -eq 0 ] && [ -s "$SYSROOT/$cfg_dest" ]; then
         fixes=$((fixes + 1))
         repair_line "[FIXED] grub: Successfully regenerated $cfg_dest via grub2-mkconfig"
-        rm -f "$SYSROOT/$cfg_dest.gce-repair-backup" 2>/dev/null || true
+        rm -f "$grub_saved"
     else
         problem "grub2-mkconfig failed for $cfg_dest"
-        if [ -f "$SYSROOT/$cfg_dest.gce-repair-backup" ]; then
-            if cp "$SYSROOT/$cfg_dest.gce-repair-backup" "$SYSROOT/$cfg_dest" 2>/dev/null; then
-                repair_line "grub: Regeneration failed - restored the pre-repair grub.cfg from backup"
-            fi
-        fi
+        grub_restore "$SYSROOT$cfg_dest"
     fi
 elif [ -x "$SYSROOT/usr/sbin/grub-mkconfig" ]; then
+    grub_save "$SYSROOT/boot/grub/grub.cfg"
     chroot_exec grub-mkconfig -o /boot/grub/grub.cfg 2>&1 | tee -a "$LOGFILE"
     if [ ${PIPESTATUS[0]} -eq 0 ] && [ -s "$SYSROOT/boot/grub/grub.cfg" ]; then
         fixes=$((fixes + 1))
         repair_line "[FIXED] grub: Successfully regenerated /boot/grub/grub.cfg via grub-mkconfig"
-        rm -f "$SYSROOT/boot/grub/grub.cfg.gce-repair-backup" 2>/dev/null || true
+        rm -f "$grub_saved"
     else
         problem "grub-mkconfig failed"
-        if [ -f "$SYSROOT/boot/grub/grub.cfg.gce-repair-backup" ]; then
-            if cp "$SYSROOT/boot/grub/grub.cfg.gce-repair-backup" "$SYSROOT/boot/grub/grub.cfg" 2>/dev/null; then
-                repair_line "grub: Regeneration failed - restored the pre-repair grub.cfg from backup"
-            fi
-        fi
+        grub_restore "$SYSROOT/boot/grub/grub.cfg"
     fi
 else
     problem "no tool found on the disk to regenerate grub.cfg"
