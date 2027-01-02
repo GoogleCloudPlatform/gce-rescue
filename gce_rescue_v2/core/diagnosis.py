@@ -248,6 +248,16 @@ DETECT_ONLY_CATEGORIES = frozenset(
 IGNORE_AFTER_BOOT_PATTERNS = frozenset(
     p.name for p in BOOT_ERROR_PATTERNS if p.ignore_after_boot)
 
+# The boot stops at this finding, unlike at the others of its category, so a
+# later successful boot shows that it is resolved.
+ROOT_FSCK_PATTERN = 'filesystem_manual_fsck'
+
+
+def _survives_boot_success(err: 'DetectedError') -> bool:
+    """Whether a finding can still apply after a successful boot."""
+    return (err.category in SURVIVES_BOOT_SUCCESS_CATEGORIES
+            and err.name != ROOT_FSCK_PATTERN)
+
 
 # Categories whose findings record the version of the kernel that failed to
 # boot. initramfs repair rebuilds the initramfs of exactly that kernel.
@@ -1150,6 +1160,7 @@ def analyze_serial_output(
     #         only if a specific root cause error exists
     _CATCH_ALL = {
         "System entered emergency mode due to boot failure",
+        "Boot stopped at the BusyBox initramfs prompt (Debian-family)",
     }
     _GENERIC_SYMPTOM = {
         "Failed to mount filesystem listed in /etc/fstab",
@@ -1169,10 +1180,13 @@ def analyze_serial_output(
     # boot-failure findings like emergency mode.
     def _is_boot_root_cause(err: DetectedError) -> bool:
         return (err.category not in DETECT_ONLY_CATEGORIES
-                and err.category not in SURVIVES_BOOT_SUCCESS_CATEGORIES
+                and not _survives_boot_success(err)
                 and err.severity != 'warning')
 
     def _drop_symptoms(errors: List[DetectedError]) -> List[DetectedError]:
+        # A root filesystem check that failed is not an /etc/fstab fault.
+        if any(e.name == ROOT_FSCK_PATTERN for e in errors):
+            errors = [e for e in errors if e.name != 'fstab_fsck_failed']
         if len(errors) > 1:
             # Tier 1 is additionally gated on CRITICAL severity: emergency mode
             # is itself a critical boot-blocker, so only a finding that names a
@@ -1234,7 +1248,7 @@ def analyze_serial_output(
     # they are resolved, so they are exempt from boot-success suppression.
     suppressible = [
         e for e in detected_errors
-        if e.category not in SURVIVES_BOOT_SUCCESS_CATEGORIES
+        if not _survives_boot_success(e)
     ]
     if vm_status == 'RUNNING' and suppressible:
         # Find the position of the last boot success marker
@@ -1256,7 +1270,7 @@ def analyze_serial_output(
         # Hints do not show that the boot failed.
         last_error_pos = -1
         for err in all_detected:
-            if (err.category in SURVIVES_BOOT_SUCCESS_CATEGORIES
+            if (_survives_boot_success(err)
                     or err.name in BOOT_HINT_PATTERNS):
                 continue
             for match in re.finditer(
@@ -1288,7 +1302,7 @@ def analyze_serial_output(
             )
             detected_errors = [
                 e for e in detected_errors
-                if e.category in SURVIVES_BOOT_SUCCESS_CATEGORIES
+                if _survives_boot_success(e)
             ]
 
     # Reboot / disk-resize boundary check for disk_full:

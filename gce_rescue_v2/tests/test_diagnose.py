@@ -2898,7 +2898,31 @@ class TestBusyBoxInitramfsDetection:
         )
         data = _diagnose(serial)
         names = [e['name'] for e in data['boot_errors']]
-        assert 'initramfs_busybox_shell' in names
+        assert names == ['initramfs_busybox_prompt']
+
+    def test_manual_fsck_is_no_reason_to_rebuild_the_initramfs(self):
+        """Debian and Ubuntu stop at the same prompt for a damaged root
+        filesystem. A repair would write to that filesystem."""
+        serial = (
+            "/dev/sda1: UNEXPECTED INCONSISTENCY; RUN fsck MANUALLY.\n"
+            "fsck exited with status code 4\n"
+            "done.\n"
+            "Failure: File system check of the root filesystem failed\n"
+            "The root filesystem on /dev/sda1 requires a manual fsck\n"
+            "\n"
+            "BusyBox v1.35.0 (Debian 1:1.35.0-4+b3) built-in shell (ash)\n"
+            "(initramfs) \n"
+        )
+        data = _diagnose(serial)
+        names = [e['name'] for e in data['boot_errors']]
+        assert names == ['filesystem_manual_fsck']
+
+        # The user ran fsck at the prompt, and the boot went on.
+        data = _diagnose(serial + (
+            "systemd[1]: Startup finished in 2.1s (kernel) + 9.3s "
+            "(userspace) = 11.4s.\n"
+            "Debian GNU/Linux 12 test-vm ttyS0\n\ntest-vm login: \n"))
+        assert data['boot_errors'] == []
 
     def test_busybox_prompt_match_has_no_trailing_newline(self):
         """The prompt regex uses [ \\t]*$ so the newline never leaks into
@@ -2911,8 +2935,8 @@ class TestBusyBoxInitramfsDetection:
         data = _diagnose(serial)
         patterns = {e['name']: e['detected_pattern']
                     for e in data['boot_errors']}
-        assert 'initramfs_busybox_shell' in patterns
-        assert '\n' not in patterns['initramfs_busybox_shell']
+        assert 'initramfs_busybox_prompt' in patterns
+        assert '\n' not in patterns['initramfs_busybox_prompt']
 
     def test_gave_up_waiting_old_wording_detected(self):
         """Older initramfs-tools prints 'Gave up waiting for root device.'"""
@@ -3935,9 +3959,8 @@ class TestSwitchrootDetection:
                                        'TERMINATED')
         names = [e.name for e in result.boot_errors]
         assert 'switchroot_no_init' in names
-        # The BusyBox prompt is a real second finding (different stage
-        # ownership), not an overlap bug.
-        assert 'initramfs_busybox_shell' in names
+        # The BusyBox prompt is what follows from it, not a second fault.
+        assert not any(name.startswith('initramfs') for name in names)
 
     def test_run_init_path_first_form_detected(self):
         """Debian 12 klibc run-init prints the path-first form
