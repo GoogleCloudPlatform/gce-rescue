@@ -133,6 +133,14 @@ resize is skipped, or a prompt cannot be answered. With `--quiet`, a VM
 already in rescue mode is left untouched. The command prints how to continue
 or restore the VM and exits with **1**.
 
+If the latest boot neither finishes nor shows a known fault, `repair` saves an
+evidence bundle (`gce-rescue-evidence-VM_NAME-TIME.zip`) in the current
+directory: the serial port output, the instance description without metadata
+values, and the disk layout. Review it before you share it, because programs on
+the VM can print private data. `repair` then offers rescue mode and, on Linux,
+prints what to check on the disk. With `--quiet` it only saves the bundle. It
+exits with **1** in every case, because nothing was repaired.
+
 ### Rescue exit codes
 
 `rescue` exits with **0** if the VM is in rescue mode, even if the disk mount
@@ -200,9 +208,10 @@ gce-rescue rescue my-vm --zone=us-central1-a --quiet --format=json 2>rescue.log 
 |-------|-------------|
 | `instanceName`, `zone`, `project`, `operation` | What the command ran on, and the command itself |
 | `success` | `true` when the command did its work. `false` when it failed, was cancelled or rolled back an earlier run |
-| `status` | `RESCUE_MODE` after `rescue`, also when its disk could not be mounted or the `--fix-script` failed; `RUNNING` after `restore` and `repair`; otherwise `FAILED`, `ABORTED` (declined at a prompt), `ROLLED_BACK` or `INTERRUPTED` |
+| `status` | `RESCUE_MODE` after `rescue`, also when its disk could not be mounted or the `--fix-script` failed; `RUNNING` after `restore` and `repair` (`RESCUE_MODE` if `repair` found no known fault and you chose rescue mode); otherwise `FAILED`, `ABORTED` (declined at a prompt), `ROLLED_BACK` or `INTERRUPTED` |
 | `error`, `failedStep` | Only when the exit code is not 0: the reason, and the step that failed (`null` if no step can be named) |
 | `mountStatus` | Only for `rescue`, once the VM is in rescue mode: `mounted`, `failed`, or `unconfirmed` when the disk mount was not confirmed in time |
+| `evidenceBundle` | Only for `repair`, when the latest boot hangs without a known fault: path of the evidence bundle |
 | `repairStatus`, `fixes`, `fixedCount`, `bootVerified`, `bootErrors`, `snapshotName` | Only for `repair`: what was repaired and how the VM booted afterwards (`bootVerified` is `null` when the boot could not be confirmed) |
 
 A successful `diagnose` prints the diagnosis with `operation` and `success`

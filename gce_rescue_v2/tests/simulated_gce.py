@@ -252,7 +252,7 @@ class SimulatedGCE:
             yield self
 
     def run(self, command: str, *flags: str, choice: str = '1',
-            finish: str = 'y') -> int:
+            finish: str = 'y', proceed: str = 'y') -> int:
         """Run a gce-rescue command and return its exit code.
 
         What it printed is in `output` (`stdout` has the standard output
@@ -265,12 +265,13 @@ class SimulatedGCE:
             choice: Answer when saved progress is found: '1' continue,
                 '2' roll back, '3' abort.
             finish: Answer to finishing an interrupted machine type change.
+            proceed: Answer to the confirmation of a rescue or restore.
         """
         from gce_rescue_v2.cli import main
 
         self.answers = {'Enter your choice': choice,
                         'Type the disk name': self.boot_disk,
-                        'continue (y/N)': 'y',
+                        'continue (y/N)': proceed,
                         'Finish the change': finish}
         self.calls = []
         self.questions = []

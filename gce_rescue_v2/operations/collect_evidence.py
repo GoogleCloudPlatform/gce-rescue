@@ -38,7 +38,7 @@ Project: {project}
 Created: {created}
 
 REVIEW THIS BUNDLE BEFORE YOU SHARE IT.
-The serial port output and the journal are saved as they are. They can contain
+The serial port output is saved as it is. It can contain
 passwords, keys or other private data that a program on the VM printed.
 instance.json can contain IP addresses and service account emails.
 Of the VM metadata, only the keys are saved, not the values.
@@ -71,7 +71,6 @@ class CollectEvidenceOperation(BaseOperation):
         return "Collect Evidence"
 
     def execute(self, vm_name: str, output_dir: str = '.',
-                journal: Optional[str] = None,
                 journal_skipped_reason: str = 'not collected',
                 tracking_label: Optional[str] = None) -> OperationResult:
         """Collect the evidence and write the bundle.
@@ -82,8 +81,8 @@ class CollectEvidenceOperation(BaseOperation):
         Args:
             vm_name: Name of the VM.
             output_dir: Directory for the bundle.
-            journal: Last lines of the guest journal, or None without them.
-            journal_skipped_reason: Why there is no journal. The bundle shows it.
+            journal_skipped_reason: Why the guest journal is not in the
+                bundle. The bundle shows it.
             tracking_label: Optional tracking User-Agent string.
 
         Returns:
@@ -145,11 +144,8 @@ class CollectEvidenceOperation(BaseOperation):
             return self._failed(items['instance'].get('reason', 'no data'),
                                 items)
 
-        if journal is None:
-            items['journal'] = {'status': 'skipped',
-                                'reason': journal_skipped_reason}
-        else:
-            collect('journal', 'journal.txt', lambda: journal)
+        items['journal'] = {'status': 'skipped',
+                            'reason': journal_skipped_reason}
 
         created = datetime.now(timezone.utc)
         path = Path(output_dir) / (

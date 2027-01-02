@@ -165,17 +165,9 @@ def test_readme_warns_before_sharing(run):
     assert VM in readme
 
 
-def test_journal_is_saved(run):
-    files = _read(run(journal='last line\n'))
-    assert files['journal.txt'] == 'last line\n'
-    assert _items(files)['journal'] == {'status': 'saved',
-                                        'file': 'journal.txt'}
-
-
 def test_bundle_says_why_the_journal_is_missing(run):
     reason = '--quiet does not enter rescue mode'
     files = _read(run(journal_skipped_reason=reason))
-    assert 'journal.txt' not in files
     assert _items(files)['journal'] == {'status': 'skipped', 'reason': reason}
     assert reason in files['README.txt']
 
@@ -201,7 +193,7 @@ def test_serial_output_is_saved_without_the_instance(compute, run):
 def test_no_bundle_when_nothing_can_be_read(compute, run, tmp_path):
     compute.vm = Exception('not found')
     compute.serial = dict.fromkeys(range(1, 5), Exception('not found'))
-    result = run(journal='text')
+    result = run()
     assert result.success is False
     assert 'not found' in result.error
     assert list(tmp_path.iterdir()) == []

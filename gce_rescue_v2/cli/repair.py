@@ -25,6 +25,7 @@ from ..utils.command_result import PREFLIGHT, current_result
 from ..utils.logger import setup_logging
 from ..utils.safe_text import safe_text
 from ..orchestration.checkpoint import CheckpointManager
+from .fallback import run_fallback
 from .output import _Spinner, _format_duration, print_error
 from .preflight import (
     get_gcloud_config, _create_tracked_client, _parse_api_error,
@@ -1020,19 +1021,13 @@ def _show_earlier_errors(diagnosis: Dict[str, Any], stream=None) -> None:
               file=stream)
 
 
-def _show_unknown_boot(diagnosis: Dict[str, Any], args: argparse.Namespace,
-                       project: str) -> None:
+def _show_unknown_boot(diagnosis: Dict[str, Any],
+                       args: argparse.Namespace) -> None:
     """Say that the latest boot neither finished nor failed in time."""
-    location = f"{args.instance_name} --zone={args.zone} --project={project}"
     print_error(f"The latest boot of instance [{args.instance_name}] neither"
                 " finished nor showed an error. Nothing was changed.",
                 'Diagnose VM')
     _show_earlier_errors(diagnosis, sys.stderr)
-    print("", file=sys.stderr)
-    print("Run repair again in a few minutes:", file=sys.stderr)
-    print(f"  $ gce-rescue repair {location}", file=sys.stderr)
-    print("Or look at the disk in rescue mode:", file=sys.stderr)
-    print(f"  $ gce-rescue rescue {location}", file=sys.stderr)
 
 
 def handle_repair(args: argparse.Namespace) -> int:
@@ -1344,8 +1339,9 @@ def handle_repair(args: argparse.Namespace) -> int:
         if diagnosis is None:
             return 1
         if _latest_boot_unknown(diagnosis):
-            _show_unknown_boot(diagnosis, args, project)
-            return 1
+            _show_unknown_boot(diagnosis, args)
+            return run_fallback(args, compute, project, diagnosis, logger,
+                                orchestrator._ua('evidence'))
 
     # Replaced once a repair ran
     current_result().status = 'RUNNING'
