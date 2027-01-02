@@ -88,7 +88,9 @@ class TestStartVMOperation:
         """Test rollback stops the VM."""
         # Arrange
         rollback_data = {'vm_name': 'test-vm', 'original_status': 'TERMINATED'}
-        
+        self.mock_compute.instances().get().execute.return_value = {
+            'status': 'RUNNING', 'disks': [{'type': 'PERSISTENT'}]}
+
         with patch.object(self.operation, '_wait_for_status', return_value=True):
             success = self.operation.rollback(rollback_data)
 

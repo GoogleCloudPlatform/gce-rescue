@@ -346,7 +346,7 @@ class TestShippedPatterns:
 
     def test_initramfs_patterns_present(self):
         initramfs_patterns = [p for p in BOOT_ERROR_PATTERNS if p.category == 'initramfs']
-        assert len(initramfs_patterns) == 9
+        assert len(initramfs_patterns) == 10
 
     def test_initramfs_patterns_have_inline_fixes(self):
         """All initramfs patterns should have inline fixes from merged YAML."""
@@ -432,7 +432,7 @@ class TestShippedPatterns:
 
     def test_filesystem_patterns_present(self):
         fs_patterns = [p for p in BOOT_ERROR_PATTERNS if p.category == 'filesystem']
-        assert len(fs_patterns) == 7
+        assert len(fs_patterns) == 8
 
     def test_filesystem_pattern_names_prefixed(self):
         """All filesystem pattern names should carry the category prefix."""
