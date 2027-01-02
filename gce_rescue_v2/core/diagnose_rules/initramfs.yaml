@@ -115,13 +115,24 @@ patterns:
     regex:
       - 'ALERT!.*does not exist.*Dropping to a shell'
       - 'Gave up waiting for root (?:file system|device)'
-      # The bare BusyBox prompt line. [ \t]*$ (not \s*$) so the match can
-      # never swallow the trailing newline into detected_pattern.
-      - '^\(initramfs\)[ \t]*$'
     fixes:
       - "The ALERT! line names the root device the initramfs cannot find - compare it against real devices from rescue mode: sudo blkid"
       - "If the root UUID changed, fix the root= parameter: sudo chroot /mnt/sysroot, then edit /etc/default/grub and run update-grub"
       - "If a storage driver is missing from the initramfs, rebuild it: sudo chroot /mnt/sysroot, then update-initramfs -u"
+
+  # The prompt alone does not tell why the boot stopped, for example for a
+  # root filesystem that needs a manual fsck, so it is no reason to rebuild
+  # the initramfs. Left out when another finding explains it (see _CATCH_ALL
+  # in core/diagnosis.py).
+  - name: initramfs_busybox_prompt
+    severity: critical
+    description: "Boot stopped at the BusyBox initramfs prompt (Debian-family)"
+    regex:
+      # [ \t]*$ (not \s*$) so the match can never swallow the trailing
+      # newline into detected_pattern.
+      - '^\(initramfs\)[ \t]*$'
+    fixes:
+      - "Review the serial console lines above the prompt: they name the reason"
 
   - name: initramfs_sysroot_mount_failed
     severity: critical

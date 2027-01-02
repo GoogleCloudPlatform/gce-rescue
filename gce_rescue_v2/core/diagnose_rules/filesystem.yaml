@@ -114,6 +114,16 @@ patterns:
       - "If xfs_repair refuses because the log is dirty, retry with -L (zeroes the log; last transactions are lost): sudo xfs_repair -L /dev/sdX"
       - "If corruption persists after repair, restore the disk from a snapshot"
 
+  - name: filesystem_manual_fsck
+    severity: critical
+    description: "Root filesystem is damaged and needs a manual fsck"
+    regex:
+      # initramfs-tools (Debian, Ubuntu), before the (initramfs) prompt.
+      - 'The root filesystem on \S+ requires a manual fsck'
+    fixes:
+      - "From rescue mode, check the unmounted disk: fsck -y /dev/sdX"
+      - "If corruption persists, check disk health in GCP Console and restore from a snapshot"
+
   - name: filesystem_ext4_feature_mismatch
     severity: critical
     description: "ext4 filesystem uses features unsupported by this kernel"
