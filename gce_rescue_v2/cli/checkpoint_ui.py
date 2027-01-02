@@ -770,12 +770,18 @@ def _handle_restore_checkpoint_rollback(compute, project: str, zone: str, vm_nam
     rollback_ops = state_tracker.get_rollback_operations()
     if not rollback_ops:
         checkpoint_mgr = CheckpointManager(compute, project, zone, vm_name, logger)
-        checkpoint_mgr.clear_checkpoint()
-        if skipped or notes:
+        if skipped:
             _print_skipped_rollback(skipped, vm_name, notes)
-            print(f"Checkpoint cleared for instance [{vm_name}].")
+            print("The progress is still saved. Run the same command again to"
+                  " retry the rollback.", file=sys.stderr)
         else:
-            print(f"\nNo changes were made. Checkpoint cleared for instance [{vm_name}].")
+            checkpoint_mgr.clear_checkpoint()
+            if notes:
+                _print_skipped_rollback(skipped, vm_name, notes)
+                print(f"Checkpoint cleared for instance [{vm_name}].")
+            else:
+                print(f"\nNo changes were made."
+                      f" Checkpoint cleared for instance [{vm_name}].")
         _record_rollback(not skipped)
         return not skipped
 
@@ -800,8 +806,8 @@ def _handle_restore_checkpoint_rollback(compute, project: str, zone: str, vm_nam
                            (checkpoint.context or {}).get('original_status'), logger)
     spinner.stop()
 
-    # Keep the saved progress if the rollback failed: the next run needs it.
-    if success:
+    # Keep the saved progress if any step was skipped: the next run needs it.
+    if success and not skipped:
         checkpoint_mgr = CheckpointManager(compute, project, zone, vm_name, logger)
         checkpoint_mgr.clear_checkpoint()
 
@@ -809,6 +815,8 @@ def _handle_restore_checkpoint_rollback(compute, project: str, zone: str, vm_nam
     if success and skipped:
         print(f"Rollback of instance [{vm_name}] finished except for"
               f" the skipped steps above.")
+        print("The progress is still saved. Run the same command again to"
+              " retry the rollback.", file=sys.stderr)
         success = False
     elif success:
         print(f"Instance [{vm_name}] is back in rescue mode.")
@@ -1041,14 +1049,20 @@ def _handle_checkpoint_rollback(compute, project: str, zone: str, vm_name: str,
     # Check if there's anything to rollback
     rollback_ops = state_tracker.get_rollback_operations()
     if not rollback_ops:
-        # Nothing was changed -- just clear the stale checkpoint
+        # Nothing was changed. Clear only a fully handled checkpoint.
         checkpoint_mgr = CheckpointManager(compute, project, zone, vm_name, logger)
-        checkpoint_mgr.clear_checkpoint()
-        if skipped or notes:
+        if skipped:
             _print_skipped_rollback(skipped, vm_name, notes)
-            print(f"Checkpoint cleared for instance [{vm_name}].")
+            print("The progress is still saved. Run the same command again to"
+                  " retry the rollback.", file=sys.stderr)
         else:
-            print(f"\nNo changes were made. Checkpoint cleared for instance [{vm_name}].")
+            checkpoint_mgr.clear_checkpoint()
+            if notes:
+                _print_skipped_rollback(skipped, vm_name, notes)
+                print(f"Checkpoint cleared for instance [{vm_name}].")
+            else:
+                print(f"\nNo changes were made."
+                      f" Checkpoint cleared for instance [{vm_name}].")
         _record_rollback(not skipped)
         return not skipped
 
@@ -1073,8 +1087,8 @@ def _handle_checkpoint_rollback(compute, project: str, zone: str, vm_name: str,
                            (checkpoint.context or {}).get('original_status'), logger)
     spinner.stop()
 
-    # Keep the saved progress if the rollback failed: the next run needs it.
-    if success:
+    # Keep the saved progress if any step was skipped: the next run needs it.
+    if success and not skipped:
         checkpoint_mgr = CheckpointManager(compute, project, zone, vm_name, logger)
         checkpoint_mgr.clear_checkpoint()
 
@@ -1082,6 +1096,8 @@ def _handle_checkpoint_rollback(compute, project: str, zone: str, vm_name: str,
     if success and skipped:
         print(f"Rollback of instance [{vm_name}] finished except for"
               f" the skipped steps above.")
+        print("The progress is still saved. Run the same command again to"
+              " retry the rollback.", file=sys.stderr)
         success = False
     elif success:
         print(f"Instance [{vm_name}] has been restored to its original state.")
