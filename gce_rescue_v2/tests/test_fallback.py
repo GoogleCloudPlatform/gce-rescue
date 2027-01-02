@@ -65,6 +65,7 @@ def test_rescue_mode_and_checklist(gce, tmp_path):
     assert HANGS in _bundle(tmp_path)['serial-port-1.txt']
     assert gce.output.index('Evidence saved') < gce.output.index(CHECKLIST)
     assert fallback.JOURNAL_COMMAND in gce.output
+    assert fallback.SYSLOG_COMMAND in gce.output
     assert f'gce-rescue restore {VM}' in gce.output
 
 

@@ -17,11 +17,15 @@ from .rescue import handle_rescue
 
 JOURNAL_COMMAND = ('sudo journalctl -D /mnt/sysroot/var/log/journal'
                    ' -n 200 --no-pager')
+# Some systems, such as Rocky Linux, keep no journal on the disk by default.
+SYSLOG_COMMAND = ('sudo tail -n 200 /mnt/sysroot/var/log/{syslog,messages}'
+                  ' 2>/dev/null')
 
 # The most common manual checks. The commands only read.
 LINUX_CHECKLIST = (
-    ('Last messages of the system (if there is no journal, see'
-     ' /mnt/sysroot/var/log/syslog or messages)', JOURNAL_COMMAND),
+    ('Last messages in the journal', JOURNAL_COMMAND),
+    ('Last messages in the log files, if there is no journal on the disk',
+     SYSLOG_COMMAND),
     ('Full disk, or no free inodes',
      'df -h /mnt/sysroot; df -i /mnt/sysroot'),
     ('Entries in fstab for disks that do not exist',
