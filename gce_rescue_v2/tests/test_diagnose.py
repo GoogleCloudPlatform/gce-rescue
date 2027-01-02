@@ -5468,6 +5468,50 @@ class TestNetworkBootDetection:
         categories = {e.category for e in result.boot_errors}
         assert 'network' not in categories
 
+    def test_wait_online_hung_spinner_does_not_cross_jobs(self):
+        serial = (
+            "[    0.000000] Linux version 6.8.0-31-generic\n"
+            "[ ***  ] A start job is running for\u2026other service\r"
+            "[  *** ] A start job is running for Hold until Configured "
+            "(2min / no limit)\n"
+        )
+        result = analyze_serial_output(serial, 'test-vm', 'zone-a',
+                                       'TERMINATED')
+        names = [e.name for e in result.boot_errors]
+        assert 'network_wait_online_hung' not in names
+
+    def test_wait_online_hung_after_other_spinner_on_one_line(self):
+        serial = (
+            "[    0.000000] Linux version 6.8.0-31-generic\n"
+            "[ ***  ] A start job is running for Raise network interfaces "
+            "(5s / 5min)\r"
+            "[  *** ] A start job is running for\u2026to be Configured "
+            "(2min / no limit)\n"
+        )
+        result = analyze_serial_output(serial, 'test-vm', 'zone-a',
+                                       'TERMINATED')
+        names = [e.name for e in result.boot_errors]
+        assert 'network_wait_online_hung' in names
+
+    def test_all_diagnose_rules_fast_on_spinner_lines(self):
+        samples = [
+            "A start job is running for \u2026 " * 100,
+            "[ ***  ] A start job is running for foo (1min 10s / no limit)\r" * 100,
+            "[ ***  ] A start job is running for \u2026 Wait for Network to be "
+            "Configured (1min 10s / 2min)\n" * 100,
+        ]
+        slow = []
+        for entry in BOOT_ERROR_PATTERNS:
+            for pattern in entry.patterns:
+                compiled = re.compile(pattern) if isinstance(pattern, str) else pattern
+                for idx, sample in enumerate(samples):
+                    start = time.monotonic()
+                    compiled.search(sample)
+                    elapsed = time.monotonic() - start
+                    if elapsed >= 0.1:
+                        slow.append((entry.name, idx, round(elapsed, 3)))
+        assert slow == []
+
     def test_metadata_unreachable_exhausted_detected(self):
         serial = (
             "[    0.000000] Linux version 6.8.0-31-generic\n"
