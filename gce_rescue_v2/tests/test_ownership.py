@@ -538,6 +538,167 @@ class TestRollbackVetting:
         assert 'snapshots delete prod-backup' not in out.err
         assert 'finished except for the skipped steps' in out.out
 
+    def test_pressing_enter_keeps_checkpoint_after_partial_rollback(
+            self, monkeypatch, capsys):
+        monkeypatch.setattr(
+            CheckpointManager, 'mark_rollback_started', lambda *a: True)
+        monkeypatch.setattr(
+            checkpoint_ui, '_reconcile_rescue_state', lambda *a, **k: None)
+        monkeypatch.setattr('builtins.input', lambda prompt='': '')
+        clear_checkpoint = Mock()
+        monkeypatch.setattr(
+            CheckpointManager, 'clear_checkpoint', clear_checkpoint)
+        checkpoint = CheckpointData(
+            version=1, operation='rescue', session_id='abc123',
+            started_at='2026-11-17T09:00:00Z',
+            updated_at='2026-11-17T09:00:00Z',
+            current_step=5, total_steps=9,
+            completed_operations=[
+                CompletedOperation('Stop VM', 1, {
+                    'vm_name': VM, 'original_status': 'TERMINATED'}),
+                CompletedOperation('Detach Boot Disk', 2, {
+                    'vm_name': VM, 'disk_info': {
+                        'source': _disk_url('orig'), 'boot': True,
+                        'autoDelete': False, 'deviceName': 'persistent-disk-0',
+                        'mode': 'READ_WRITE'}}),
+                CompletedOperation(
+                    'Create Rescue Disk', 4, {'disk_name': 'rescue-disk-1'}),
+                CompletedOperation('Attach Rescue Disk', 5, {
+                    'vm_name': VM, 'device_name': 'rescue-disk-1'}),
+            ],
+            context={
+                'original_disk_name': 'orig',
+                'rescue_disk_name': 'rescue-disk-1',
+            })
+        compute = _compute(
+            attached=['rescue-disk-1'],
+            disks={
+                'orig': {'sizeGb': '10', 'users': []},
+                'rescue-disk-1': {'description': 'unmarked rescue copy'},
+            })
+        compute.instances.return_value.get.return_value.execute.return_value[
+            'status'] = 'TERMINATED'
+
+        result = checkpoint_ui._handle_checkpoint_rollback(
+            compute, PROJECT, ZONE, VM, checkpoint)
+
+        assert result is False
+        clear_checkpoint.assert_not_called()
+        compute.instances.return_value.start.assert_not_called()
+        out = capsys.readouterr()
+        assert 'Skipped 1 rollback step:' in out.err
+        assert 'The progress is still saved.' in out.err
+
+    def test_only_skipped_rollback_step_keeps_checkpoint(
+            self, monkeypatch, capsys):
+        monkeypatch.setattr(
+            CheckpointManager, 'mark_rollback_started', lambda *a: True)
+        monkeypatch.setattr(
+            checkpoint_ui, '_reconcile_rescue_state', lambda *a, **k: None)
+        monkeypatch.setattr('builtins.input', lambda prompt='': '')
+        clear_checkpoint = Mock()
+        monkeypatch.setattr(
+            CheckpointManager, 'clear_checkpoint', clear_checkpoint)
+        checkpoint = CheckpointData(
+            version=1, operation='rescue', session_id='abc123',
+            started_at='2026-11-17T09:00:00Z',
+            updated_at='2026-11-17T09:00:00Z',
+            current_step=2, total_steps=9,
+            completed_operations=[
+                CompletedOperation('Detach Boot Disk', 2, {
+                    'vm_name': VM, 'disk_info': {
+                        'source': _disk_url('orig'), 'boot': True,
+                        'autoDelete': False, 'deviceName': 'persistent-disk-0',
+                        'mode': 'READ_WRITE'}}),
+            ],
+            context={'original_disk_name': 'orig'})
+        compute = _compute(disks={'orig': {'sizeGb': '10', 'users': []}})
+        compute.instances.return_value.get.return_value.execute.return_value[
+            'status'] = 'TERMINATED'
+
+        result = checkpoint_ui._handle_checkpoint_rollback(
+            compute, PROJECT, ZONE, VM, checkpoint)
+
+        assert result is False
+        clear_checkpoint.assert_not_called()
+        out = capsys.readouterr()
+        assert 'Skipped 1 rollback step:' in out.err
+        assert 'The progress is still saved.' in out.err
+
+    def test_complete_rollback_still_clears_checkpoint(self, monkeypatch):
+        monkeypatch.setattr(
+            CheckpointManager, 'mark_rollback_started', lambda *a: True)
+        monkeypatch.setattr(
+            checkpoint_ui, '_reconcile_rescue_state', lambda *a, **k: None)
+        clear_checkpoint = Mock()
+        monkeypatch.setattr(
+            CheckpointManager, 'clear_checkpoint', clear_checkpoint)
+        checkpoint = CheckpointData(
+            version=1, operation='rescue', session_id='abc123',
+            started_at='2026-11-17T09:00:00Z',
+            updated_at='2026-11-17T09:00:00Z',
+            current_step=1, total_steps=9,
+            completed_operations=[
+                CompletedOperation('Stop VM', 1, {
+                    'vm_name': VM, 'original_status': 'TERMINATED'}),
+            ],
+            context={})
+        compute = _compute()
+        compute.instances.return_value.get.return_value.execute.return_value[
+            'status'] = 'TERMINATED'
+
+        result = checkpoint_ui._handle_checkpoint_rollback(
+            compute, PROJECT, ZONE, VM, checkpoint)
+
+        assert result is True
+        clear_checkpoint.assert_called_once_with()
+
+    def test_restore_partial_rollback_keeps_checkpoint(
+            self, monkeypatch, capsys):
+        monkeypatch.setattr(
+            CheckpointManager, 'mark_rollback_started', lambda *a: True)
+        monkeypatch.setattr(
+            checkpoint_ui, '_reconcile_restore_state', lambda *a, **k: None)
+        monkeypatch.setattr(
+            RollbackHandler, 'rollback', lambda self, tracker, ops: True)
+        monkeypatch.setattr('builtins.input', lambda prompt='': '')
+        clear_checkpoint = Mock()
+        monkeypatch.setattr(
+            CheckpointManager, 'clear_checkpoint', clear_checkpoint)
+        checkpoint = CheckpointData(
+            version=1, operation='restore', session_id='abc123',
+            started_at='2026-11-17T09:00:00Z',
+            updated_at='2026-11-17T09:00:00Z',
+            current_step=3, total_steps=7,
+            completed_operations=[
+                CompletedOperation('Stop VM', 1, {
+                    'vm_name': VM, 'original_status': 'TERMINATED'}),
+                CompletedOperation('Detach Rescue Disk', 2, {
+                    'vm_name': VM, 'disk_info': {
+                        'source': _disk_url('rescue-disk-1'), 'boot': True}}),
+                CompletedOperation('Detach Original Disk', 3, {
+                    'vm_name': VM, 'disk_info': {
+                        'source': _disk_url('orig'), 'boot': False}}),
+            ],
+            context={
+                'original_disk_name': 'orig',
+                'rescue_disk_name': 'rescue-disk-1',
+            })
+        compute = _compute(disks={
+            'orig': {'sizeGb': '10', 'users': []},
+            'rescue-disk-1': {
+                'description': rescue_disk_description(INSTANCE_ID, 'orig')},
+        })
+
+        result = checkpoint_ui._handle_restore_checkpoint_rollback(
+            compute, PROJECT, ZONE, VM, checkpoint)
+
+        assert result is False
+        clear_checkpoint.assert_not_called()
+        out = capsys.readouterr()
+        assert 'Skipped 1 rollback step:' in out.err
+        assert 'The progress is still saved.' in out.err
+
     def test_attach_undo_never_detaches_the_boot_disk_alone(self):
         # Finding: a forged checkpoint lists an attach of the VM's own boot
         # disk and no detach step. Undoing it would detach the only boot
