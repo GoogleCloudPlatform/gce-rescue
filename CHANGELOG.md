@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `repair`: the GRUB repair finds a separate `/boot` partition also when the fstab repair has commented out its entry. Before, the new `grub.cfg` went to the empty `/boot` folder of the root disk, which GRUB does not read, and the repair was reported as a success (#410)
+- `repair`: the GRUB repair keeps the small `grub.cfg` on the EFI partition of SLES, which only loads `/boot/grub2/grub.cfg`, and regenerates that file. Before, it was replaced by a full configuration, so later changes to `/boot/grub2/grub.cfg` had no effect. A missing `grub.cfg` on the EFI partition is now reported as a failure (#411)
 - `repair`: the fstab repair reads the whole `LABEL=` or `PARTLABEL=` value from the serial console. Before, `data.old` was read as `data`, so the repair could also comment out the entry of a healthy disk with that shorter label (#397)
 - `diagnose`: the report and the repair plan name the whole label too, and name no label that the repair cannot use (#397)
 - `repair`: a second fstab repair no longer overwrites `/etc/fstab.gce-repair-backup`, which keeps the first non-empty backup. A later repair that changes the file saves what it replaces as `/etc/fstab.gce-repair-backup-<date>-<time>` and names it in the results; one that changes nothing leaves no new file. A backup that an earlier version already overwrote cannot be brought back (#399)

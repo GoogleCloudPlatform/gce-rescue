@@ -291,6 +291,31 @@ def test_full_efi_configuration_is_not_a_wrapper(tmp_path, entries):
     assert disk.read('/boot/grub2/grub.cfg') == 'old'
 
 
+SLES_WRAPPER = '''search --no-floppy --fs-uuid --set=root cd300c15
+set prefix=(${root})/boot/grub2
+source "${prefix}/grub.cfg"
+'''
+
+
+def test_efi_wrapper_of_sles_is_kept(tmp_path):
+    """SLES 15: EFI/BOOT/grub.cfg loads the real file with 'source'."""
+    disk = Disk(tmp_path, family='rhel')
+    disk.write('/boot/efi/EFI/BOOT/grub.cfg', SLES_WRAPPER)
+    result, _, _ = disk.repair('uefi')
+    assert result == 'SUCCESS:1'
+    assert disk.read('/boot/grub2/grub.cfg') == 'new'
+    assert disk.read('/boot/efi/EFI/BOOT/grub.cfg') == SLES_WRAPPER.strip()
+
+
+@pytest.mark.parametrize('family', ['debian', 'rhel'])
+def test_missing_efi_configuration_is_a_failure(tmp_path, family):
+    disk = Disk(tmp_path, family=family)
+    disk.write('/boot/efi/EFI/BOOT/BOOTX64.EFI', 'x')
+    result, _, _ = disk.repair('uefi')
+    assert result == ('FAILED:grub.cfg is missing on the EFI partition, '
+                      'reinstall the GRUB EFI package')
+
+
 BINDS = ['/proc', '/sys', '/dev', '/dev/pts', '/run']
 
 
