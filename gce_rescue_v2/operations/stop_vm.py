@@ -84,7 +84,9 @@ class StopVMOperation(BaseOperation):
 
                 # Use tracked client if tracking_label provided
                 compute = self._create_tracked_client(tracking_label) if tracking_label else self.compute
-                compute.instances().stop(requestId=str(uuid4()), **stop_params).execute()
+                operation = compute.instances().stop(
+                    requestId=str(uuid4()), **stop_params
+                ).execute()
 
                 # Step 3: Wait for VM to stop
                 self._log_debug("Waiting for VM to stop...")
@@ -106,11 +108,17 @@ class StopVMOperation(BaseOperation):
                         project=self.project
                     )
                     self._log_debug(error_detail)
+
                     return OperationResult(
                         operation_name=self.name,
                         success=False,
                         message=f"Timeout waiting for VM to stop (>{timeout}s)",
-                        error=error_detail
+                        error=error_detail,
+                        rollback_data={
+                            'vm_name': vm_name,
+                            'original_status': original_status,
+                            'operation': operation
+                        }
                     )
 
                 duration = time.time() - start_time
@@ -158,6 +166,7 @@ class StopVMOperation(BaseOperation):
                         project=self.project
                     )
                     self._log_debug(error_detail)
+
                     return OperationResult(
                         operation_name=self.name,
                         success=False,
@@ -167,6 +176,7 @@ class StopVMOperation(BaseOperation):
 
                 duration = time.time() - start_time
                 self._log_debug(f"VM stopped in {duration:.2f}s")
+
                 return OperationResult(
                     operation_name=self.name,
                     success=True,
@@ -207,6 +217,14 @@ class StopVMOperation(BaseOperation):
                 message=f"Failed to stop VM: {error_msg}",
                 error=error_detail
             )
+
+    def wait_again(self, rollback_data: dict) -> Optional[bool]:
+        """Wait for a stop operation that timed out."""
+        return self._wait_for_vm_transition(
+            rollback_data['operation'],
+            rollback_data['vm_name'],
+            'TERMINATED'
+        )
 
     def rollback(self, rollback_data: dict,
                  tracking_label: Optional[str] = None) -> bool:
