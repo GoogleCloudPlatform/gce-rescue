@@ -174,6 +174,40 @@ def test_repair_fstab(gce):
     assert gce.vm_state() == before
 
 
+GRUB_RESCUE = ("error: no such device: 1234-5678.\n"
+               "Entering rescue mode...\ngrub rescue> \n")
+
+
+@pytest.mark.parametrize('late, last, code, message', [
+    (8, 'FAILED:grub-install failed', 1, 'grub-install failed'),
+    (8, 'SUCCESS:1', 0, '2 issues fixed'),
+    (900, 'FAILED:grub-install failed', 1, 'no result for 1 of the 2 repairs'),
+])
+def test_result_of_the_second_fix_is_late(gce, late, last, code, message):
+    """The completion signal arrives before the last result does."""
+    gce.console_fault = FSTAB_TIMEOUT + GRUB_RESCUE
+    gce.reboot()
+
+    def completed(name, query, payload):
+        if not gce.in_rescue_mode():
+            raise ApiError(404, 'not found')
+        if gce.console_fault:
+            gce.console_fault = ''
+            gce.serial += ('GCE-REPAIR-LINE:[FIXED] fstab: entry\n'
+                           'GCE-REPAIR-RESULT:SUCCESS:1\n')
+            gce.print_later(late, f'GCE-REPAIR-RESULT:{last}\n')
+        token = re.search('COMPLETE-[0-9a-f]{12}',
+                          gce.metadata()['startup-script'])
+        return {'variableValue': token.group()}
+
+    gce.startup_output = ''
+    gce._instances_getGuestAttributes = completed
+    assert gce.run('repair', '--quiet') == code
+    assert message in gce.output
+    assert ('Repair complete' in gce.output) == (code == 0)
+    assert gce.attached() == [(BOOT_DISK, True)]
+
+
 def test_repair_fstab_without_target_does_not_stop_the_vm(gce):
     gce.console_fault = 'systemd[1]: Failed to mount Data Disk.\n'
     gce.reboot()
